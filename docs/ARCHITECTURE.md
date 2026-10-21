@@ -51,8 +51,7 @@ The monolith. Single process per control-plane node, owning:
 - the index over the arena (name/namespace/kind → object)
 - derived columnar indexes for scheduling
 - the scheduler
-- the built-in controllers (Deployment/ReplicaSet, Job, EndpointSlice, node
-  lifecycle) — in-process, zero-copy, subject to the determinism rule in §4
+- Tier C controllers only — initially none beyond the scheduler (§6a)
 - pod lifecycle and node reconciliation
 - RDMA/TCP endpoints to peer replicas and to node agents
 
@@ -61,7 +60,7 @@ reader threads serve lookups over epoch-protected immutable object versions.
 Cores pinned; engine kept off the cores doing TLS and JSON.
 
 **Zero-copy is confined to this process.** Storage, the scheduler, and the
-built-in controllers share pointers into the arena. Everything outside core —
+Tier C controllers share pointers into the arena. Everything outside core —
 notably `karavel-api` — reads by copying (§8). This is the boundary that keeps
 epoch reclamation an in-process concern.
 
@@ -122,7 +121,7 @@ different times and diverge. The leader writes `lease X expired at index N`;
 followers apply that entry rather than evaluating time themselves.
 
 This is the same rule that makes the scheduler a proposer (§6): log **outcomes,
-never intents**. It applies equally to the built-in controllers, which are
+never intents**. It applies equally to Tier B and Tier C controllers, which are
 likewise proposers — they read via pointers and submit entries.
 
 Consequence: **watches are nearly free**, and the scheduler — being in-process —
@@ -238,46 +237,84 @@ Zero-copy read path, single-writer commit path.
 
 ## 6a. Built-in controllers
 
-Karavel owns the controllers. This is a scale requirement, not a stylistic
-preference: **something has to feed pods to the scheduler.** In Kubernetes the
-Deployment → ReplicaSet → Pod chain runs in `kube-controller-manager`, reaching
-the API over watches and HTTP round trips. An engine that can bind 100k pods/s
-behind a pod *producer* limited to HTTP rates is pointless — the scheduler
-starves and the monolith's advantage never materializes.
+**Something has to feed pods to the scheduler.** An engine that binds 100k
+pods/s behind a pod *producer* limited to HTTP round trips is pointless — the
+scheduler starves and the monolith's advantage never materializes.
 
-So the rule is: **any controller on the pod-production or high-churn path lives
-in core.**
+But the constraint is **HTTP, not process boundaries.** Those are easy to
+conflate and an earlier draft of this document did. A controller outside core
+that reads state locally and submits *batched* log entries is not limited to
+HTTP rates: a thousand pod creations become one ring submission the applier
+applies at ~1 µs each. That distinction is what makes a gradual migration
+possible, and keeps most controller work in Go.
 
-In core:
+So controllers live in one of three tiers, and they can move between them as
+measurement demands.
 
-- Deployment / ReplicaSet — the pod production path
-- Job — high-rate short-task creation, the wedge workload (§9)
-- StatefulSet, DaemonSet
-- EndpointSlice — highest write churn in a large cluster
-- Node lifecycle
-- Owner-reference garbage collection — a graph traversal over all objects, cheap
-  in-process and notoriously expensive over watches
+### Tier A — upstream controllers, unmodified, over the Kubernetes API
 
-Out of process, as ordinary north-door clients: HPA, CronJob, and anything
-third-party.
+`kube-controller-manager` runs as an ordinary north-door client. Zero controller
+code written by us.
 
-All of them are **proposers** under §4's determinism rule: read via pointers,
-submit outcomes, never intents.
+This is where Phase 1 starts, and it is worth more than its throughput suggests:
+`kube-controller-manager` is the most demanding Kubernetes client that exists —
+informers, server-side apply, finalizers, owner references, leader election via
+`coordination.v1.Lease`. If it runs correctly against Karavel, the north door is
+genuinely compatible, proven against the hardest possible client rather than
+against our own test suite.
 
-### The honest cost
+### Tier B — Go controllers on the Karavel SDK
 
-This is probably the largest single body of work in the project — plausibly
-larger than the storage engine — and it is the part with the least architectural
-glamour. `kube-controller-manager`'s semantics are subtle in ways that are
-invisible until they bite: ReplicaSet's expectation tracking (which exists to
-avoid double-creating pods when the informer lags), owner-reference and
-finalizer ordering, pod disruption budgets, StatefulSet's ordering and identity
-guarantees, Job backoff and completion counting.
+The expected long-term home for most controllers. Out of core's address space,
+written in Go, but not speaking HTTP:
 
-Reimplementing these in Rust means reproducing behaviour that real applications
-depend on, including behaviour nobody wrote down. Phase 1 therefore ships
-**Deployment/ReplicaSet only**, with the rest arriving per-controller and
-validated against upstream conformance behaviour one at a time.
+- **Reads**: map the arena read-only, optimistic copy per §8. No watch stream, no
+  deserialization of the world, no re-serialization per watcher.
+- **Writes**: batched entries into the staging ring. No TLS, no JSON, no
+  per-object round trip.
+
+This removes both costs that actually bound `kube-controller-manager` today
+while keeping the implementation in the language whose ecosystem has the types,
+and it is where upstream controller logic can be ported incrementally rather
+than rewritten.
+
+### Tier C — in-core Rust
+
+Reserved for the cases where copying the read set is itself prohibitive, which
+is a narrower set than it first appears:
+
+- **The scheduler.** Its read set is the entire node and pod population, scanned
+  per cycle. Optimistic-copying all of it defeats the purpose; it needs pointer
+  access and the columnar indexes (§5).
+- **Owner-reference garbage collection**, eventually — a graph traversal over all
+  objects.
+- Possibly **EndpointSlice**, the highest-churn writer in a large cluster.
+
+Everything else earns Tier C by measurement, not by assumption.
+
+All tiers are **proposers** under §4's determinism rule: submit outcomes, never
+intents. Tier C additionally inherits the no-clock, no-randomness constraint
+inside `apply()`.
+
+### Why this ordering, and the cost it avoids
+
+Reimplementing `kube-controller-manager` would be the largest body of work in
+the project — plausibly larger than the storage engine — and the least
+glamorous. Its semantics are subtle in ways invisible until they bite: ReplicaSet
+expectation tracking (which exists to avoid double-creating pods when an
+informer lags), finalizer and owner-reference ordering, pod disruption budgets,
+StatefulSet identity guarantees, Job backoff and completion counting. Much of
+this is behaviour real applications depend on that upstream never specified.
+
+Starting at Tier A means none of that work gates a working system, and each
+later migration is independently justified, independently revertable, and
+independently measurable against the Tier A baseline.
+
+Caveat for Tier B: reusing upstream controller *code* is harder than it looks.
+`k8s.io/kubernetes` is not a consumable module — the controller implementations
+live outside the staging repos and its `go.mod` is a thicket of `v0.0.0` replace
+directives. `apimachinery`, `client-go` and the API types import cleanly;
+`pkg/controller` does not. Expect to port logic rather than import it.
 
 ## 7. Replication and transport
 
@@ -380,7 +417,10 @@ Honesty matters more than the slogan here:
 | Path | Copies |
 |---|---|
 | Scheduler reading state | none |
-| Built-in controllers reading state | none |
+| Tier C controllers reading state | none |
+| Tier B controller read (Go SDK) | arena → optimistic copy |
+| Tier B controller write | batched entries → staging ring |
+| Tier A controller (upstream, over HTTP) | full JSON/protobuf round trip, as upstream |
 | Core reader threads | none |
 | Protobuf client read | arena → api buffer → socket |
 | JSON client read | arena → api buffer → Go struct → JSON → socket |
@@ -455,8 +495,15 @@ If the monolith is 20× and RDMA is 5%, we want to know in week two. The
 architecture survives either result because RDMA is confined behind one trait.
 
 **Phase 1 — single node, no consensus.** WAL + snapshot, full fast-path types,
-in-process scheduler, Deployment/ReplicaSet in core, Go north door, `kubectl`
-works. **Deliberately no HA.** Do not write a Raft until one node is correct.
+in-core scheduler, Go north door, `kubectl` works, and **upstream
+`kube-controller-manager` running unmodified as a Tier A client** — which is the
+phase's real compatibility test. **Deliberately no HA.** Do not write a Raft
+until one node is correct.
+
+**Phase 1b — the Karavel SDK.** Arena read mapping plus a batched write ring for
+Go, and one controller ported to Tier B (ReplicaSet, since it is the pod
+production path) measured against its Tier A baseline. This is the phase that
+proves the migration path exists before the project depends on it.
 
 **Phase 2 — replication.** openraft over the `Transport` trait, TCP backend,
 then UCX. Followers serve reads.
@@ -501,5 +548,6 @@ then UCX. Followers serve reads.
 | One-sided RDMA reads by external clients | rkey entropy is ~2.85 bits (§10). Local read-only replicas are both safer and faster |
 | Sharding the applier by namespace or kind | A single global monotonic `resourceVersion` is what makes list-then-watch consistency work *across* resources. Per-shard versions would break controllers that list at an RV and watch from it. A writer bottleneck must be fixed by making `apply()` cheaper |
 | Cross-process epoch table with reader leases | Would give the north door zero-copy reads, at the cost of the hardest concurrency in the system plus a watchdog reaping dead readers — on a path that is not latency-critical (§8) |
-| Out-of-process controllers (upstream's model) | Pod production would cap at HTTP round-trip rates and starve the scheduler, negating the engine (§6a) |
+| Controllers reaching the API over HTTP *permanently* | Pod production would cap at round-trip rates and starve the scheduler. Note this indicts HTTP, not out-of-process execution — hence Tier B (§6a) |
+| Rewriting all controllers in core up front | Largest body of work in the project, gating a working system on the least interesting part of it. Tier A gives a correct baseline immediately and makes each migration independently justified (§6a) |
 | Per-node RDMA to every kubelet | Worker nodes do not need the fast path; this is what forced the deleted relay tier and the DC dependency |
