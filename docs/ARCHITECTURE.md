@@ -33,6 +33,12 @@ before the rest is built. See §11.
 - Not aiming for 100% API coverage. Aiming for the subset real applications and
   common controllers use, plus CRDs for ecosystem compatibility.
 - No attempt to make one-sided RDMA safe for untrusted tenants. See §10.
+- **Admission webhooks are deferred, and that is a stance, not a gap.** A
+  mutating or validating webhook is a synchronous HTTP round trip out of the
+  north door, which dwarfs every latency win in this design. Karavel's position
+  is that if you want the performance, you do not install webhooks. Revisit only
+  if an ecosystem controller we care about is unusable without them, and even
+  then the engine should not need to know they exist.
 
 ## 3. Components
 
@@ -45,12 +51,25 @@ The monolith. Single process per control-plane node, owning:
 - the index over the arena (name/namespace/kind → object)
 - derived columnar indexes for scheduling
 - the scheduler
+- the built-in controllers (Deployment/ReplicaSet, Job, EndpointSlice, node
+  lifecycle) — in-process, zero-copy, subject to the determinism rule in §4
 - pod lifecycle and node reconciliation
 - RDMA/TCP endpoints to peer replicas and to node agents
 
 Threading: **one writer** thread applies the log and is the only mutator. Many
 reader threads serve lookups over epoch-protected immutable object versions.
 Cores pinned; engine kept off the cores doing TLS and JSON.
+
+**Zero-copy is confined to this process.** Storage, the scheduler, and the
+built-in controllers share pointers into the arena. Everything outside core —
+notably `karavel-api` — reads by copying (§8). This is the boundary that keeps
+epoch reclamation an in-process concern.
+
+The single applier thread is the system's **write throughput ceiling**: roughly
+1M entries/s if `apply()` costs ~1 µs, roughly 100k/s at ~10 µs. Both are far
+above Kubernetes' ~1k/s, so this is believed acceptable — but it is a Phase 0
+measurement, not an assumption. Note that sharding is *not* an available escape
+hatch (§13); a writer bottleneck must be fixed by making `apply()` cheaper.
 
 ### `karavel-api` (Go)
 
@@ -91,6 +110,21 @@ writer. Nothing mutates the arena except the applier.
 - Leases/TTL are expiry entries evaluated by the applier, not a separate
   mechanism.
 
+### The state machine must be a pure function of the log
+
+`apply()` may not read a clock, consume randomness, or depend on floating-point
+scoring order. Anything time-derived becomes an explicit logged decision by the
+leader.
+
+The case that forces this: **lease expiry.** If each replica expired node leases
+against its own clock, replicas would mark different nodes `NotReady` at
+different times and diverge. The leader writes `lease X expired at index N`;
+followers apply that entry rather than evaluating time themselves.
+
+This is the same rule that makes the scheduler a proposer (§6): log **outcomes,
+never intents**. It applies equally to the built-in controllers, which are
+likewise proposers — they read via pointers and submit entries.
+
 Consequence: **watches are nearly free**, and the scheduler — being in-process —
 skips the watch stream entirely and reads the index. The log exists for
 *replicas and the north door*, not for internal coordination. That inversion is
@@ -105,6 +139,40 @@ once no reader can observe the old version (`crossbeam-epoch`).
 Readers therefore dereference real objects with no copy and no blocking. Writes
 copy one small object. This is the strongest form of "no extra copies" that is
 concurrency-safe.
+
+Two invariants fall out, both load-bearing:
+
+**The arena is a cache; the log is the truth.** The arena needs no crash
+consistency at all — it is reconstructible by replaying the log onto a snapshot.
+No persistent-memory discipline, no durability fences, no torn-write recovery. A
+core restart rebuilds it and bumps an **arena generation counter**; mapped
+`karavel-api` processes observe the change and remap.
+
+**Arena memory is never unmapped or decommitted while core lives** — freed
+objects return to size-class free lists inside the mapped region and are
+recycled. This is what makes the external optimistic read protocol (§8)
+memory-safe: a reader that loses the race observes a stale or garbage *value*,
+caught by a version check, and never takes a fault.
+
+### Snapshots are free, by construction
+
+Because published objects are immutable, a snapshot at log index N is taken by
+capturing the index at N and serializing in the background while the writer
+continues. No stop-the-world, no `fork`, no double-buffering. This property is
+easy to destroy accidentally; preserve it.
+
+### Arena growth vs. pinned registration
+
+RDMA memory regions pin physical pages and cannot be grown, which conflicts with
+state that grows as the cluster does. **Chunked registration**: the arena is a
+table of independently-registered chunks, and offsets are `(chunk, offset)`.
+Rejected alternatives were pre-registering one oversized region (wasteful,
+inflexible) and On-Demand Paging (NVIDIA-specific, reintroduces page-fault
+latency into the RDMA path).
+
+Scale budget, since this memory is pinned and cannot be swapped: ~150k pods at
+~10 KB of protobuf is ~1.5 GB, plus copy-on-write garbage awaiting reclamation,
+plus columnar indexes. Single-digit GB.
 
 ### Persistence and consensus are bought, not built
 
@@ -168,6 +236,49 @@ bit-identical float ordering across replicas and binary versions forever.
 
 Zero-copy read path, single-writer commit path.
 
+## 6a. Built-in controllers
+
+Karavel owns the controllers. This is a scale requirement, not a stylistic
+preference: **something has to feed pods to the scheduler.** In Kubernetes the
+Deployment → ReplicaSet → Pod chain runs in `kube-controller-manager`, reaching
+the API over watches and HTTP round trips. An engine that can bind 100k pods/s
+behind a pod *producer* limited to HTTP rates is pointless — the scheduler
+starves and the monolith's advantage never materializes.
+
+So the rule is: **any controller on the pod-production or high-churn path lives
+in core.**
+
+In core:
+
+- Deployment / ReplicaSet — the pod production path
+- Job — high-rate short-task creation, the wedge workload (§9)
+- StatefulSet, DaemonSet
+- EndpointSlice — highest write churn in a large cluster
+- Node lifecycle
+- Owner-reference garbage collection — a graph traversal over all objects, cheap
+  in-process and notoriously expensive over watches
+
+Out of process, as ordinary north-door clients: HPA, CronJob, and anything
+third-party.
+
+All of them are **proposers** under §4's determinism rule: read via pointers,
+submit outcomes, never intents.
+
+### The honest cost
+
+This is probably the largest single body of work in the project — plausibly
+larger than the storage engine — and it is the part with the least architectural
+glamour. `kube-controller-manager`'s semantics are subtle in ways that are
+invisible until they bite: ReplicaSet's expectation tracking (which exists to
+avoid double-creating pods when the informer lags), owner-reference and
+finalizer ordering, pod disruption budgets, StatefulSet's ordering and identity
+guarantees, Job backoff and completion counting.
+
+Reimplementing these in Rust means reproducing behaviour that real applications
+depend on, including behaviour nobody wrote down. Phase 1 therefore ships
+**Deployment/ReplicaSet only**, with the rest arriving per-controller and
+validated against upstream conformance behaviour one at a time.
+
 ## 7. Replication and transport
 
 ```rust
@@ -230,9 +341,32 @@ region** of the segment, and hands core a handle. Core validates and links it
 into the index. The staging region exists so a buggy or compromised front door
 cannot corrupt live state.
 
-Read path: protobuf clients are served straight from the arena with no
-conversion — the bytes are already in the right format. JSON clients pay one
+Read path: the north door **copies** the encoded object out of the arena, then
+serves it. Protobuf clients need no conversion beyond that copy — the bytes are
+already in the right format. JSON clients additionally pay one
 unmarshal/marshal, exactly as they do against Kubernetes today.
+
+### The external read protocol is optimistic, not pinned
+
+`karavel-api` is not a participant in epoch reclamation, and must not be — a
+stalled or crashed api process must never be able to block the applier or fill
+the arena. Instead:
+
+1. Read the object's version stamp.
+2. Copy the bytes.
+3. Re-read the version stamp. If it changed, the copy may be torn: retry.
+4. After a bounded number of retries (a hot object under heavy churn), fall back
+   to requesting the object from core over the message ring.
+
+No pin, no lease, no deadline, no liveness protocol. Safety rests on §4's
+invariant that arena memory is recycled but never unmapped, so a lost race
+yields a bad *value* — caught by step 3 — rather than a fault.
+
+**Rejected:** a cross-process epoch table with reader leases and deadlines,
+which would permit true zero-copy reads from the north door. It was the hardest
+piece of concurrency in the design, required a watchdog to reap slots held by
+dead PIDs, and bought latency on a path that is explicitly not
+latency-critical. Zero-copy stops at core's process boundary (§3).
 
 This is why protobuf-in-arena is the right canonical format: it makes the
 custom `storage.Interface` a near-drop-in (etcd also stores these exact bytes),
@@ -246,9 +380,10 @@ Honesty matters more than the slogan here:
 | Path | Copies |
 |---|---|
 | Scheduler reading state | none |
+| Built-in controllers reading state | none |
 | Core reader threads | none |
-| Protobuf client read | arena → socket |
-| JSON client read | arena → Go struct → JSON → socket |
+| Protobuf client read | arena → api buffer → socket |
+| JSON client read | arena → api buffer → Go struct → JSON → socket |
 | Any write | JSON → struct → protobuf → arena (once) |
 | Log replication | arena → log ring → peer ring |
 | Columnar index | scheduling fields duplicated, deliberately (§5) |
@@ -320,8 +455,8 @@ If the monolith is 20× and RDMA is 5%, we want to know in week two. The
 architecture survives either result because RDMA is confined behind one trait.
 
 **Phase 1 — single node, no consensus.** WAL + snapshot, full fast-path types,
-in-process scheduler, Go north door, `kubectl` works. **Deliberately no HA.**
-Do not write a Raft until one node is correct.
+in-process scheduler, Deployment/ReplicaSet in core, Go north door, `kubectl`
+works. **Deliberately no HA.** Do not write a Raft until one node is correct.
 
 **Phase 2 — replication.** openraft over the `Transport` trait, TCP backend,
 then UCX. Followers serve reads.
@@ -336,10 +471,17 @@ then UCX. Followers serve reads.
   dangerous.
 - Networking: Services and EndpointSlices imply a dataplane. kube-proxy
   replacement, eBPF, or delegate to an existing CNI?
-- Admission webhooks are synchronous network calls out of the north door —
-  they will dwarf every latency win. Do we support them, and does the engine
-  need to know they exist?
-- Log truncation policy vs. `410 Gone` tolerance of real controllers.
+- Log truncation policy vs. `410 Gone` tolerance of real controllers, which also
+  sizes the shared-memory log ring the north door tails.
+- Staging-region backpressure: the ring is bounded, so a full ring must surface
+  as `429` from the north door rather than blocking. Needs specifying.
+- Scheduler retry storms: many pods targeting one hot node produce bindings that
+  fail capacity checks at apply time and retry. The applier should do
+  last-moment capacity reservation and the scheduler needs backoff, or livelock
+  presents as "the scheduler is busy but nothing is being scheduled."
+- Controller fidelity: how do we validate reimplemented controller semantics
+  against upstream behaviour that is largely unspecified? (Run the Kubernetes
+  e2e conformance suite against Karavel?)
 - Does `openraft` tolerate a transport whose commit is 5 µs without its own
   overheads dominating? (Possible that at RDMA speeds the consensus library
   becomes the bottleneck and a purpose-built protocol is warranted — defer.)
@@ -357,4 +499,7 @@ then UCX. Followers serve reads.
 | AWS EFA | No RC transport, ever. One-sided support is actually fine on Nitro v4+ — the disqualifier is the transport model |
 | Requiring DC transport | NVIDIA-proprietary, effectively Azure-only among clouds. Hardware lock-in for a capability the narrowed scope does not need |
 | One-sided RDMA reads by external clients | rkey entropy is ~2.85 bits (§10). Local read-only replicas are both safer and faster |
+| Sharding the applier by namespace or kind | A single global monotonic `resourceVersion` is what makes list-then-watch consistency work *across* resources. Per-shard versions would break controllers that list at an RV and watch from it. A writer bottleneck must be fixed by making `apply()` cheaper |
+| Cross-process epoch table with reader leases | Would give the north door zero-copy reads, at the cost of the hardest concurrency in the system plus a watchdog reaping dead readers — on a path that is not latency-critical (§8) |
+| Out-of-process controllers (upstream's model) | Pod production would cap at HTTP round-trip rates and starve the scheduler, negating the engine (§6a) |
 | Per-node RDMA to every kubelet | Worker nodes do not need the fast path; this is what forced the deleted relay tier and the DC dependency |
