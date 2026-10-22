@@ -723,9 +723,12 @@ strategic merge patches on `nodes/status` and `pods/status`, JSON
 responses (kubelet accepts protobuf or JSON), and every kind kubelet
 touches at startup. The Lease PUT fast path and holder-only delivery of
 Lease renewals are implemented. The ServiceAccount token subresource is a
-labelled placeholder until the north-door proxy exists. Measured costs and
-what the agents actually send are in `docs/phase0/kwok-2026-10-22.md` and
-`docs/phase0/kubelet-2026-10-22.md`.
+labelled placeholder until the north-door proxy exists. Stock kubelet
+v1.32.4 has run against it on a fake CRI: registered, Ready, renewing its
+Lease, taking bound pods, with zero unhandled routes; the store applies Pod
+defaulting and graceful deletion because harnesses write pods into it
+directly. Measured costs and what the agents actually send are in
+`docs/phase0/kwok-2026-10-22.md` and `docs/phase0/kubelet-2026-10-22.md`.
 
 ### Upward path
 
