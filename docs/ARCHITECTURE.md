@@ -312,25 +312,46 @@ that the applier drains at the start of each batch. The index entry stores
 (offset, sequence) together, so an external optimistic reader (§8) that
 follows a stale pointer into a reused slot detects it on the re-read.
 
-### Index: left-right, flipped per batch
+### Index: copy-on-write blocks, one snapshot per batch
 
-*(by recommendation; measured 2026-10-22, see `docs/phase0/state-2026-10-22.md`
-finding 1 — being revisited)* Single writer, many readers is the shape left-right
-structures exist for. The writer applies a batch to the write side and flips;
-readers see a snapshot **as of a log index**, never a half-applied batch. A
-consistent list at a `resourceVersion` falls out for free. Cost: double memory
-for index structures (not objects) and a flip proportional to the batch.
-Measured: the publish carries both index applications (~2.6 µs per op at
-400k objects) and **waits for readers holding the old copy**, so a full
-scan stalls the applier for the scan's length (~35 ms per 1M objects).
-The candidate replacement is an epoch-reclaimed immutable map: publish is
-a pointer swap, long readers cost memory rather than applier time.
+*(measured 2026-10-22, `docs/phase0/state-2026-10-22.md`; replaces the
+original "left-right, by recommendation")* An index is a tree of
+fixed-layout blocks living in the object arena, and a snapshot is the
+offset of its root. The writer never mutates a block a published snapshot
+can reach: the first touch of a block in a batch copies it into a fresh
+slot (tagged with the batch number) and retires the old one through the
+same epoch as replaced objects; later touches in the batch find the block
+tagged and mutate it in place. Publishing a batch is one atomic store of
+(roots, log index). Readers pin the epoch, load the snapshot and hold it
+for as long as they like: a reader listing a million objects costs the
+memory of the blocks it keeps alive, never applier time, and sees the
+index **as of a log index**, never a half-applied batch. A consistent list
+at a `resourceVersion` falls out for free.
 
-Every index uses the same mechanism: the primary map (kind, namespace, name)
-→ (offset, sequence, rv); per-namespace ordered name maps for pagination;
-`spec.nodeName` → pods; roaring label bitmaps; the config reference index;
-the columnar scheduling columns (atomics, §6); and the dense-ID allocators
-behind the bitmaps.
+No reference counts anywhere, which is the point: a refcounted persistent
+map (HAMT) copies a node by bumping the counts of up to 32 children in
+scattered allocations, ~3 µs per insert at 100k objects and as much again
+to drop; a copy-on-write block is a memcpy and the old block is freed by
+the epoch. Left-right was rejected because its publish applies the batch a
+second time inside the flip and waits for every reader to leave the old
+copy, so one full scan stalled the applier for the scan's length (~35 ms
+per 1M objects on fast cores, 97 ms on slow ones).
+
+The primary map (kind, namespace, name) → (offset, sequence, rv, dense id)
+is a fixed-capacity linear-probing hash table whose slots are grouped into
+12-slot, 512-byte pages (one arena class) under a two-level directory;
+probing continues across pages, so only the table can be full, and the
+capacity is the §4 assertion. An update copies one cold page (8 cache
+lines) and finds the directory blocks already copied by the batch's
+earlier touches. The secondary indexes (`spec.nodeName` → pods, label
+`key=value` → ids, the config reference index) are persistent sets of
+dense ids in roaring shape: a directory of containers, each a sorted
+`u16` array or an 8 KB bitmap; a label shared by a million objects costs
+8 KB per touched container per batch, never a copy of the set. An update
+that changes neither node nor labels (a status update) touches no set at
+all. Per-namespace ordered name maps for pagination will use the same
+block discipline; the columnar scheduling columns (§6) are atomics outside
+it.
 
 ### Watch ring
 
@@ -948,9 +969,11 @@ this order:
    with CoW, index maintenance and epoch reclamation (§4). Pass criteria:
    `Put` of a 10 KB pod with full index maintenance under 5 µs p50; RSS flat
    over ten minutes at 100k updates/s; left-right flip of a 1000-op batch
-   under 100 µs. First increment 2026-10-22: 3.8–6.8 µs per Put depending
-   on object count, RSS flat, flip 1.4–2.6 ms because left-right does the
-   index work inside publish and waits on readers (`docs/phase0`).
+   under 100 µs. 2026-10-22: with the copy-on-write index, Put is 3.1 µs
+   at 100k objects and 5.7 µs at 400k (status updates; a move of the pod
+   to another node adds ~1.5 µs), the flip is under 2 µs and never waits
+   on readers, RSS flat over ten minutes at 1M × 10 KB. The 400k miss is
+   the 10 KB copy and decode going cold, not the index (`docs/phase0`).
 3. **Heartbeats and fan-out.** 100k Lease PUTs/s through a gateway into the
    timer wheel, and pod-watch fan-out to 1M nodes. Driven by stock kwok, so
    the gateway's Lease and Pod watch paths are Phase 0 work. First increment
@@ -1009,10 +1032,10 @@ ClusterLoader2 density and load.
   affinity makes every pod want the same node. Candidate fixes: proposers
   share a short-lived view of pending choices, or pods with identical
   constraints route to one proposer.
-- Index publication (§4): left-right's publish blocks on slow readers and
-  carries the index work twice. Measure an epoch-reclaimed immutable map
-  (pointer-swap publish, snapshots held by readers at memory cost) and
-  chunked scans against `karavel-bench state` before committing either.
+- Applier budget at scale (§4, §11 item 2): at 400k+ objects the 10 KB
+  arena copy and the partial decode are memory-bound (~2 µs each on cold
+  slots). Candidates: non-temporal stores for the copy, fusing the decode
+  walk with the copy, prefetching the next op's slot.
 - Spread-group memory for hostname-keyed constraints at 1M nodes (§6): dense
   counters are 4 MB per group; thousands of ReplicaSets with hostname spread
   would need a sparse representation.

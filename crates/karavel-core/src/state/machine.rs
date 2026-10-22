@@ -1,22 +1,23 @@
 //! The state machine: the single applier (ARCHITECTURE.md §4). A batch of
 //! `Put`/`Delete` operations is applied in order: version check, partial
 //! decode for index keys, copy into a fresh arena slot, index update on
-//! the write copy, ring append, old slot retired through the epoch. Then
-//! the index is published (left-right flip) and readers see the batch as
-//! of its last log index.
+//! copy-on-write blocks, ring append, old slot retired through the epoch.
+//! Then the index snapshot is published (one atomic store) and readers see
+//! the batch as of its last log index.
 //!
 //! `apply` reads nothing but the batch and the arena: no clock, no
 //! randomness (§4 "pure function of the log").
 
-#[allow(unused_imports)]
-use super::arena::LARGE_BIT as _LB;
 use super::arena::{ArenaOpts, ArenaShared, ArenaWriter, LARGE_BIT};
-use super::index::{Derived, Entry, IndexOp, Key, Maps};
+use super::cow::Cow;
+use super::index::{
+    Derived, Entry, IKey, Key, Published, Snap, View, Writer as IndexWriter, SET_LABEL, SET_NODE,
+};
 use super::partial::{self, Layout};
 use super::ring::{Interner, Record, Ring, OP_DELETE, OP_PUT};
+use super::sets::Sets;
+use super::table::Table;
 use bytes::Bytes;
-use left_right::{ReadHandle, WriteHandle};
-use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Instant;
@@ -66,10 +67,16 @@ pub enum Op {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyError {
-    Conflict { current: u64 },
+    Conflict {
+        current: u64,
+    },
     NotFound,
-    AlreadyExists { current: u64 },
+    AlreadyExists {
+        current: u64,
+    },
     Decode(&'static str),
+    /// The declared capacity (`MachineOpts::capacity`) is exhausted.
+    CapacityExceeded,
 }
 
 #[derive(Default)]
@@ -86,6 +93,9 @@ pub struct MachineStats {
     pub arena_ns: AtomicU64,
     pub derive_old_ns: AtomicU64,
     pub index_ns: AtomicU64,
+    /// Split of `index_ns`: primary table vs secondary sets.
+    pub index_primary_ns: AtomicU64,
+    pub index_secondary_ns: AtomicU64,
     pub ring_ns: AtomicU64,
     pub lookup_ns: AtomicU64,
 }
@@ -93,6 +103,8 @@ pub struct MachineStats {
 pub struct MachineOpts {
     pub arena: ArenaOpts,
     pub ring_capacity: usize,
+    /// Objects the indexes are sized for (§4 "capacity assertion").
+    pub capacity: usize,
 }
 
 impl Default for MachineOpts {
@@ -100,21 +112,23 @@ impl Default for MachineOpts {
         Self {
             arena: ArenaOpts::default(),
             ring_capacity: 1 << 24,
+            capacity: 1 << 20,
         }
     }
 }
 
 pub struct Machine {
     arena: ArenaWriter,
-    index: WriteHandle<Maps, IndexOp>,
+    index: IndexWriter,
     ring: Arc<Ring>,
     interner: Arc<Interner>,
     next_index: u64,
+    /// Batch tag for copy-on-write ownership; incremented per `apply`.
+    batch: u64,
     next_id: u32,
     free_ids: Vec<u32>,
-    /// Entries written in the current batch, not yet published.
-    pending: FxHashMap<Key, Option<Entry>>,
-    /// Slots replaced in this batch, retired together after publish.
+    /// Slots and index blocks replaced in this batch, retired together
+    /// after publish.
     retiring: Vec<u64>,
     label_buf: String,
     pub stats: Arc<MachineStats>,
@@ -124,23 +138,47 @@ pub struct Machine {
 #[derive(Clone)]
 pub struct Reader {
     pub arena: Arc<ArenaShared>,
-    index: ReadHandle<Maps>,
+    snap: Arc<Published>,
+    table: Table,
+    sets: Sets,
     pub ring: Arc<Ring>,
     pub interner: Arc<Interner>,
     pub stats: Arc<MachineStats>,
 }
 
+/// Everything one batch needs, borrowed disjointly from the machine.
+struct Batch<'a> {
+    cow: Cow<'a>,
+    index: &'a mut IndexWriter,
+    ring: &'a Ring,
+    interner: &'a Interner,
+    next_index: &'a mut u64,
+    next_id: &'a mut u32,
+    free_ids: &'a mut Vec<u32>,
+    label_buf: &'a mut String,
+    stats: &'a MachineStats,
+}
+
 impl Machine {
     pub fn new(opts: MachineOpts) -> (Machine, Reader) {
-        let arena = ArenaWriter::new(opts.arena);
-        let (mut w, r) = left_right::new::<Maps, IndexOp>();
-        w.publish();
+        let mut arena = ArenaWriter::new(opts.arena);
+        let mut retiring = Vec::new();
+        let (w, published) = {
+            let mut cow = Cow {
+                arena: &mut arena,
+                batch: 0,
+                retired: &mut retiring,
+            };
+            IndexWriter::new(&mut cow, opts.capacity)
+        };
         let ring = Arc::new(Ring::new(opts.ring_capacity));
         let interner = Arc::new(Interner::default());
         let stats = Arc::new(MachineStats::default());
         let reader = Reader {
             arena: arena.shared.clone(),
-            index: r,
+            snap: published,
+            table: w.table,
+            sets: w.sets,
             ring: ring.clone(),
             interner: interner.clone(),
             stats: stats.clone(),
@@ -152,10 +190,10 @@ impl Machine {
                 ring,
                 interner,
                 next_index: 1,
+                batch: 1,
                 next_id: 0,
                 free_ids: Vec::new(),
-                pending: FxHashMap::default(),
-                retiring: Vec::new(),
+                retiring,
                 label_buf: String::new(),
                 stats,
             },
@@ -167,47 +205,48 @@ impl Machine {
         self.next_index - 1
     }
 
-    fn current(&self, key: &Key) -> Option<Entry> {
-        if let Some(e) = self.pending.get(key) {
-            return *e;
-        }
-        self.index.enter().and_then(|m| m.primary.get(key).copied())
-    }
-
-    fn alloc_id(&mut self) -> u32 {
-        self.free_ids.pop().unwrap_or_else(|| {
-            let id = self.next_id;
-            self.next_id += 1;
-            id
-        })
-    }
-
     /// Apply one batch. Returns the new resourceVersion per operation.
     pub fn apply(&mut self, ops: &[Op]) -> Vec<Result<u64, ApplyError>> {
         let t0 = Instant::now();
         self.arena.drain_retired();
         let guard = crossbeam_epoch::pin();
         let mut results = Vec::with_capacity(ops.len());
-        self.pending.clear();
-        for op in ops {
-            let r = match op {
-                Op::Put {
-                    key,
-                    expected_rv,
-                    bytes,
-                } => self.put(key, *expected_rv, bytes, &guard),
-                Op::Delete { key, expected_rv } => self.delete(key, *expected_rv, &guard),
+        {
+            let mut b = Batch {
+                cow: Cow {
+                    arena: &mut self.arena,
+                    batch: self.batch,
+                    retired: &mut self.retiring,
+                },
+                index: &mut self.index,
+                ring: &self.ring,
+                interner: &self.interner,
+                next_index: &mut self.next_index,
+                next_id: &mut self.next_id,
+                free_ids: &mut self.free_ids,
+                label_buf: &mut self.label_buf,
+                stats: &self.stats,
             };
-            if r.is_err() {
-                self.stats.conflicts.fetch_add(1, Relaxed);
+            for op in ops {
+                let r = match op {
+                    Op::Put {
+                        key,
+                        expected_rv,
+                        bytes,
+                    } => b.put(key, *expected_rv, bytes),
+                    Op::Delete { key, expected_rv } => b.delete(key, *expected_rv),
+                };
+                if r.is_err() {
+                    self.stats.conflicts.fetch_add(1, Relaxed);
+                }
+                results.push(r);
             }
-            results.push(r);
         }
         let published = self.next_index - 1;
-        self.index.append(IndexOp::Published(published));
         let tf = Instant::now();
-        self.index.publish();
+        self.index.publish(published);
         let flip = tf.elapsed().as_nanos() as u64;
+        self.batch += 1;
         if !self.retiring.is_empty() {
             let shared = self.arena.shared.clone();
             let slots = std::mem::take(&mut self.retiring);
@@ -225,6 +264,12 @@ impl Machine {
         }
         guard.flush();
         drop(guard);
+        self.stats
+            .index_primary_ns
+            .store(self.index.primary_ns, Relaxed);
+        self.stats
+            .index_secondary_ns
+            .store(self.index.secondary_ns, Relaxed);
         self.stats.last_flip_ns.store(flip, Relaxed);
         self.stats.flip_ns_total.fetch_add(flip, Relaxed);
         self.stats
@@ -233,6 +278,29 @@ impl Machine {
         self.stats.batches.fetch_add(1, Relaxed);
         self.stats.applied.fetch_add(ops.len() as u64, Relaxed);
         results
+    }
+
+    pub fn arena(&self) -> &ArenaWriter {
+        &self.arena
+    }
+}
+
+impl Batch<'_> {
+    #[inline]
+    fn ikey(&self, key: &Key) -> IKey {
+        IKey {
+            kind: key.kind,
+            ns: self.interner.intern(&key.ns),
+            name: self.interner.intern(&key.name),
+        }
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        self.free_ids.pop().unwrap_or_else(|| {
+            let id = *self.next_id;
+            *self.next_id += 1;
+            id
+        })
     }
 
     fn check(cur: Option<Entry>, expected: Option<u64>) -> Result<(), ApplyError> {
@@ -246,25 +314,17 @@ impl Machine {
         }
     }
 
-    fn put(
-        &mut self,
-        key: &Key,
-        expected: Option<u64>,
-        bytes: &Bytes,
-        _guard: &crossbeam_epoch::Guard,
-    ) -> Result<u64, ApplyError> {
+    fn put(&mut self, key: &Key, expected: Option<u64>, bytes: &Bytes) -> Result<u64, ApplyError> {
         let t0 = Instant::now();
-        let cur = self.current(key);
+        let ik = self.ikey(key);
+        let cur = self.index.get(self.cow.shared(), ik);
         Self::check(cur, expected)?;
         let t1 = Instant::now();
         let p = partial::decode(layout_of(key.kind), bytes).map_err(|e| ApplyError::Decode(e.0))?;
-        let mut buf = std::mem::take(&mut self.label_buf);
-        let new = derive(&self.interner, &p, &mut buf);
-        self.label_buf = buf;
+        let new = derive(self.interner, &p, self.label_buf);
         let t2 = Instant::now();
-        let rv = self.next_index;
-        self.next_index += 1;
-        let (offset, seq) = self.arena.put(key.kind, rv, bytes);
+        let rv = *self.next_index;
+        let (offset, seq) = self.cow.arena.put(key.kind, rv, bytes);
         let t3 = Instant::now();
         let id = match cur {
             Some(old) => old.id,
@@ -277,29 +337,33 @@ impl Machine {
             rv,
             id,
         };
-        self.pending.insert(key.clone(), Some(entry));
-        self.index.append(IndexOp::Upsert {
-            key: key.clone(),
-            entry,
-            new,
-        });
+        if self.index.upsert(&mut self.cow, ik, entry, new).is_err() {
+            // Nothing was published; give the slot back and keep the log
+            // index unchanged.
+            self.cow.free(offset);
+            if cur.is_none() {
+                self.free_ids.push(id);
+            }
+            return Err(ApplyError::CapacityExceeded);
+        }
+        *self.next_index += 1;
         let t5 = Instant::now();
         self.ring.append(Record {
             index: rv,
             offset,
             seq,
             prev_rv: cur.map(|e| e.rv).unwrap_or(0),
-            ns_id: self.interner.intern(&key.ns),
-            name_id: self.interner.intern(&key.name),
+            ns_id: ik.ns,
+            name_id: ik.name,
             kind: key.kind,
             op: OP_PUT,
             ..Default::default()
         });
         if let Some(old) = cur {
-            self.retiring.push(old.offset);
+            self.cow.free(old.offset);
         }
         let t6 = Instant::now();
-        let s = &self.stats;
+        let s = self.stats;
         s.lookup_ns.fetch_add((t1 - t0).as_nanos() as u64, Relaxed);
         s.decode_ns.fetch_add((t2 - t1).as_nanos() as u64, Relaxed);
         s.arena_ns.fetch_add((t3 - t2).as_nanos() as u64, Relaxed);
@@ -310,65 +374,84 @@ impl Machine {
         Ok(rv)
     }
 
-    fn delete(
-        &mut self,
-        key: &Key,
-        expected: Option<u64>,
-        _guard: &crossbeam_epoch::Guard,
-    ) -> Result<u64, ApplyError> {
-        let cur = self.current(key).ok_or(ApplyError::NotFound)?;
+    fn delete(&mut self, key: &Key, expected: Option<u64>) -> Result<u64, ApplyError> {
+        let ik = self.ikey(key);
+        let cur = self
+            .index
+            .get(self.cow.shared(), ik)
+            .ok_or(ApplyError::NotFound)?;
         Self::check(Some(cur), expected)?;
-        let rv = self.next_index;
-        self.next_index += 1;
-        self.pending.insert(key.clone(), None);
-        self.index.append(IndexOp::Remove {
-            key: key.clone(),
-            id: cur.id,
-        });
+        let rv = *self.next_index;
+        *self.next_index += 1;
+        self.index.remove(&mut self.cow, ik, cur.id);
         self.free_ids.push(cur.id);
         self.ring.append(Record {
             index: rv,
             offset: cur.offset,
             seq: cur.seq,
             prev_rv: cur.rv,
-            ns_id: self.interner.intern(&key.ns),
-            name_id: self.interner.intern(&key.name),
+            ns_id: ik.ns,
+            name_id: ik.name,
             kind: key.kind,
             op: OP_DELETE,
             ..Default::default()
         });
-        self.retiring.push(cur.offset);
+        self.cow.free(cur.offset);
         Ok(rv)
-    }
-
-    pub fn arena(&self) -> &ArenaWriter {
-        &self.arena
     }
 }
 
 impl Reader {
+    /// Interned form of `key`, if both its namespace and name have ever
+    /// been seen (otherwise the object cannot exist).
+    #[inline]
+    pub fn ikey(&self, key: &Key) -> Option<IKey> {
+        Some(IKey {
+            kind: key.kind,
+            ns: self.interner.lookup(&key.ns)?,
+            name: self.interner.lookup(&key.name)?,
+        })
+    }
+
+    /// The current snapshot. Index blocks and object bytes it points at
+    /// stay valid while an epoch pin taken before this call is held.
+    #[inline]
+    pub fn snapshot(&self) -> Snap {
+        **self.snap.load()
+    }
+
+    #[inline]
+    fn view(&self) -> View<'_> {
+        View {
+            arena: &self.arena,
+            table: self.table,
+            sets: self.sets,
+            snap: self.snapshot(),
+        }
+    }
+
     /// Run `f` on the object's bytes and version, under an epoch pin so the
     /// slot cannot be recycled meanwhile. No copy.
     pub fn get<R>(&self, key: &Key, f: impl FnOnce(&[u8], u64) -> R) -> Option<R> {
         let _g = crossbeam_epoch::pin();
-        let entry = {
-            let m = self.index.enter()?;
-            m.primary.get(key).copied()?
-        };
+        let ik = self.ikey(key)?;
+        let entry = self.view().get(ik)?;
         Some(self.arena.with_bytes(entry.offset, |b| f(b, entry.rv)))
     }
 
     pub fn rv(&self, key: &Key) -> Option<u64> {
-        self.index.enter()?.primary.get(key).map(|e| e.rv)
+        let _g = crossbeam_epoch::pin();
+        let ik = self.ikey(key)?;
+        self.view().get(ik).map(|e| e.rv)
     }
 
     /// Published log index.
     pub fn index(&self) -> u64 {
-        self.index.enter().map(|m| m.index).unwrap_or(0)
+        self.snapshot().index
     }
 
     pub fn len(&self) -> usize {
-        self.index.enter().map(|m| m.primary.len()).unwrap_or(0)
+        self.snapshot().len as usize
     }
 
     pub fn is_empty(&self) -> bool {
@@ -380,32 +463,25 @@ impl Reader {
         let Some(id) = self.interner.lookup(node) else {
             return Vec::new();
         };
-        self.index
-            .enter()
-            .and_then(|m| m.by_node.get(&id).map(|b| b.iter().collect()))
-            .unwrap_or_default()
+        let _g = crossbeam_epoch::pin();
+        self.view().set_members(SET_NODE, id)
     }
 
     pub fn count_label(&self, kv: &str) -> u64 {
         let Some(id) = self.interner.lookup(kv) else {
             return 0;
         };
-        self.index
-            .enter()
-            .and_then(|m| m.labels.get(&id).map(|b| b.len()))
-            .unwrap_or(0)
+        let _g = crossbeam_epoch::pin();
+        self.view().set_len(SET_LABEL, id)
     }
 
-    /// Visit every object's bytes; holds the read side for the duration.
-    pub fn scan(&self, mut f: impl FnMut(&Key, &[u8], u64)) -> usize {
+    /// Visit every object's bytes. Holds one snapshot and an epoch pin for
+    /// the duration; the applier is never waited on.
+    pub fn scan(&self, mut f: impl FnMut(IKey, &[u8], u64)) -> usize {
         let _g = crossbeam_epoch::pin();
-        let Some(m) = self.index.enter() else {
-            return 0;
-        };
-        for (k, e) in m.primary.iter() {
-            self.arena.with_bytes(e.offset, |b| f(k, b, e.rv));
-        }
-        m.primary.len()
+        let v = self.view();
+        v.for_each(|k, e| self.arena.with_bytes(e.offset, |b| f(k, b, e.rv)));
+        v.snap.len as usize
     }
 }
 
@@ -442,16 +518,21 @@ mod tests {
         }
     }
 
-    #[test]
-    fn put_cas_delete_and_indexes() {
-        let (mut m, r) = Machine::new(MachineOpts {
+    fn small() -> MachineOpts {
+        MachineOpts {
             arena: ArenaOpts {
-                chunk_size: 1 << 20,
+                chunk_size: 1 << 22,
                 max_chunks: 8,
                 hugepages: false,
             },
             ring_capacity: 16,
-        });
+            capacity: 1000,
+        }
+    }
+
+    #[test]
+    fn put_cas_delete_and_indexes() {
+        let (mut m, r) = Machine::new(small());
         let res = m.apply(&[
             Op::Put {
                 key: key("a"),
@@ -507,15 +588,62 @@ mod tests {
         assert_eq!(res, vec![Ok(5)]);
         assert!(r.get(&key("b"), |_, _| ()).is_none());
         assert_eq!(r.len(), 2);
+        assert_eq!(r.scan(|_, _, _| ()), 2);
         // The ring has one record per op, including the conflict-free ones only.
         let mut recs = Vec::new();
         assert_eq!(r.ring.read(0, 100, &mut recs), Ok(5));
         assert_eq!(recs.iter().filter(|x| x.op == OP_DELETE).count(), 1);
         assert_eq!(r.interner.resolve(recs[0].name_id).as_deref(), Some("a"));
-        // Retired slots come back after the epoch advances.
-        for _ in 0..3 {
+        // Retired slots come back once the global epoch advances, which
+        // crossbeam does every so many pins and only when no thread (in
+        // the whole test process) holds an older pin.
+        for _ in 0..5000 {
+            if m.arena().free_list_len() >= 1 {
+                break;
+            }
             m.apply(&[]);
+            std::thread::yield_now();
         }
         assert!(m.arena().free_list_len() >= 1);
+    }
+
+    #[test]
+    fn a_reader_holding_a_snapshot_sees_it_unchanged() {
+        let (mut m, r) = Machine::new(small());
+        m.apply(&[Op::Put {
+            key: key("a"),
+            expected_rv: None,
+            bytes: pod("a", "n1", "web"),
+        }]);
+        let g = crossbeam_epoch::pin();
+        let s1 = r.snapshot();
+        for i in 0..50 {
+            m.apply(&[Op::Put {
+                key: key("a"),
+                expected_rv: None,
+                bytes: pod("a", &format!("n{i}"), "web"),
+            }]);
+        }
+        let v = View {
+            arena: &r.arena,
+            table: r.table,
+            sets: r.sets,
+            snap: s1,
+        };
+        let e = v.get(r.ikey(&key("a")).unwrap()).unwrap();
+        assert_eq!(e.rv, 1);
+        let node = r.arena.with_bytes(e.offset, |b| {
+            partial::decode(Layout::Pod, b)
+                .unwrap()
+                .node_name
+                .to_string()
+        });
+        assert_eq!(node, "n1");
+        assert_eq!(
+            v.set_members(SET_NODE, r.interner.lookup("n1").unwrap()),
+            vec![0]
+        );
+        assert_eq!(r.rv(&key("a")), Some(51));
+        drop(g);
     }
 }

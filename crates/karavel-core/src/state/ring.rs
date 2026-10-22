@@ -98,34 +98,59 @@ impl Ring {
 }
 
 /// Append-only string interner shared between the writer (which interns)
-/// and readers (which resolve). Strings are never freed in Phase 0.
-#[derive(Default)]
+/// and readers (which look up and resolve). Strings are never freed in
+/// Phase 0. The string → id side is sharded so reader lookups do not all
+/// bounce one lock's cache line.
 pub struct Interner {
-    by_str: RwLock<rustc_hash::FxHashMap<Arc<str>, u32>>,
+    by_str: Vec<RwLock<rustc_hash::FxHashMap<Arc<str>, u32>>>,
     by_id: RwLock<Vec<Arc<str>>>,
 }
 
+const SHARDS: usize = 64;
+
+impl Default for Interner {
+    fn default() -> Self {
+        Interner {
+            by_str: (0..SHARDS).map(|_| RwLock::default()).collect(),
+            by_id: RwLock::default(),
+        }
+    }
+}
+
 impl Interner {
+    #[inline]
+    fn shard(&self, s: &str) -> &RwLock<rustc_hash::FxHashMap<Arc<str>, u32>> {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = rustc_hash::FxBuildHasher.build_hasher();
+        h.write(s.as_bytes());
+        &self.by_str[(h.finish() as usize) % SHARDS]
+    }
+
     pub fn intern(&self, s: &Arc<str>) -> u32 {
-        if let Some(&id) = self.by_str.read().unwrap().get(s) {
+        let shard = self.shard(s);
+        if let Some(&id) = shard.read().unwrap().get(&**s) {
             return id;
         }
         let mut ids = self.by_id.write().unwrap();
+        let mut m = shard.write().unwrap();
+        if let Some(&id) = m.get(&**s) {
+            return id;
+        }
         let id = ids.len() as u32;
         ids.push(s.clone());
-        self.by_str.write().unwrap().insert(s.clone(), id);
+        m.insert(s.clone(), id);
         id
     }
 
     pub fn intern_str(&self, s: &str) -> u32 {
-        if let Some(&id) = self.by_str.read().unwrap().get(s) {
+        if let Some(&id) = self.shard(s).read().unwrap().get(s) {
             return id;
         }
         self.intern(&Arc::from(s))
     }
 
     pub fn lookup(&self, s: &str) -> Option<u32> {
-        self.by_str.read().unwrap().get(s).copied()
+        self.shard(s).read().unwrap().get(s).copied()
     }
 
     pub fn resolve(&self, id: u32) -> Option<Arc<str>> {

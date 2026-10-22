@@ -132,6 +132,20 @@ impl ArenaShared {
         unsafe { std::slice::from_raw_parts(self.locate(offset).add(HEADER), len) }
     }
 
+    /// Mutable payload of a slot. Only the writer may call this, and only
+    /// on a slot no published snapshot can reach (one it allocated in the
+    /// current batch).
+    ///
+    /// # Safety
+    /// The caller guarantees no reader can observe the slot.
+    #[inline]
+    #[allow(clippy::mut_from_ref)] // the caller's unsafe contract above is the exclusivity proof
+    pub unsafe fn bytes_mut(&self, offset: u64) -> &mut [u8] {
+        let h = self.header(offset);
+        let len = h.len.load(Relaxed) as usize;
+        std::slice::from_raw_parts_mut(self.locate(offset).add(HEADER), len)
+    }
+
     /// Object bytes at any offset, including large objects.
     #[inline]
     pub fn with_bytes<R>(&self, offset: u64, f: impl FnOnce(&[u8]) -> R) -> R {
@@ -242,10 +256,37 @@ impl ArenaWriter {
 
     /// Allocate a slot and copy `bytes` in. Returns (offset, seq).
     pub fn put(&mut self, kind: u8, rv: u64, bytes: &[u8]) -> (u64, u64) {
-        self.shared.stats.allocs.fetch_add(1, Relaxed);
         let Some(class) = ArenaShared::class_of(bytes.len()) else {
+            self.shared.stats.allocs.fetch_add(1, Relaxed);
             return self.put_large(kind, rv, bytes);
         };
+        self.alloc_in(class, kind, rv, bytes.len(), Some(bytes))
+    }
+
+    /// Allocate a zeroed slot of `len` payload bytes in a size class (so
+    /// `len` ≤ the largest class). Returns (offset, seq). Used for index
+    /// blocks, which the writer then fills through [`ArenaShared::bytes_mut`].
+    pub fn alloc_zeroed(&mut self, kind: u8, rv: u64, len: usize) -> (u64, u64) {
+        let class = ArenaShared::class_of(len).expect("block larger than the largest class");
+        self.alloc_in(class, kind, rv, len, None)
+    }
+
+    /// Like [`alloc_zeroed`](Self::alloc_zeroed) but leaves the payload as
+    /// it was; the caller overwrites all of it.
+    pub fn alloc_uninit(&mut self, kind: u8, rv: u64, len: usize) -> (u64, u64) {
+        let class = ArenaShared::class_of(len).expect("block larger than the largest class");
+        self.alloc_in(class, kind, rv, len, Some(&[]))
+    }
+
+    fn alloc_in(
+        &mut self,
+        class: usize,
+        kind: u8,
+        rv: u64,
+        len: usize,
+        bytes: Option<&[u8]>,
+    ) -> (u64, u64) {
+        self.shared.stats.allocs.fetch_add(1, Relaxed);
         let size = CLASSES[class];
         let (offset, reused) = match self.free[class].pop() {
             Some(off) => (off, true),
@@ -273,9 +314,13 @@ impl ArenaWriter {
         };
         unsafe {
             let dst = self.shared.locate(offset).add(HEADER);
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            match bytes {
+                Some(b) if b.len() == len => std::ptr::copy_nonoverlapping(b.as_ptr(), dst, len),
+                Some(_) => {}
+                None => std::ptr::write_bytes(dst, 0, len),
+            }
         }
-        h.len.store(bytes.len() as u64, Relaxed);
+        h.len.store(len as u64, Relaxed);
         h.rv.store(rv, Relaxed);
         h.class.store(class as u64 | ((kind as u64) << 8), Relaxed);
         h.seq.store(seq, Release);

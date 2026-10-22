@@ -36,6 +36,15 @@ pub struct StateArgs {
     pub chunk_mib: usize,
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub hugepages: bool,
+    /// Fraction of updates that move the pod to a random node (and so
+    /// touch the secondary indexes); the rest keep nodeName and labels,
+    /// like status updates do.
+    #[arg(long, default_value_t = 0.01)]
+    pub move_frac: f64,
+    /// Target gets per second per reader (0 = unpaced, which on a laptop
+    /// mostly measures SMT interference with the applier).
+    #[arg(long, default_value_t = 0)]
+    pub read_rate: u64,
     /// Seconds between full scans by each reader (0 = never).
     #[arg(long, default_value_t = 5)]
     pub scan_every: u64,
@@ -144,6 +153,7 @@ pub fn run(a: StateArgs) {
             hugepages: a.hugepages,
         },
         ring_capacity: 1 << 24,
+        capacity: a.pods,
     });
     let tpl = template(a.object_bytes, "node-00000");
     eprintln!("template pod: {} bytes", tpl.bytes.len());
@@ -160,11 +170,12 @@ pub fn run(a: StateArgs) {
     let rss0 = rss_mib();
     let t = Instant::now();
     let mut ops = Vec::with_capacity(a.batch);
+    let mut node_of: Vec<u32> = (0..a.pods).map(|i| (i % a.nodes) as u32).collect();
     for i in 0..a.pods {
         ops.push(Op::Put {
             key: keys[i].clone(),
             expected_rv: Some(0),
-            bytes: tpl.pod(i, i % a.nodes),
+            bytes: tpl.pod(i, node_of[i] as usize),
         });
         if ops.len() == a.batch || i + 1 == a.pods {
             let r = m.apply(&ops);
@@ -197,12 +208,27 @@ pub fn run(a: StateArgs) {
         let scans = scans.clone();
         let scan_every = a.scan_every;
         let nodes = a.nodes;
+        let read_rate = a.read_rate;
         handles.push(std::thread::spawn(move || {
             let mut rng = fastrand::Rng::with_seed(r as u64 + 1);
             let mut last_scan = Instant::now();
             let mut last_node = Instant::now();
             let mut n = 0u64;
+            // Pace in chunks of 256 gets so the sleep granularity is coarse.
+            let chunk = Duration::from_secs_f64(if read_rate > 0 {
+                256.0 / read_rate as f64
+            } else {
+                0.0
+            });
+            let mut next = Instant::now();
             while !stop.load(Relaxed) {
+                if read_rate > 0 && n % 256 == 0 {
+                    let now = Instant::now();
+                    if now < next {
+                        std::thread::sleep(next - now);
+                    }
+                    next += chunk;
+                }
                 let k = &keys[rng.usize(..keys.len())];
                 let ok = reader
                     .get(k, |b, rv| rv > 0 && !b.is_empty())
@@ -284,10 +310,13 @@ pub fn run(a: StateArgs) {
         for _ in 0..a.batch {
             let i = rng.usize(..a.pods);
             let rv = reader.rv(&keys[i]).unwrap_or(0);
+            if rng.f64() < a.move_frac {
+                node_of[i] = rng.usize(..a.nodes) as u32;
+            }
             ops.push(Op::Put {
                 key: keys[i].clone(),
                 expected_rv: Some(rv),
-                bytes: tpl.pod(i, rng.usize(..a.nodes)),
+                bytes: tpl.pod(i, node_of[i] as usize),
             });
         }
         let t = Instant::now();
@@ -389,6 +418,16 @@ pub fn run(a: StateArgs) {
         "{:<40} {:>12}",
         "per-op µs: index append",
         per(&reader.stats.index_ns)
+    );
+    println!(
+        "{:<40} {:>12}",
+        "per-op µs:   of which primary map",
+        per(&reader.stats.index_primary_ns)
+    );
+    println!(
+        "{:<40} {:>12}",
+        "per-op µs:   of which bitmaps",
+        per(&reader.stats.index_secondary_ns)
     );
     println!(
         "{:<40} {:>12}",
