@@ -139,6 +139,8 @@ pub struct Meta {
     pub labels: BTreeMap<String, String>,
     /// `spec.nodeName` for pods, empty otherwise.
     pub node_name: String,
+    /// `spec.clusterIP` for services, empty otherwise.
+    pub cluster_ip: String,
     /// Node: `Ready` condition True. Pod: `status.phase == Running`.
     pub ready: bool,
 }
@@ -238,7 +240,7 @@ impl Filter {
             && self
                 .fields
                 .as_ref()
-                .is_none_or(|f| f.matches(&m.name, &m.namespace, &m.node_name))
+                .is_none_or(|f| f.matches(&m.name, &m.namespace, &m.node_name, &m.cluster_ip))
     }
 }
 
@@ -347,7 +349,15 @@ impl Store {
             })
             .collect();
         Store {
-            rv: AtomicU64::new(1),
+            // Start above any version a previous in-memory instance handed
+            // out, so a client watching from its last version after a
+            // gateway restart sees new events rather than a silent gap.
+            rv: AtomicU64::new(
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(1),
+            ),
             uid: AtomicU64::new(1),
             tables,
             stats: Stats::default(),
@@ -385,6 +395,11 @@ impl Store {
         } else {
             String::new()
         };
+        let cluster_ip = if kind.kind == "Service" {
+            v["spec"]["clusterIP"].as_str().unwrap_or("").to_string()
+        } else {
+            String::new()
+        };
         let ready = match kind.kind {
             "Node" => v["status"]["conditions"].as_array().is_some_and(|cs| {
                 cs.iter()
@@ -398,6 +413,7 @@ impl Store {
             namespace: md["namespace"].as_str().unwrap_or("").to_string(),
             labels,
             node_name,
+            cluster_ip,
             ready,
         }
     }
@@ -496,6 +512,9 @@ impl Store {
             .as_str()
             .unwrap_or("")
             .to_string();
+        if k == POD {
+            crate::defaults::pod(&mut v);
+        }
         let uid = self.uid.fetch_add(1, Relaxed);
         v["metadata"]["uid"] = Value::String(format!("00000000-0000-4000-8000-{uid:012x}"));
         v["metadata"]["creationTimestamp"] = Value::String(rfc3339_now());
@@ -767,11 +786,48 @@ impl Store {
         Ok(obj)
     }
 
-    pub fn delete(&self, k: usize, ns: &str, name: &str) -> Result<Arc<Obj>, ApiError> {
+    /// Delete. A pod bound to a node with a grace period is deleted the
+    /// way the apiserver does it: `deletionTimestamp` and
+    /// `deletionGracePeriodSeconds` are set and a MODIFIED event goes out;
+    /// the kubelet stops the containers and deletes again with grace 0,
+    /// which removes it. `grace` is the request's `gracePeriodSeconds`
+    /// (None = the pod's `terminationGracePeriodSeconds`).
+    pub fn delete(
+        &self,
+        k: usize,
+        ns: &str,
+        name: &str,
+        grace: Option<i64>,
+    ) -> Result<Arc<Obj>, ApiError> {
         let t = &self.tables[k];
         let kind = t.kind;
         let key = Self::key(kind, ns, name);
         let mut inner = t.inner.lock().unwrap();
+        if k == POD && grace != Some(0) {
+            let Some(old) = inner.objs.get(&key).cloned() else {
+                return Err(ApiError::not_found(&format!("pods \"{name}\"")));
+            };
+            if !old.meta.node_name.is_empty() {
+                let mut v = Self::decode(&old);
+                let period = grace
+                    .or_else(|| v["spec"]["terminationGracePeriodSeconds"].as_i64())
+                    .unwrap_or(30);
+                if v["metadata"]["deletionTimestamp"].is_null() {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    v["metadata"]["deletionTimestamp"] =
+                        Value::String(crate::proto::rfc3339(now + period, 0, 0));
+                }
+                v["metadata"]["deletionGracePeriodSeconds"] = Value::from(period);
+                let rv = self.rv.fetch_add(1, Relaxed) + 1;
+                let obj = Self::encode(kind, v, rv, old.created, old.writer.clone());
+                inner.insert(key, obj.clone());
+                self.publish(t, &mut inner, EventType::Modified, obj.clone());
+                return Ok(obj);
+            }
+        }
         let old = inner
             .remove(&key)
             .ok_or_else(|| ApiError::not_found(&format!("{} \"{}\"", kind.plural, name)))?;
@@ -982,7 +1038,12 @@ mod tests {
         .unwrap();
         assert_eq!(s.stats.pods_running.load(Relaxed), 1);
         assert_eq!(s.stats.pod_running_latency_us.lock().unwrap().len(), 1);
-        s.delete(POD, "default", "p").unwrap();
+        let graceful = s.delete(POD, "default", "p", Some(5)).unwrap();
+        assert_eq!(s.count(POD), 1);
+        let v: Value = serde_json::from_slice(&graceful.json).unwrap();
+        assert_eq!(v["metadata"]["deletionGracePeriodSeconds"], 5);
+        assert!(v["metadata"]["deletionTimestamp"].is_string());
+        s.delete(POD, "default", "p", Some(0)).unwrap();
         assert_eq!(s.count(POD), 0);
     }
 }

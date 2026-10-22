@@ -39,8 +39,7 @@ pub fn run(a: GatewayArgs) {
             .create(NAMESPACE, "", json!({"metadata": {"name": ns}}))
             .unwrap();
     }
-    let ca = DevCa::new();
-    std::fs::write(dir.join("ca.pem"), ca.ca_pem()).unwrap();
+    let ca = DevCa::load_or_create(&dir);
     let scheme = if a.tls { "https" } else { "http" };
     let _server = if a.tls {
         let (cert_pem, key_pem) = ca.server(addr);

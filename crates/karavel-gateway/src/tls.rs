@@ -157,6 +157,31 @@ impl DevCa {
         DevCa { cert, key }
     }
 
+    /// Reuse the CA in `dir` (`ca.pem`, `ca-key.pem`) if present, else
+    /// create and save one, so agents keep working across gateway restarts.
+    pub fn load_or_create(dir: &std::path::Path) -> Self {
+        let cert_path = dir.join("ca.pem");
+        let key_path = dir.join("ca-key.pem");
+        if let (Ok(cert_pem), Ok(key_pem)) = (
+            std::fs::read_to_string(&cert_path),
+            std::fs::read_to_string(&key_path),
+        ) {
+            if let (Ok(key), Ok(params)) = (
+                rcgen::KeyPair::from_pem(&key_pem),
+                rcgen::CertificateParams::from_ca_cert_pem(&cert_pem),
+            ) {
+                if let Ok(cert) = params.self_signed(&key) {
+                    return DevCa { cert, key };
+                }
+            }
+        }
+        let ca = Self::new();
+        std::fs::create_dir_all(dir).expect("ca dir");
+        std::fs::write(&cert_path, ca.ca_pem()).expect("write ca.pem");
+        std::fs::write(&key_path, ca.key.serialize_pem()).expect("write ca-key.pem");
+        ca
+    }
+
     pub fn ca_pem(&self) -> Vec<u8> {
         self.cert.pem().into_bytes()
     }
@@ -210,6 +235,11 @@ mod tests {
             common_name(der[0].as_ref()).as_deref(),
             Some("system:node:n1")
         );
+        let dir = std::env::temp_dir().join(format!("karavel-devca-{}", std::process::id()));
+        let a = DevCa::load_or_create(&dir);
+        let b = DevCa::load_or_create(&dir);
+        assert_eq!(a.key.serialize_pem(), b.key.serialize_pem());
+        let _ = std::fs::remove_dir_all(&dir);
         let (scert, skey) = ca.server("127.0.0.1:1".parse().unwrap());
         let _ = server_config(&TlsConfig {
             cert_pem: scert,

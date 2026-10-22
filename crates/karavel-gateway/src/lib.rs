@@ -6,6 +6,7 @@
 //! stock kwok to register nodes, renew Leases, and report pod status.
 
 pub mod api;
+pub mod defaults;
 pub mod proto;
 pub mod selector;
 pub mod smp;

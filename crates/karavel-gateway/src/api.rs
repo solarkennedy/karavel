@@ -549,11 +549,23 @@ async fn item(
     Extension(KindIdx(k)): Extension<KindIdx>,
     cert: Option<Extension<CertPrincipal>>,
     Path(params): Path<HashMap<String, String>>,
+    uri: axum::http::Uri,
     method: Method,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response<Body> {
-    item_or_status(store, k, params, method, headers, body, false, cert).await
+    item_or_status(
+        store,
+        k,
+        params,
+        uri.query().unwrap_or("").to_string(),
+        method,
+        headers,
+        body,
+        false,
+        cert,
+    )
+    .await
 }
 
 async fn status(
@@ -561,17 +573,42 @@ async fn status(
     Extension(KindIdx(k)): Extension<KindIdx>,
     cert: Option<Extension<CertPrincipal>>,
     Path(params): Path<HashMap<String, String>>,
+    uri: axum::http::Uri,
     method: Method,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response<Body> {
-    item_or_status(store, k, params, method, headers, body, true, cert).await
+    item_or_status(
+        store,
+        k,
+        params,
+        uri.query().unwrap_or("").to_string(),
+        method,
+        headers,
+        body,
+        true,
+        cert,
+    )
+    .await
+}
+
+/// `gracePeriodSeconds` from the query or the DeleteOptions body.
+fn grace_period(query: &str, body: &Bytes) -> Option<i64> {
+    for kv in query.split('&') {
+        if let Some(v) = kv.strip_prefix("gracePeriodSeconds=") {
+            return v.parse().ok();
+        }
+    }
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v["gracePeriodSeconds"].as_i64())
 }
 
 async fn item_or_status(
     store: Arc<Store>,
     k: usize,
     params: HashMap<String, String>,
+    params_query: String,
     method: Method,
     headers: HeaderMap,
     body: Bytes,
@@ -653,10 +690,12 @@ async fn item_or_status(
                 Err(e) => error(e),
             }
         }
-        Method::DELETE if !status_only => match store.delete(k, ns, name) {
-            Ok(o) => json_response(StatusCode::OK, o.json.clone()),
-            Err(e) => error(e),
-        },
+        Method::DELETE if !status_only => {
+            match store.delete(k, ns, name, grace_period(&params_query, &body)) {
+                Ok(o) => json_response(StatusCode::OK, o.json.clone()),
+                Err(e) => error(e),
+            }
+        }
         _ => error(ApiError {
             code: 405,
             reason: "MethodNotAllowed",

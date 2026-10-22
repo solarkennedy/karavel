@@ -102,6 +102,8 @@ pub enum Field {
     Name,
     Namespace,
     NodeName,
+    /// `spec.clusterIP` on Services: kubelet lists `spec.clusterIP!=None`.
+    ClusterIp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +137,7 @@ impl FieldSelector {
                 "metadata.name" => Field::Name,
                 "metadata.namespace" => Field::Namespace,
                 "spec.nodeName" => Field::NodeName,
+                "spec.clusterIP" => Field::ClusterIp,
                 other => return Err(format!("field label not supported: {other}")),
             };
             reqs.push(FieldReq {
@@ -146,12 +149,13 @@ impl FieldSelector {
         Ok(FieldSelector(reqs))
     }
 
-    pub fn matches(&self, name: &str, namespace: &str, node_name: &str) -> bool {
+    pub fn matches(&self, name: &str, namespace: &str, node_name: &str, cluster_ip: &str) -> bool {
         self.0.iter().all(|r| {
             let actual = match r.field {
                 Field::Name => name,
                 Field::Namespace => namespace,
                 Field::NodeName => node_name,
+                Field::ClusterIp => cluster_ip,
             };
             (actual == r.value) != r.negate
         })
@@ -176,10 +180,10 @@ mod tests {
     #[test]
     fn fields() {
         let f = FieldSelector::parse("spec.nodeName!=").unwrap();
-        assert!(f.matches("p", "default", "n1"));
-        assert!(!f.matches("p", "default", ""));
+        assert!(f.matches("p", "default", "n1", ""));
+        assert!(!f.matches("p", "default", "", ""));
         let f = FieldSelector::parse("metadata.name=kwok-node-1").unwrap();
-        assert!(f.matches("kwok-node-1", "", ""));
+        assert!(f.matches("kwok-node-1", "", "", ""));
         assert!(FieldSelector::parse("status.phase=Running").is_err());
     }
 }
