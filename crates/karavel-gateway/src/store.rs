@@ -94,7 +94,12 @@ pub struct Obj {
     pub json: Bytes,
     /// When the object was first created in this store (for latency).
     pub created: Instant,
+    /// Principal that last wrote the object (bearer token or cert identity),
+    /// used to deliver Lease renewals only to their holder.
+    pub writer: Writer,
 }
+
+pub type Writer = Option<Arc<str>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventType {
@@ -247,6 +252,8 @@ pub struct Stats {
     pub pods_running: AtomicU64,
     pub events_created: AtomicU64,
     pub unknown_routes: AtomicU64,
+    /// Requests that carried a bearer token.
+    pub authed: AtomicU64,
     /// Distinct unhandled `METHOD /path`s, logged once each.
     pub unknown: Mutex<std::collections::BTreeSet<String>>,
     /// Microseconds from pod creation to `Running`, one sample per pod.
@@ -339,7 +346,13 @@ impl Store {
         }
     }
 
-    fn encode(kind: &KindInfo, mut v: Value, rv: u64, created: Instant) -> Arc<Obj> {
+    fn encode(
+        kind: &KindInfo,
+        mut v: Value,
+        rv: u64,
+        created: Instant,
+        writer: Writer,
+    ) -> Arc<Obj> {
         v["metadata"]["resourceVersion"] = Value::String(rv.to_string());
         let meta = Self::extract_meta(kind, &v);
         let json = Bytes::from(serde_json::to_vec(&v).expect("json encode"));
@@ -348,6 +361,7 @@ impl Store {
             meta,
             json,
             created,
+            writer,
         })
     }
 
@@ -385,7 +399,17 @@ impl Store {
     }
 
     /// Create. `ns` is the URL namespace (ignored for cluster-scoped kinds).
-    pub fn create(&self, k: usize, ns: &str, mut v: Value) -> Result<Arc<Obj>, ApiError> {
+    pub fn create(&self, k: usize, ns: &str, v: Value) -> Result<Arc<Obj>, ApiError> {
+        self.create_as(k, ns, v, None)
+    }
+
+    pub fn create_as(
+        &self,
+        k: usize,
+        ns: &str,
+        mut v: Value,
+        writer: Writer,
+    ) -> Result<Arc<Obj>, ApiError> {
         let t = &self.tables[k];
         let kind = t.kind;
         v["kind"] = Value::String(kind.kind.to_string());
@@ -428,7 +452,7 @@ impl Store {
             )));
         }
         let rv = self.rv.fetch_add(1, Relaxed) + 1;
-        let obj = Self::encode(kind, v, rv, Instant::now());
+        let obj = Self::encode(kind, v, rv, Instant::now(), writer);
         inner.insert(key, obj.clone());
         self.on_replace(k, None, &obj);
         self.publish(t, &mut inner, EventType::Added, obj.clone());
@@ -504,6 +528,16 @@ impl Store {
         name: &str,
         body: &[u8],
     ) -> Option<Result<Arc<Obj>, ApiError>> {
+        self.renew_lease_as(ns, name, body, None)
+    }
+
+    pub fn renew_lease_as(
+        &self,
+        ns: &str,
+        name: &str,
+        body: &[u8],
+        writer: Writer,
+    ) -> Option<Result<Arc<Obj>, ApiError>> {
         const KEY: &[u8] = b"\"resourceVersion\":\"";
         let p = body.windows(KEY.len()).position(|w| w == KEY)? + KEY.len();
         let end = body[p..].iter().position(|&c| c == b'"')? + p;
@@ -531,6 +565,7 @@ impl Store {
             meta: old.meta.clone(),
             json: Bytes::from(out),
             created: old.created,
+            writer,
         });
         inner.insert(key, obj.clone());
         self.publish(t, &mut inner, EventType::Modified, obj.clone());
@@ -547,6 +582,18 @@ impl Store {
         name: &str,
         body: Value,
         status_only: bool,
+    ) -> Result<Arc<Obj>, ApiError> {
+        self.update_as(k, ns, name, body, status_only, None)
+    }
+
+    pub fn update_as(
+        &self,
+        k: usize,
+        ns: &str,
+        name: &str,
+        body: Value,
+        status_only: bool,
+        writer: Writer,
     ) -> Result<Arc<Obj>, ApiError> {
         let t = &self.tables[k];
         let kind = t.kind;
@@ -584,7 +631,7 @@ impl Store {
             current["metadata"]["creationTimestamp"] = ts;
         }
         let rv = self.rv.fetch_add(1, Relaxed) + 1;
-        let obj = Self::encode(kind, current, rv, old.created);
+        let obj = Self::encode(kind, current, rv, old.created, writer);
         inner.insert(key, obj.clone());
         self.on_replace(k, Some(&old), &obj);
         self.publish(t, &mut inner, EventType::Modified, obj.clone());
@@ -653,7 +700,7 @@ impl Store {
         current["kind"] = Value::String(kind.kind.to_string());
         current["apiVersion"] = Value::String(kind.api_version.to_string());
         let rv = self.rv.fetch_add(1, Relaxed) + 1;
-        let obj = Self::encode(kind, current, rv, old.created);
+        let obj = Self::encode(kind, current, rv, old.created, old.writer.clone());
         inner.insert(key, obj.clone());
         self.on_replace(k, Some(&old), &obj);
         self.publish(t, &mut inner, EventType::Modified, obj.clone());
@@ -675,6 +722,7 @@ impl Store {
             meta: old.meta.clone(),
             json: old.json.clone(),
             created: old.created,
+            writer: old.writer.clone(),
         });
         self.publish(t, &mut inner, EventType::Deleted, obj.clone());
         Ok(obj)

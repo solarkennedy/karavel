@@ -648,7 +648,7 @@ Served natively by the gateway, in both protobuf and JSON content types:
 
 | Kind | Verbs a node uses | Rate at 1M nodes | Handling |
 |---|---|---|---|
-| `Lease` (`kube-node-lease`) | create, get, update; list, watch (kwok only) | 100k/s | **heartbeat**: never a log entry; updates the leader's timer wheel (§4). Lease is virtual; get synthesizes it. kwok's Lease informer has no selector, so Lease watch events go only to the holder's connection (Phase 0 finding, `docs/phase0/kwok-2026-10-22.md`) |
+| `Lease` (`kube-node-lease`) | create, get, update; list, watch (kwok only) | 100k/s | **heartbeat**: never a log entry; updates the leader's timer wheel (§4). Lease is virtual; get synthesizes it. kwok's Lease informer has no selector, so a renewal event is delivered only to the principal that last wrote the Lease; creates and deletes to all (implemented; 8 kwok processes: 8.3 → 1.3 events per renewal, `docs/phase0/kwok-2026-10-22.md`) |
 | `Node` | create, get, watch (own), patch/update status | status ~1.65k/s (kwok), on change (kubelet) | log entry; `status.images` to the slow-path blob |
 | `Pod` | list, watch (`spec.nodeName=` field selector), get, create/delete (mirror pods), patch status | status: one per transition; watch: per binding | status patches coalesced by the applier; watch served from the `spec.nodeName` index as a log cursor |
 | `ServiceAccount` token subresource | create | one per pod with a projected token (kubelet only; kwok never) | proxied to the north door initially; it is a JWT signature and moves into the gateway if the proxy rate matters |
@@ -718,7 +718,7 @@ in-process store, no TLS, no protobuf, no link to core. Stock kwok v0.6.0
 runs against it unchanged with zero unhandled routes; the surface it needs
 is exactly the Node, Pod, Lease and Event rows above plus Namespace. The
 Lease PUT fast path (version spliced into the client's bytes, nothing
-decoded) is implemented. Measured costs and what kwok actually sends are in
+decoded) and holder-only delivery of Lease renewals are implemented. Measured costs and what kwok actually sends are in
 `docs/phase0/kwok-2026-10-22.md`.
 
 ### Upward path
@@ -987,11 +987,6 @@ ClusterLoader2 density and load.
   affinity makes every pod want the same node. Candidate fixes: proposers
   share a short-lived view of pending choices, or pods with identical
   constraints route to one proposer.
-- Lease watch fan-out (§6b): stock kwok's Lease informer watches the whole
-  `kube-node-lease` namespace, so P kwok processes receive P copies of every
-  renewal, 10M events/s at k8s-1M's 100 processes. Deliver Lease events only
-  to the holder's connection, keyed by `holderIdentity`, and confirm stock
-  kwok tolerates not seeing other holders' leases (it only reads its own).
 - Spread-group memory for hostname-keyed constraints at 1M nodes (§6): dense
   counters are 4 MB per group; thousands of ReplicaSets with hostname spread
   would need a sparse representation.

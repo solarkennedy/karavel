@@ -24,6 +24,9 @@ use tokio::sync::broadcast::error::RecvError;
 #[derive(Clone, Copy)]
 struct KindIdx(usize);
 
+/// Bearer-token requests seen, for the harness (process-wide is fine).
+pub static AUTHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[derive(Deserialize, Default, Debug)]
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
@@ -136,6 +139,28 @@ fn parse_body(body: &Bytes) -> Result<Value, ApiError> {
     serde_json::from_slice(body).map_err(|e| ApiError::bad_request(format!("invalid body: {e}")))
 }
 
+/// The caller's identity. A bearer token when present; otherwise the
+/// `Impersonate-User` header, which is the only identity client-go sends
+/// over plain HTTP (it withholds tokens and basic auth unless the scheme
+/// is https). Node mTLS replaces both once TLS lands.
+fn principal(headers: &HeaderMap) -> Option<Arc<str>> {
+    if let Some(v) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(tok) = v
+            .strip_prefix("Bearer ")
+            .or_else(|| v.strip_prefix("bearer "))
+        {
+            AUTHED.fetch_add(1, Relaxed);
+            return Some(Arc::from(tok.trim()));
+        }
+    }
+    let u = headers.get("impersonate-user")?.to_str().ok()?;
+    AUTHED.fetch_add(1, Relaxed);
+    Some(Arc::from(u.trim()))
+}
+
 fn is_true(s: &Option<String>) -> bool {
     matches!(s.as_deref(), Some("true") | Some("1"))
 }
@@ -236,7 +261,7 @@ async fn collection(
                 Err(e) => return error(e),
             };
             if is_true(&q.watch) {
-                watch(store, k, ns, filter, &q)
+                watch(store, k, ns, filter, &q, principal(&headers))
             } else {
                 list(&store, k, ns.as_deref(), &filter)
             }
@@ -249,7 +274,7 @@ async fn collection(
                 Ok(v) => v,
                 Err(e) => return error(e),
             };
-            match store.create(k, ns.as_deref().unwrap_or(""), v) {
+            match store.create_as(k, ns.as_deref().unwrap_or(""), v, principal(&headers)) {
                 Ok(obj) => {
                     note_write(&store, k);
                     json_response(StatusCode::CREATED, obj.json.clone())
@@ -337,6 +362,7 @@ fn watch(
     ns: Option<String>,
     filter: Filter,
     q: &ListQuery,
+    principal: Option<Arc<str>>,
 ) -> Response<Body> {
     store.stats.watches.fetch_add(1, Relaxed);
     let from_rv: u64 = match q.resource_version.as_deref() {
@@ -382,6 +408,16 @@ fn watch(
                             continue;
                         }
                         if ns.as_deref().is_some_and(|n| ev.obj.meta.namespace != n) || !filter.matches(&ev.obj.meta) {
+                            continue;
+                        }
+                        // A Lease renewal is visible to its holder only (§6b):
+                        // other principals see creates and deletes.
+                        if k == LEASE
+                            && ev.ty == EventType::Modified
+                            && principal.is_some()
+                            && ev.obj.writer.is_some()
+                            && ev.obj.writer != principal
+                        {
                             continue;
                         }
                         if tx.send(Ok(encode_event(ev.ty, &ev.obj))).await.is_err() {
@@ -445,6 +481,10 @@ async fn item_or_status(
     status_only: bool,
 ) -> Response<Body> {
     store.stats.requests.fetch_add(1, Relaxed);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if std::env::var_os("KARAVEL_GATEWAY_DEBUG_HEADERS").is_some() {
+        ONCE.call_once(|| eprintln!("gateway: first item request {method} headers: {headers:?}"));
+    }
     let ns = params.get("ns").map(String::as_str).unwrap_or("");
     let name = params.get("name").map(String::as_str).unwrap_or("");
     let kind = &KINDS[k];
@@ -461,7 +501,7 @@ async fn item_or_status(
                 return unsupported_media(&headers);
             }
             if k == LEASE && !status_only {
-                if let Some(r) = store.renew_lease(ns, name, &body) {
+                if let Some(r) = store.renew_lease_as(ns, name, &body, principal(&headers)) {
                     return match r {
                         Ok(o) => {
                             note_write(&store, k);
@@ -475,7 +515,7 @@ async fn item_or_status(
                 Ok(v) => v,
                 Err(e) => return error(e),
             };
-            match store.update(k, ns, name, v, status_only) {
+            match store.update_as(k, ns, name, v, status_only, principal(&headers)) {
                 Ok(o) => {
                     note_write(&store, k);
                     json_response(StatusCode::OK, o.json.clone())

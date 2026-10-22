@@ -53,6 +53,10 @@ pub struct KwokArgs {
     /// kwok -v level: DEBUG, INFO, WARN, ERROR.
     #[arg(long, default_value = "WARN")]
     pub kwok_v: String,
+    /// Give every kwok process the same credential, so the gateway cannot
+    /// route Lease renewals to their holder and fans them out to all.
+    #[arg(long, default_value_t = false)]
+    pub shared_identity: bool,
     /// Leave the gateway and kwok running at the end for inspection.
     #[arg(long, default_value_t = false)]
     pub keep: bool,
@@ -229,14 +233,21 @@ pub fn run(a: KwokArgs) {
         .clone()
         .unwrap_or_else(|| PathBuf::from("target/kwok-run"));
     std::fs::create_dir_all(&run_dir).expect("run dir");
-    let kubeconfig = run_dir.join("kubeconfig");
-    std::fs::write(
-        &kubeconfig,
-        format!(
-            "apiVersion: v1\nkind: Config\ncurrent-context: karavel\nclusters:\n- name: karavel\n  cluster:\n    server: http://{addr}\ncontexts:\n- name: karavel\n  context:\n    cluster: karavel\n    user: karavel\nusers:\n- name: karavel\n  user: {{}}\n"
-        ),
-    )
-    .expect("kubeconfig");
+    let kubeconfig = |g: usize| run_dir.join(format!("kubeconfig-{g}"));
+    for g in 0..a.procs {
+        let token = if a.shared_identity {
+            "kwok".to_string()
+        } else {
+            format!("kwok-{g}")
+        };
+        std::fs::write(
+            kubeconfig(g),
+            format!(
+                "apiVersion: v1\nkind: Config\ncurrent-context: karavel\nclusters:\n- name: karavel\n  cluster:\n    server: http://{addr}\ncontexts:\n- name: karavel\n  context:\n    cluster: karavel\n    user: karavel\nusers:\n- name: karavel\n  user:\n    as: {token}\n"
+            ),
+        )
+        .expect("kubeconfig");
+    }
 
     let t = Instant::now();
     for i in 0..a.nodes {
@@ -250,11 +261,11 @@ pub fn run(a: KwokArgs) {
         a.nodes,
         node_create.as_secs_f64(),
         a.nodes as f64 / node_create.as_secs_f64(),
-        kubeconfig.display()
+        kubeconfig(0).display()
     );
 
     let mut children: Vec<Child> = (0..a.procs)
-        .map(|g| spawn_kwok(&a, &run_dir, &kubeconfig, g))
+        .map(|g| spawn_kwok(&a, &run_dir, &kubeconfig(g), g))
         .collect();
     eprintln!(
         "spawned {} kwok process(es): {} --node-lease-duration-seconds={}",
@@ -468,7 +479,7 @@ pub fn run(a: KwokArgs) {
     if a.keep {
         eprintln!(
             "--keep: gateway at http://{addr}, kubeconfig {}; Ctrl-C to exit",
-            kubeconfig.display()
+            kubeconfig(0).display()
         );
         loop {
             std::thread::sleep(Duration::from_secs(3600));
@@ -491,6 +502,10 @@ fn dump(store: &Store) {
         s.events_created.load(Relaxed),
         s.conflicts.load(Relaxed),
         s.unknown_routes.load(Relaxed),
+    );
+    println!(
+        "  requests with an identity: {}",
+        karavel_gateway::api::AUTHED.load(Relaxed)
     );
     let unknown = s.unknown.lock().unwrap();
     for u in unknown.iter() {
