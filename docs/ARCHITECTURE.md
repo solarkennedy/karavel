@@ -648,7 +648,7 @@ Served natively by the gateway, in both protobuf and JSON content types:
 
 | Kind | Verbs a node uses | Rate at 1M nodes | Handling |
 |---|---|---|---|
-| `Lease` (`kube-node-lease`) | create, get, update | 100k/s | **heartbeat**: never a log entry; updates the leader's timer wheel (§4). Lease is virtual; get synthesizes it |
+| `Lease` (`kube-node-lease`) | create, get, update; list, watch (kwok only) | 100k/s | **heartbeat**: never a log entry; updates the leader's timer wheel (§4). Lease is virtual; get synthesizes it. kwok's Lease informer has no selector, so Lease watch events go only to the holder's connection (Phase 0 finding, `docs/phase0/kwok-2026-10-22.md`) |
 | `Node` | create, get, watch (own), patch/update status | status ~1.65k/s (kwok), on change (kubelet) | log entry; `status.images` to the slow-path blob |
 | `Pod` | list, watch (`spec.nodeName=` field selector), get, create/delete (mirror pods), patch status | status: one per transition; watch: per binding | status patches coalesced by the applier; watch served from the `spec.nodeName` index as a log cursor |
 | `ServiceAccount` token subresource | create | one per pod with a projected token (kubelet only; kwok never) | proxied to the north door initially; it is a JWT signature and moves into the gateway if the proxy rate matters |
@@ -710,6 +710,16 @@ Cluster-scoped watches (Services, RuntimeClass) are low-churn broadcasts.
 A gateway can hold ~200k TLS connections in ~10 GB, so 5–10 gateway
 processes cover 1M kubelets. kwok needs far fewer connections (100 processes)
 but the same request rate.
+
+### Phase 0 status
+
+A first cut exists (`crates/karavel-gateway`): JSON over plain HTTP from an
+in-process store, no TLS, no protobuf, no link to core. Stock kwok v0.6.0
+runs against it unchanged with zero unhandled routes; the surface it needs
+is exactly the Node, Pod, Lease and Event rows above plus Namespace. The
+Lease PUT fast path (version spliced into the client's bytes, nothing
+decoded) is implemented. Measured costs and what kwok actually sends are in
+`docs/phase0/kwok-2026-10-22.md`.
 
 ### Upward path
 
@@ -921,7 +931,10 @@ this order:
    under 100 µs.
 3. **Heartbeats and fan-out.** 100k Lease PUTs/s through a gateway into the
    timer wheel, and pod-watch fan-out to 1M nodes. Driven by stock kwok, so
-   the gateway's Lease and Pod watch paths are Phase 0 work.
+   the gateway's Lease and Pod watch paths are Phase 0 work. First increment
+   done 2026-10-22: stock kwok runs unchanged; kwok itself costs ~4 ms CPU
+   per request so a Rust lease flooder stands in for scale; gateway cost is
+   ~160 µs per renewal on a 500 MHz laptop core (`docs/phase0`).
 4. **The replication hop** over TCP vs. SoftRoCE vs. real hardware. Measures
    the *RDMA* delta. Can slip without affecting the goal.
 
@@ -974,6 +987,11 @@ ClusterLoader2 density and load.
   affinity makes every pod want the same node. Candidate fixes: proposers
   share a short-lived view of pending choices, or pods with identical
   constraints route to one proposer.
+- Lease watch fan-out (§6b): stock kwok's Lease informer watches the whole
+  `kube-node-lease` namespace, so P kwok processes receive P copies of every
+  renewal, 10M events/s at k8s-1M's 100 processes. Deliver Lease events only
+  to the holder's connection, keyed by `holderIdentity`, and confirm stock
+  kwok tolerates not seeing other holders' leases (it only reads its own).
 - Spread-group memory for hostname-keyed constraints at 1M nodes (§6): dense
   counters are 4 MB per group; thousands of ReplicaSets with hostname spread
   would need a sparse representation.

@@ -26,6 +26,10 @@ enum Cmd {
     Sched(SchedArgs),
     /// Run upstream scheduler_perf workloads from their performance-config.yaml.
     Perf(PerfArgs),
+    /// Stock kwok against the in-process gateway (Phase 0 measurement 3).
+    Kwok(karavel_bench::kwok::KwokArgs),
+    /// Lease renewals from a Rust client against the in-process gateway.
+    Leaseflood(karavel_bench::leaseflood::FloodArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -92,6 +96,8 @@ fn main() {
     match args.cmd {
         Cmd::Sched(a) => sched(a),
         Cmd::Perf(a) => perf(a),
+        Cmd::Kwok(a) => karavel_bench::kwok::run(a),
+        Cmd::Leaseflood(a) => karavel_bench::leaseflood::run(a),
     }
 }
 

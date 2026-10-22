@@ -86,8 +86,11 @@ Toolchain is pinned in `rust-toolchain.toml`; `protoc` must be on `PATH`.
 
 **Phase 0 in progress.** The scheduler exists and runs upstream
 `scheduler_perf` workloads from upstream's own files
-(`cargo run --release -p karavel-bench -- perf --labels performance`); see
-[`docs/phase0/`](docs/phase0/) for results. Nothing else is implemented.
+(`cargo run --release -p karavel-bench -- perf --labels performance`). A
+first cut of `karavel-gateway` serves stock kwok v0.6.0 unchanged over
+plain HTTP (`cargo run --release -p karavel-bench -- kwok --nodes 10000
+--procs 4 --kwok-bin /path/to/kwok`). See [`docs/phase0/`](docs/phase0/)
+for results. Nothing else is implemented.
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the design, its open
   questions, and the alternatives that were rejected and why

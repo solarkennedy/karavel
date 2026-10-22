@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 karavel-core = { workspace = true }
+karavel-gateway = { path = "../karavel-gateway" }
+serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"

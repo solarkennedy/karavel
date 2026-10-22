@@ -1,0 +1,522 @@
+//! HTTP surface: the kubelet/kwok subset of the Kubernetes REST API over the
+//! store, JSON encoding only in Phase 0. Routes are generated from
+//! `store::KINDS`; anything else is a logged 404 so that what a stock client
+//! needs beyond the whitelist is discovered by running it, not guessed.
+
+use crate::selector::{FieldSelector, LabelSelector};
+use crate::store::{
+    ApiError, Event, EventType, Filter, Obj, Store, EVENT, KINDS, LEASE, NODE, POD,
+};
+use axum::body::Body;
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::{header, HeaderMap, Method, Response, StatusCode};
+use axum::routing::{any, get};
+use axum::Router;
+use bytes::{BufMut, Bytes, BytesMut};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
+
+#[derive(Clone, Copy)]
+struct KindIdx(usize);
+
+#[derive(Deserialize, Default, Debug)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct ListQuery {
+    watch: Option<String>,
+    resource_version: Option<String>,
+    resource_version_match: Option<String>,
+    label_selector: Option<String>,
+    field_selector: Option<String>,
+    limit: Option<u64>,
+    #[serde(rename = "continue")]
+    cont: Option<String>,
+    timeout_seconds: Option<u64>,
+    allow_watch_bookmarks: Option<String>,
+    send_initial_events: Option<String>,
+}
+
+pub fn router(store: Arc<Store>) -> Router {
+    let mut r = Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/readyz", get(|| async { "ok" }))
+        .route("/livez", get(|| async { "ok" }))
+        .route("/version", get(version))
+        .route("/api", get(api_versions))
+        .route("/apis", get(api_groups))
+        .route("/api/v1", get(core_resources))
+        .route("/apis/coordination.k8s.io/v1", get(coordination_resources));
+    for (i, k) in KINDS.iter().enumerate() {
+        let p = k.prefix;
+        let pl = k.plural;
+        let sub = if k.namespaced {
+            Router::new()
+                .route(&format!("{p}/{pl}"), any(collection))
+                .route(&format!("{p}/namespaces/{{ns}}/{pl}"), any(collection))
+                .route(&format!("{p}/namespaces/{{ns}}/{pl}/{{name}}"), any(item))
+                .route(
+                    &format!("{p}/namespaces/{{ns}}/{pl}/{{name}}/status"),
+                    any(status),
+                )
+        } else {
+            Router::new()
+                .route(&format!("{p}/{pl}"), any(collection))
+                .route(&format!("{p}/{pl}/{{name}}"), any(item))
+                .route(&format!("{p}/{pl}/{{name}}/status"), any(status))
+        };
+        r = r.merge(sub.layer(Extension(KindIdx(i))));
+    }
+    r.fallback(unknown).with_state(store)
+}
+
+/// Run the gateway on its own tokio runtime in a new thread.
+pub fn spawn_server(
+    addr: std::net::SocketAddr,
+    store: Arc<Store>,
+    workers: usize,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("gateway".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .thread_name("gw-worker")
+                .worker_threads(workers.max(1))
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
+                axum::serve(listener, router(store)).await.expect("serve");
+            });
+        })
+        .expect("spawn gateway thread")
+}
+
+fn json_response(code: StatusCode, body: Bytes) -> Response<Body> {
+    Response::builder()
+        .status(code)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+fn status_body(code: u16, reason: &str, message: &str) -> Bytes {
+    let v = serde_json::json!({
+        "kind": "Status", "apiVersion": "v1", "metadata": {},
+        "status": "Failure", "message": message, "reason": reason, "code": code,
+    });
+    Bytes::from(serde_json::to_vec(&v).unwrap())
+}
+
+fn error(e: ApiError) -> Response<Body> {
+    json_response(
+        StatusCode::from_u16(e.code).unwrap(),
+        status_body(e.code, e.reason, &e.message),
+    )
+}
+
+fn parse_filter(q: &ListQuery) -> Result<Filter, ApiError> {
+    let labels = match q.label_selector.as_deref() {
+        Some(s) if !s.is_empty() => Some(LabelSelector::parse(s).map_err(ApiError::bad_request)?),
+        _ => None,
+    };
+    let fields = match q.field_selector.as_deref() {
+        Some(s) if !s.is_empty() => Some(FieldSelector::parse(s).map_err(ApiError::bad_request)?),
+        _ => None,
+    };
+    Ok(Filter { labels, fields })
+}
+
+fn parse_body(body: &Bytes) -> Result<Value, ApiError> {
+    serde_json::from_slice(body).map_err(|e| ApiError::bad_request(format!("invalid body: {e}")))
+}
+
+fn is_true(s: &Option<String>) -> bool {
+    matches!(s.as_deref(), Some("true") | Some("1"))
+}
+
+async fn version() -> Response<Body> {
+    json_response(
+        StatusCode::OK,
+        Bytes::from_static(
+            br#"{"major":"1","minor":"32","gitVersion":"v1.32.0-karavel","platform":"linux/amd64"}"#,
+        ),
+    )
+}
+
+async fn api_versions() -> Response<Body> {
+    json_response(
+        StatusCode::OK,
+        Bytes::from_static(
+            br#"{"kind":"APIVersions","versions":["v1"],"serverAddressByClientCIDRs":[]}"#,
+        ),
+    )
+}
+
+async fn api_groups() -> Response<Body> {
+    json_response(
+        StatusCode::OK,
+        Bytes::from_static(
+            br#"{"kind":"APIGroupList","apiVersion":"v1","groups":[{"name":"coordination.k8s.io","versions":[{"groupVersion":"coordination.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"coordination.k8s.io/v1","version":"v1"}}]}"#,
+        ),
+    )
+}
+
+fn resource_list(group_version: &str, kinds: &[usize]) -> Bytes {
+    let resources: Vec<Value> = kinds
+        .iter()
+        .map(|&i| {
+            let k = &KINDS[i];
+            serde_json::json!({
+                "name": k.plural, "singularName": k.kind.to_lowercase(), "namespaced": k.namespaced,
+                "kind": k.kind, "verbs": ["create","delete","get","list","patch","update","watch"],
+            })
+        })
+        .collect();
+    let v = serde_json::json!({
+        "kind": "APIResourceList", "apiVersion": "v1", "groupVersion": group_version, "resources": resources,
+    });
+    Bytes::from(serde_json::to_vec(&v).unwrap())
+}
+
+async fn core_resources() -> Response<Body> {
+    let kinds: Vec<usize> = (0..KINDS.len())
+        .filter(|&i| KINDS[i].prefix == "/api/v1")
+        .collect();
+    json_response(StatusCode::OK, resource_list("v1", &kinds))
+}
+
+async fn coordination_resources() -> Response<Body> {
+    json_response(
+        StatusCode::OK,
+        resource_list("coordination.k8s.io/v1", &[LEASE]),
+    )
+}
+
+async fn unknown(
+    State(store): State<Arc<Store>>,
+    method: Method,
+    uri: axum::http::Uri,
+) -> Response<Body> {
+    store.stats.unknown_routes.fetch_add(1, Relaxed);
+    let key = format!("{method} {}", uri.path());
+    if store.stats.unknown.lock().unwrap().insert(key.clone()) {
+        eprintln!("gateway: unhandled route {key}");
+    }
+    json_response(
+        StatusCode::NOT_FOUND,
+        status_body(
+            404,
+            "NotFound",
+            &format!("the server could not find the requested resource ({key})"),
+        ),
+    )
+}
+
+async fn collection(
+    State(store): State<Arc<Store>>,
+    Extension(KindIdx(k)): Extension<KindIdx>,
+    Path(params): Path<HashMap<String, String>>,
+    Query(q): Query<ListQuery>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response<Body> {
+    store.stats.requests.fetch_add(1, Relaxed);
+    let ns = params.get("ns").cloned();
+    match method {
+        Method::GET => {
+            let filter = match parse_filter(&q) {
+                Ok(f) => f,
+                Err(e) => return error(e),
+            };
+            if is_true(&q.watch) {
+                watch(store, k, ns, filter, &q)
+            } else {
+                list(&store, k, ns.as_deref(), &filter)
+            }
+        }
+        Method::POST => {
+            if !json_content(&headers) {
+                return unsupported_media(&headers);
+            }
+            let v = match parse_body(&body) {
+                Ok(v) => v,
+                Err(e) => return error(e),
+            };
+            match store.create(k, ns.as_deref().unwrap_or(""), v) {
+                Ok(obj) => {
+                    note_write(&store, k);
+                    json_response(StatusCode::CREATED, obj.json.clone())
+                }
+                Err(e) => error(e),
+            }
+        }
+        _ => error(ApiError {
+            code: 405,
+            reason: "MethodNotAllowed",
+            message: format!("{method} not allowed on collection"),
+        }),
+    }
+}
+
+fn json_content(headers: &HeaderMap) -> bool {
+    match headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        None => true,
+        Some(ct) => ct.starts_with("application/json") || ct.contains("+json"),
+    }
+}
+
+fn unsupported_media(headers: &HeaderMap) -> Response<Body> {
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    json_response(
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        status_body(
+            415,
+            "UnsupportedMediaType",
+            &format!("content type {ct} not supported in Phase 0 (JSON only)"),
+        ),
+    )
+}
+
+fn note_write(store: &Store, k: usize) {
+    match k {
+        LEASE => store.stats.lease_writes.fetch_add(1, Relaxed),
+        EVENT => store.stats.events_created.fetch_add(1, Relaxed),
+        _ => 0,
+    };
+}
+
+fn list(store: &Store, k: usize, ns: Option<&str>, filter: &Filter) -> Response<Body> {
+    store.stats.lists.fetch_add(1, Relaxed);
+    let kind = &KINDS[k];
+    let (rv, items) = store.list(k, ns, filter);
+    let mut out =
+        BytesMut::with_capacity(128 + items.iter().map(|o| o.json.len() + 1).sum::<usize>());
+    out.put_slice(
+        format!(
+            r#"{{"kind":"{}List","apiVersion":"{}","metadata":{{"resourceVersion":"{}"}},"items":["#,
+            kind.kind, kind.api_version, rv
+        )
+        .as_bytes(),
+    );
+    for (i, o) in items.iter().enumerate() {
+        if i > 0 {
+            out.put_u8(b',');
+        }
+        out.put_slice(&o.json);
+    }
+    out.put_slice(b"]}");
+    json_response(StatusCode::OK, out.freeze())
+}
+
+fn encode_event(ty: EventType, obj: &Obj) -> Bytes {
+    let mut b = BytesMut::with_capacity(obj.json.len() + 32);
+    b.put_slice(b"{\"type\":\"");
+    b.put_slice(ty.as_str().as_bytes());
+    b.put_slice(b"\",\"object\":");
+    b.put_slice(&obj.json);
+    b.put_slice(b"}\n");
+    b.freeze()
+}
+
+fn watch(
+    store: Arc<Store>,
+    k: usize,
+    ns: Option<String>,
+    filter: Filter,
+    q: &ListQuery,
+) -> Response<Body> {
+    store.stats.watches.fetch_add(1, Relaxed);
+    let from_rv: u64 = match q.resource_version.as_deref() {
+        None | Some("") => 0,
+        Some(s) => match s.parse() {
+            Ok(v) => v,
+            Err(_) => {
+                return error(ApiError::bad_request(format!(
+                    "invalid resourceVersion {s:?}"
+                )))
+            }
+        },
+    };
+    if is_true(&q.send_initial_events) {
+        // Not implemented; client-go falls back to list+watch on this error.
+        return error(ApiError::bad_request(
+            "sendInitialEvents is not supported".into(),
+        ));
+    }
+    let (replay, mut rx) = match store.watch(k, ns.as_deref(), &filter, from_rv) {
+        Ok(x) => x,
+        Err(e) => return error(e),
+    };
+    let timeout = Duration::from_secs(q.timeout_seconds.unwrap_or(1800).max(1));
+    let (tx, body_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::convert::Infallible>>(1024);
+    tokio::spawn(async move {
+        let mut last_rv = from_rv;
+        for ev in replay {
+            if tx.send(Ok(encode_event(ev.ty, &ev.obj))).await.is_err() {
+                return;
+            }
+            last_rv = last_rv.max(ev.rv);
+            store.stats.watch_events.fetch_add(1, Relaxed);
+        }
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => break,
+                r = rx.recv() => match r {
+                    Ok(ev) => {
+                        if ev.rv <= last_rv {
+                            continue;
+                        }
+                        if ns.as_deref().is_some_and(|n| ev.obj.meta.namespace != n) || !filter.matches(&ev.obj.meta) {
+                            continue;
+                        }
+                        if tx.send(Ok(encode_event(ev.ty, &ev.obj))).await.is_err() {
+                            break;
+                        }
+                        store.stats.watch_events.fetch_add(1, Relaxed);
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        let body = status_body(410, "Expired", "watch fell behind; relist");
+                        let mut b = BytesMut::new();
+                        b.put_slice(b"{\"type\":\"ERROR\",\"object\":");
+                        b.put_slice(&body);
+                        b.put_slice(b"}\n");
+                        let _ = tx.send(Ok(b.freeze())).await;
+                        break;
+                    }
+                    Err(RecvError::Closed) => break,
+                },
+            }
+        }
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from_stream(
+            tokio_stream::wrappers::ReceiverStream::new(body_rx),
+        ))
+        .unwrap()
+}
+
+async fn item(
+    State(store): State<Arc<Store>>,
+    Extension(KindIdx(k)): Extension<KindIdx>,
+    Path(params): Path<HashMap<String, String>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response<Body> {
+    item_or_status(store, k, params, method, headers, body, false).await
+}
+
+async fn status(
+    State(store): State<Arc<Store>>,
+    Extension(KindIdx(k)): Extension<KindIdx>,
+    Path(params): Path<HashMap<String, String>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response<Body> {
+    item_or_status(store, k, params, method, headers, body, true).await
+}
+
+async fn item_or_status(
+    store: Arc<Store>,
+    k: usize,
+    params: HashMap<String, String>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+    status_only: bool,
+) -> Response<Body> {
+    store.stats.requests.fetch_add(1, Relaxed);
+    let ns = params.get("ns").map(String::as_str).unwrap_or("");
+    let name = params.get("name").map(String::as_str).unwrap_or("");
+    let kind = &KINDS[k];
+    match method {
+        Method::GET => match store.get(k, ns, name) {
+            Some(o) => json_response(StatusCode::OK, o.json.clone()),
+            None => error(ApiError::not_found(&format!(
+                "{} \"{}\"",
+                kind.plural, name
+            ))),
+        },
+        Method::PUT => {
+            if !json_content(&headers) {
+                return unsupported_media(&headers);
+            }
+            if k == LEASE && !status_only {
+                if let Some(r) = store.renew_lease(ns, name, &body) {
+                    return match r {
+                        Ok(o) => {
+                            note_write(&store, k);
+                            json_response(StatusCode::OK, o.json.clone())
+                        }
+                        Err(e) => error(e),
+                    };
+                }
+            }
+            let v = match parse_body(&body) {
+                Ok(v) => v,
+                Err(e) => return error(e),
+            };
+            match store.update(k, ns, name, v, status_only) {
+                Ok(o) => {
+                    note_write(&store, k);
+                    json_response(StatusCode::OK, o.json.clone())
+                }
+                Err(e) => error(e),
+            }
+        }
+        Method::PATCH => {
+            let ct = headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/merge-patch+json")
+                .to_string();
+            if !(ct.contains("+json") || ct.starts_with("application/json")) {
+                return unsupported_media(&headers);
+            }
+            match store.patch(k, ns, name, &ct, &body, status_only) {
+                Ok(o) => {
+                    if status_only {
+                        match k {
+                            NODE => store.stats.node_status_patches.fetch_add(1, Relaxed),
+                            POD => store.stats.pod_status_patches.fetch_add(1, Relaxed),
+                            _ => 0,
+                        };
+                    }
+                    json_response(StatusCode::OK, o.json.clone())
+                }
+                Err(e) => error(e),
+            }
+        }
+        Method::DELETE if !status_only => match store.delete(k, ns, name) {
+            Ok(o) => json_response(StatusCode::OK, o.json.clone()),
+            Err(e) => error(e),
+        },
+        _ => error(ApiError {
+            code: 405,
+            reason: "MethodNotAllowed",
+            message: format!("{method} not allowed"),
+        }),
+    }
+}
+
+#[allow(dead_code)]
+fn _assert_event_send(_: Arc<Event>) {}
