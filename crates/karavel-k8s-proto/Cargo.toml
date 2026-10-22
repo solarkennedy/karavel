@@ -1,0 +1,17 @@
+[package]
+name = "karavel-k8s-proto"
+description = "prost types for the Kubernetes API kinds Karavel handles natively, generated from vendored upstream .proto files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+prost = { workspace = true }
+bytes = { workspace = true }
+
+[build-dependencies]
+prost-build = { workspace = true }
+
+[lib]
+# Upstream doc comments contain Go/YAML code blocks that rustdoc would try to run.
+doctest = false

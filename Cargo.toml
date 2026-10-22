@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/karavel-k8s-proto",
+    "crates/karavel-core",
+    "crates/karavel-gateway",
+    "crates/karavel-rdma",
+    "crates/karavel-bench",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/cascade-family/karavel"
+
+[workspace.dependencies]
+karavel-k8s-proto = { path = "crates/karavel-k8s-proto" }
+karavel-core = { path = "crates/karavel-core" }
+karavel-rdma = { path = "crates/karavel-rdma" }
+prost = "0.13"
+prost-build = "0.13"
+prost-types = "0.13"
+bytes = "1"
+thiserror = "2"
+
+[profile.release]
+debug = 1
+lto = "thin"
+codegen-units = 4

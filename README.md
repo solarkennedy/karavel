@@ -67,6 +67,21 @@ Karavel keeps the API and replaces the engine:
 Shared-memory arena holding objects in Kubernetes protobuf encoding; consensus
 from `openraft`; RDMA via UCX behind a swappable `Transport` trait.
 
+## Layout
+
+```
+crates/karavel-k8s-proto   prost types from vendored Kubernetes protos (hack/vendor-protos.sh)
+crates/karavel-core        the engine: log, arena, indexes, scheduler, liveness
+crates/karavel-gateway     the south door: kubelet-facing API subset
+crates/karavel-rdma        UCP wrapper behind the Transport trait (Phase 2)
+crates/karavel-bench       scheduler_perf, k8s-1M and Phase 0 harness
+api/                       the north door, Go, on k8s.io/apiserver (Phase 1)
+docs/                      architecture and reviews
+research/                  cloud RDMA survey, RPC landscape, kwok and scheduler_perf references
+```
+
+Toolchain is pinned in `rust-toolchain.toml`; `protoc` must be on `PATH`.
+
 ## Status
 
 **Design draft.** Nothing implemented.

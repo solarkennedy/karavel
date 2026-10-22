@@ -1,0 +1,9 @@
+[package]
+name = "karavel-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+karavel-k8s-proto = { workspace = true }
+karavel-core = { workspace = true }
