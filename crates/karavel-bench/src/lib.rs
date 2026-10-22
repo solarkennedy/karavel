@@ -7,4 +7,5 @@ pub mod kwok;
 pub mod leaseflood;
 pub mod perf;
 pub mod sampler;
+pub mod state;
 pub mod workload;

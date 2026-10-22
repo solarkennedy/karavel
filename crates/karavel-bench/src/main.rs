@@ -32,6 +32,8 @@ enum Cmd {
     Leaseflood(karavel_bench::leaseflood::FloodArgs),
     /// Serve the gateway alone for external clients (kubelet, kubectl).
     Gateway(karavel_bench::gateway::GatewayArgs),
+    /// State machine: applier throughput, flip time, RSS (Phase 0 measurement 2).
+    State(karavel_bench::state::StateArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -101,6 +103,7 @@ fn main() {
         Cmd::Kwok(a) => karavel_bench::kwok::run(a),
         Cmd::Leaseflood(a) => karavel_bench::leaseflood::run(a),
         Cmd::Gateway(a) => karavel_bench::gateway::run(a),
+        Cmd::State(a) => karavel_bench::state::run(a),
     }
 }
 

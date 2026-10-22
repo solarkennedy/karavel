@@ -5,3 +5,4 @@
 //! table and the in-process scheduler, measurable with nothing else built.
 
 pub mod sched;
+pub mod state;

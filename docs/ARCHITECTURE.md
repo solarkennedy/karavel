@@ -302,8 +302,9 @@ corrupt an index. This is the one place the trust boundary costs CPU.
 One reserved virtual range, committed in 1 GiB hugepage chunks on demand, each
 chunk registered separately for RDMA; offsets are plain `u64`. Each slot has a
 header: seqlock-style sequence number, size class, kind, `resourceVersion`.
-Size classes are geometric from 256 B to 64 KB; larger objects (a Node with a
-big image list, a 1 MB ConfigMap) go to a page-granular large class.
+Size classes run from 256 B to 64 KB with four steps per doubling (a
+10 KB pod wastes 15%, not 57%); larger objects (a Node with a big image
+list, a 1 MB ConfigMap) go to a page-granular large class.
 
 Free lists are owned by the applier thread, so allocation is lock-free.
 Epoch reclamation returns freed slots through a per-class lock-free stack
@@ -313,11 +314,17 @@ follows a stale pointer into a reused slot detects it on the re-read.
 
 ### Index: left-right, flipped per batch
 
-*(by recommendation)* Single writer, many readers is the shape left-right
+*(by recommendation; measured 2026-10-22, see `docs/phase0/state-2026-10-22.md`
+finding 1 — being revisited)* Single writer, many readers is the shape left-right
 structures exist for. The writer applies a batch to the write side and flips;
 readers see a snapshot **as of a log index**, never a half-applied batch. A
 consistent list at a `resourceVersion` falls out for free. Cost: double memory
 for index structures (not objects) and a flip proportional to the batch.
+Measured: the publish carries both index applications (~2.6 µs per op at
+400k objects) and **waits for readers holding the old copy**, so a full
+scan stalls the applier for the scan's length (~35 ms per 1M objects).
+The candidate replacement is an epoch-reclaimed immutable map: publish is
+a pointer swap, long readers cost memory rather than applier time.
 
 Every index uses the same mechanism: the primary map (kind, namespace, name)
 → (offset, sequence, rv); per-namespace ordered name maps for pagination;
@@ -339,7 +346,9 @@ Per operation: lookup, version check, partial decode, allocate and copy
 10 KB, index updates, columnar update, ring append, retire the old slot.
 **3–5 µs**, a ceiling of 200–300k ops/s. The k8s-1M creation burst is ~50k
 ops/s across pod creates, bindings and status patches — about a quarter of
-the applier. Phase 0 measurement 2 checks this number.
+the applier. Phase 0 measurement 2 (2026-10-22): 3.8 µs at 100k objects,
+6.8 µs at 400k, 100k updates/s sustained with flat memory; the index is the
+largest item, the copy is 1.8 µs (`docs/phase0/state-2026-10-22.md`).
 
 ### Snapshots are log compaction
 
@@ -939,7 +948,9 @@ this order:
    with CoW, index maintenance and epoch reclamation (§4). Pass criteria:
    `Put` of a 10 KB pod with full index maintenance under 5 µs p50; RSS flat
    over ten minutes at 100k updates/s; left-right flip of a 1000-op batch
-   under 100 µs.
+   under 100 µs. First increment 2026-10-22: 3.8–6.8 µs per Put depending
+   on object count, RSS flat, flip 1.4–2.6 ms because left-right does the
+   index work inside publish and waits on readers (`docs/phase0`).
 3. **Heartbeats and fan-out.** 100k Lease PUTs/s through a gateway into the
    timer wheel, and pod-watch fan-out to 1M nodes. Driven by stock kwok, so
    the gateway's Lease and Pod watch paths are Phase 0 work. First increment
@@ -998,6 +1009,10 @@ ClusterLoader2 density and load.
   affinity makes every pod want the same node. Candidate fixes: proposers
   share a short-lived view of pending choices, or pods with identical
   constraints route to one proposer.
+- Index publication (§4): left-right's publish blocks on slow readers and
+  carries the index work twice. Measure an epoch-reclaimed immutable map
+  (pointer-swap publish, snapshots held by readers at memory cost) and
+  chunked scans against `karavel-bench state` before committing either.
 - Spread-group memory for hostname-keyed constraints at 1M nodes (§6): dense
   counters are 4 MB per group; thousands of ReplicaSets with hostname spread
   would need a sparse representation.

@@ -6,6 +6,10 @@ license.workspace = true
 
 [dependencies]
 karavel-core = { workspace = true }
+karavel-k8s-proto = { workspace = true }
+prost = { workspace = true }
+bytes = { workspace = true }
+fastrand = "2"
 karavel-gateway = { path = "../karavel-gateway" }
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
