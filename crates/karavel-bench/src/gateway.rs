@@ -14,6 +14,10 @@ use std::time::Duration;
 pub struct GatewayArgs {
     #[arg(long, default_value = "127.0.0.1:6443")]
     pub listen: String,
+    /// Address clients use to reach the gateway (goes into the server
+    /// certificate and the kubeconfigs); defaults to --listen.
+    #[arg(long)]
+    pub advertise: Option<String>,
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub tls: bool,
     #[arg(long, default_value_t = 4)]
@@ -31,6 +35,12 @@ pub struct GatewayArgs {
 
 pub fn run(a: GatewayArgs) {
     let addr: std::net::SocketAddr = a.listen.parse().expect("listen addr");
+    let advertise: std::net::SocketAddr = a
+        .advertise
+        .as_deref()
+        .unwrap_or(&a.listen)
+        .parse()
+        .expect("advertise addr");
     std::fs::create_dir_all(&a.run_dir).expect("run dir");
     let dir = std::fs::canonicalize(&a.run_dir).unwrap();
     let store = Arc::new(Store::new());
@@ -42,7 +52,7 @@ pub fn run(a: GatewayArgs) {
     let ca = DevCa::load_or_create(&dir);
     let scheme = if a.tls { "https" } else { "http" };
     let _server = if a.tls {
-        let (cert_pem, key_pem) = ca.server(addr);
+        let (cert_pem, key_pem) = ca.server(advertise);
         spawn_tls_server(
             addr,
             store.clone(),
@@ -66,7 +76,7 @@ pub fn run(a: GatewayArgs) {
         std::fs::write(
             &kc,
             format!(
-                "apiVersion: v1\nkind: Config\ncurrent-context: karavel\nclusters:\n- name: karavel\n  cluster:\n    server: {scheme}://{addr}\n    certificate-authority: {}\ncontexts:\n- name: karavel\n  context:\n    cluster: karavel\n    user: {cn}\nusers:\n- name: {cn}\n  user:\n    client-certificate: {}\n    client-key: {}\n",
+                "apiVersion: v1\nkind: Config\ncurrent-context: karavel\nclusters:\n- name: karavel\n  cluster:\n    server: {scheme}://{advertise}\n    certificate-authority: {}\ncontexts:\n- name: karavel\n  context:\n    cluster: karavel\n    user: {cn}\nusers:\n- name: {cn}\n  user:\n    client-certificate: {}\n    client-key: {}\n",
                 dir.join("ca.pem").display(),
                 cert.display(),
                 key.display()

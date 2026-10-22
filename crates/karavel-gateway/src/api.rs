@@ -592,14 +592,18 @@ async fn status(
     .await
 }
 
-/// `gracePeriodSeconds` from the query or the DeleteOptions body.
-fn grace_period(query: &str, body: &Bytes) -> Option<i64> {
+/// `gracePeriodSeconds` from the query or the DeleteOptions body, which
+/// kubelet sends in protobuf.
+fn grace_period(query: &str, headers: &HeaderMap, body: &Bytes) -> Option<i64> {
     for kv in query.split('&') {
         if let Some(v) = kv.strip_prefix("gracePeriodSeconds=") {
             return v.parse().ok();
         }
     }
-    serde_json::from_slice::<Value>(body)
+    if body.is_empty() {
+        return None;
+    }
+    parse_body(headers, body)
         .ok()
         .and_then(|v| v["gracePeriodSeconds"].as_i64())
 }
@@ -691,7 +695,7 @@ async fn item_or_status(
             }
         }
         Method::DELETE if !status_only => {
-            match store.delete(k, ns, name, grace_period(&params_query, &body)) {
+            match store.delete(k, ns, name, grace_period(&params_query, &headers, &body)) {
                 Ok(o) => json_response(StatusCode::OK, o.json.clone()),
                 Err(e) => error(e),
             }

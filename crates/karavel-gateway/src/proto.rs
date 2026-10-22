@@ -28,6 +28,19 @@ fn message_for(api_version: &str, kind: &str) -> Option<MessageDescriptor> {
         Some((g, v)) => (g, v),
         None => ("core", api_version),
     };
+    // Options and list types live in apimachinery's meta/v1, not core.
+    if matches!(
+        kind,
+        "DeleteOptions"
+            | "CreateOptions"
+            | "UpdateOptions"
+            | "PatchOptions"
+            | "GetOptions"
+            | "ListOptions"
+            | "Status"
+    ) {
+        return pool().get_message_by_name(&format!("k8s.io.apimachinery.pkg.apis.meta.v1.{kind}"));
+    }
     let pkg = match group {
         "core" | "" => "k8s.io.api.core".to_string(),
         g => format!(
