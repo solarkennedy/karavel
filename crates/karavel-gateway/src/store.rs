@@ -187,9 +187,44 @@ const HISTORY: usize = 1 << 18;
 
 struct Inner {
     objs: HashMap<String, Arc<Obj>>,
+    /// `spec.nodeName` → keys, the index every per-node pod list and watch
+    /// uses (§6b). Empty for kinds without a node name.
+    by_node: HashMap<String, std::collections::HashSet<String>>,
     history: VecDeque<Arc<Event>>,
     /// Highest rv dropped from `history`; watches from below it are Gone.
     compacted_rv: u64,
+}
+
+impl Inner {
+    fn insert(&mut self, key: String, obj: Arc<Obj>) {
+        if let Some(old) = self.objs.get(&key) {
+            if old.meta.node_name != obj.meta.node_name && !old.meta.node_name.is_empty() {
+                if let Some(set) = self.by_node.get_mut(&old.meta.node_name) {
+                    set.remove(&key);
+                }
+            }
+        }
+        if !obj.meta.node_name.is_empty() {
+            self.by_node
+                .entry(obj.meta.node_name.clone())
+                .or_default()
+                .insert(key.clone());
+        }
+        self.objs.insert(key, obj);
+    }
+
+    fn remove(&mut self, key: &str) -> Option<Arc<Obj>> {
+        let old = self.objs.remove(key)?;
+        if !old.meta.node_name.is_empty() {
+            if let Some(set) = self.by_node.get_mut(&old.meta.node_name) {
+                set.remove(key);
+                if set.is_empty() {
+                    self.by_node.remove(&old.meta.node_name);
+                }
+            }
+        }
+        Some(old)
+    }
 }
 
 pub struct Table {
@@ -241,6 +276,7 @@ impl Store {
                 kind: k,
                 inner: Mutex::new(Inner {
                     objs: HashMap::new(),
+                    by_node: HashMap::new(),
                     history: VecDeque::new(),
                     compacted_rv: 0,
                 }),
@@ -393,7 +429,7 @@ impl Store {
         }
         let rv = self.rv.fetch_add(1, Relaxed) + 1;
         let obj = Self::encode(kind, v, rv, Instant::now());
-        inner.objs.insert(key, obj.clone());
+        inner.insert(key, obj.clone());
         self.on_replace(k, None, &obj);
         self.publish(t, &mut inner, EventType::Added, obj.clone());
         Ok(obj)
@@ -407,16 +443,44 @@ impl Store {
 
     /// List. Returns the store version the list is consistent with.
     pub fn list(&self, k: usize, ns: Option<&str>, f: &Filter) -> (u64, Vec<Arc<Obj>>) {
+        use crate::selector::Field;
         let t = &self.tables[k];
         let inner = t.inner.lock().unwrap();
         let rv = self.current_rv();
-        let items = inner
-            .objs
-            .values()
-            .filter(|o| ns.is_none_or(|n| o.meta.namespace == n))
-            .filter(|o| f.matches(&o.meta))
-            .cloned()
-            .collect();
+        let keep = |o: &&Arc<Obj>| ns.is_none_or(|n| o.meta.namespace == n) && f.matches(&o.meta);
+        // Exact field terms narrow the scan: `spec.nodeName=X` through the
+        // node index, `metadata.name=X` to one key when the namespace is known.
+        let exact = |field: Field| {
+            f.fields.as_ref().and_then(|fs| {
+                fs.0.iter()
+                    .find(|r| r.field == field && !r.negate && !r.value.is_empty())
+                    .map(|r| r.value.as_str())
+            })
+        };
+        let items: Vec<Arc<Obj>> = if let Some(node) = exact(Field::NodeName) {
+            inner
+                .by_node
+                .get(node)
+                .map(|keys| {
+                    keys.iter()
+                        .filter_map(|k| inner.objs.get(k))
+                        .filter(keep)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else if let Some(name) = exact(Field::Name).filter(|_| !t.kind.namespaced || ns.is_some())
+        {
+            inner
+                .objs
+                .get(&Self::key(t.kind, ns.unwrap_or(""), name))
+                .filter(keep)
+                .cloned()
+                .into_iter()
+                .collect()
+        } else {
+            inner.objs.values().filter(keep).cloned().collect()
+        };
         (rv, items)
     }
 
@@ -468,7 +532,7 @@ impl Store {
             json: Bytes::from(out),
             created: old.created,
         });
-        inner.objs.insert(key, obj.clone());
+        inner.insert(key, obj.clone());
         self.publish(t, &mut inner, EventType::Modified, obj.clone());
         Some(Ok(obj))
     }
@@ -521,7 +585,7 @@ impl Store {
         }
         let rv = self.rv.fetch_add(1, Relaxed) + 1;
         let obj = Self::encode(kind, current, rv, old.created);
-        inner.objs.insert(key, obj.clone());
+        inner.insert(key, obj.clone());
         self.on_replace(k, Some(&old), &obj);
         self.publish(t, &mut inner, EventType::Modified, obj.clone());
         Ok(obj)
@@ -590,7 +654,7 @@ impl Store {
         current["apiVersion"] = Value::String(kind.api_version.to_string());
         let rv = self.rv.fetch_add(1, Relaxed) + 1;
         let obj = Self::encode(kind, current, rv, old.created);
-        inner.objs.insert(key, obj.clone());
+        inner.insert(key, obj.clone());
         self.on_replace(k, Some(&old), &obj);
         self.publish(t, &mut inner, EventType::Modified, obj.clone());
         Ok(obj)
@@ -602,7 +666,6 @@ impl Store {
         let key = Self::key(kind, ns, name);
         let mut inner = t.inner.lock().unwrap();
         let old = inner
-            .objs
             .remove(&key)
             .ok_or_else(|| ApiError::not_found(&format!("{} \"{}\"", kind.plural, name)))?;
         let rv = self.rv.fetch_add(1, Relaxed) + 1;
@@ -789,6 +852,17 @@ mod tests {
             fields: Some(FieldSelector::parse("spec.nodeName=n1").unwrap()),
         };
         assert_eq!(s.list(POD, None, &f).1.len(), 1);
+        let other = Filter {
+            labels: None,
+            fields: Some(FieldSelector::parse("spec.nodeName=n2").unwrap()),
+        };
+        assert_eq!(s.list(POD, None, &other).1.len(), 0);
+        let by_name = Filter {
+            labels: None,
+            fields: Some(FieldSelector::parse("metadata.name=p").unwrap()),
+        };
+        assert_eq!(s.list(POD, Some("default"), &by_name).1.len(), 1);
+        assert_eq!(s.list(POD, None, &by_name).1.len(), 1);
         s.patch(
             POD,
             "default",

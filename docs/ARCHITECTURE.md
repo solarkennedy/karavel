@@ -934,7 +934,7 @@ this order:
    the gateway's Lease and Pod watch paths are Phase 0 work. First increment
    done 2026-10-22: stock kwok runs unchanged; kwok itself costs ~4 ms CPU
    per request so a Rust lease flooder stands in for scale; gateway cost is
-   ~160 µs per renewal on a 500 MHz laptop core (`docs/phase0`).
+   ~30 µs per renewal at 2 GHz, 117k renewals/s on 3.5 cores (`docs/phase0`).
 4. **The replication hop** over TCP vs. SoftRoCE vs. real hardware. Measures
    the *RDMA* delta. Can slip without affecting the goal.
 
