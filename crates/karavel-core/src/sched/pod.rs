@@ -1,5 +1,6 @@
 use super::intern::Interner;
 use super::node::{Effect, Resources, Taint};
+use super::spread::SpreadConstraint;
 
 /// A `v1.Toleration` reduced to what matching needs. `key == None` tolerates
 /// every taint (operator Exists with empty key); `value == None` is operator
@@ -58,6 +59,11 @@ pub struct PodRequest {
     pub required: Vec<Vec<u32>>,
     pub preferred: Vec<(u32, i32)>,
     pub toleration_set: u32,
+    /// `topologySpreadConstraints`, each resolved to a registered group.
+    pub spread: Vec<SpreadConstraint>,
+    /// Spread groups whose selector this pod's labels match, i.e. the
+    /// counters the applier increments when this pod is bound.
+    pub member_of: Vec<u32>,
 }
 
 /// Interned toleration sets, shared by all scheduler threads.

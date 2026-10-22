@@ -1,6 +1,7 @@
 use super::binder::{Binder, Binding, Verdict};
 use super::node::{NodeTable, Resources};
 use super::pod::{tolerates_all, untolerated_prefer_no_schedule, PodRequest, PodTable};
+use super::spread::{SpreadIndex, NO_DOMAIN};
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
@@ -62,6 +63,7 @@ const W_FIT: i64 = 1;
 const W_BALANCED: i64 = 1;
 const W_NODE_AFFINITY: i64 = 2;
 const W_TAINT: i64 = 3;
+const W_SPREAD: i64 = 2;
 const MAX_NODE_SCORE: i64 = 100;
 
 #[derive(Debug, Default, Clone)]
@@ -78,12 +80,14 @@ pub struct RunStats {
 pub struct Scheduler<'a> {
     pub nodes: &'a NodeTable,
     pub pods: &'a PodTable,
+    pub spread: &'a SpreadIndex,
     pub cfg: SchedulerConfig,
 }
 
 struct Worker<'a> {
     nodes: &'a NodeTable,
     pods: &'a PodTable,
+    spread: &'a SpreadIndex,
     num_to_find: usize,
     cursor: usize,
     /// Reservations proposed in the current batch, not yet applied. The
@@ -99,6 +103,13 @@ struct Worker<'a> {
     rng: fastrand::Rng,
     /// Feasible slots with the free vector observed during filtering.
     feasible: Vec<(u32, Resources)>,
+    /// Spread increments proposed in the current batch, not yet applied:
+    /// (group, domain) → count.
+    pending_spread: FxHashMap<(u32, u32), u32>,
+    /// Per-pod scratch: min count per constraint.
+    spread_min: Vec<u32>,
+    /// Per-pod scratch: raw spread score per feasible node, for normalization.
+    spread_raw: Vec<u32>,
 }
 
 impl<'a> Worker<'a> {
@@ -107,6 +118,7 @@ impl<'a> Worker<'a> {
         Worker {
             nodes: s.nodes,
             pods: s.pods,
+            spread: s.spread,
             num_to_find: num_feasible_nodes_to_find(
                 n as u32,
                 s.cfg.percentage_of_nodes_to_score,
@@ -124,6 +136,9 @@ impl<'a> Worker<'a> {
             last_required: None,
             rng: fastrand::Rng::with_seed(0x5eed ^ idx as u64),
             feasible: Vec::new(),
+            pending_spread: FxHashMap::default(),
+            spread_min: Vec::new(),
+            spread_raw: Vec::new(),
         }
     }
 
@@ -173,19 +188,88 @@ impl<'a> Worker<'a> {
             self.pending_bits[(*slot >> 6) as usize] = 0;
         }
         self.pending.clear();
+        self.pending_spread.clear();
+    }
+
+    /// (domain, count) of matching pods in the node's domain for a group,
+    /// including this batch's not-yet-applied proposals.
+    #[inline]
+    fn spread_count(&self, group: u32, slot: u32) -> (u32, u32) {
+        let key = self.spread.group(group).key;
+        let d = self.nodes.topology(key).domain_of[slot as usize];
+        if d == NO_DOMAIN {
+            return (NO_DOMAIN, 0);
+        }
+        let mut c = self.spread.count(group, d);
+        if !self.pending_spread.is_empty() {
+            if let Some(p) = self.pending_spread.get(&(group, d)) {
+                c += *p;
+            }
+        }
+        (d, c)
+    }
+
+    /// Minimum domain count for a group including this batch's pending
+    /// proposals. Cheap when some domain is still empty; otherwise a scan.
+    fn spread_min_with_pending(&self, group: u32) -> u32 {
+        let grp = self.spread.group(group);
+        let domains = self.nodes.topology(grp.key).domains;
+        let committed_min = self.spread.min(group);
+        let pending_in_group = self
+            .pending_spread
+            .keys()
+            .filter(|(g, _)| *g == group)
+            .count() as u32;
+        if pending_in_group == 0 {
+            return committed_min;
+        }
+        // Pending proposals can only raise the minimum if they touch every
+        // domain currently at it.
+        if self.spread.domains_at_min(group) > pending_in_group {
+            return committed_min;
+        }
+        (0..domains)
+            .map(|d| {
+                self.spread.count(group, d)
+                    + self.pending_spread.get(&(group, d)).copied().unwrap_or(0)
+            })
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// Upstream PodTopologySpread Filter: for each DoNotSchedule constraint,
+    /// `count[domain] + 1 - min > maxSkew` fails; a node without the key fails.
+    #[inline]
+    fn spread_filter(&self, pod: &PodRequest, slot: u32) -> bool {
+        for (i, c) in pod.spread.iter().enumerate() {
+            if !c.hard {
+                continue;
+            }
+            let (d, cnt) = self.spread_count(c.group, slot);
+            if d == NO_DOMAIN {
+                return false;
+            }
+            if cnt + 1 > self.spread_min[i] + c.max_skew {
+                return false;
+            }
+        }
+        true
     }
 
     /// Returns the free vector if the node passes every filter.
     #[inline]
-    fn filter(&mut self, pod: &PodRequest, slot: u32) -> Option<Resources> {
+    fn filter(&mut self, pod: &PodRequest, req: &Resources, slot: u32) -> Option<Resources> {
         if self.nodes.flags(slot) != 0 {
             return None;
         }
         let free = self.effective_free(slot);
-        if !pod.req.fits(&free) {
+        if !req.fits(&free) {
             return None;
         }
         if !self.taints(pod, slot).0 {
+            return None;
+        }
+        if !pod.spread.is_empty() && !self.spread_filter(pod, slot) {
             return None;
         }
         Some(free)
@@ -281,6 +365,17 @@ impl<'a> Worker<'a> {
             return None;
         }
         self.feasible.clear();
+        // Round to the table's units so the filter agrees with the applier's check.
+        let req = Resources::new(
+            pod.req.cpu_milli,
+            (pod.req.mem_bytes + 1023) / 1024 * 1024,
+            pod.req.pods,
+        );
+        self.spread_min.clear();
+        for c in &pod.spread {
+            let m = self.spread_min_with_pending(c.group);
+            self.spread_min.push(m);
+        }
         let want = self.num_to_find;
         let start = self.cursor;
         let mut processed = 0usize;
@@ -291,7 +386,7 @@ impl<'a> Worker<'a> {
             let s = start as u32;
             for slot in bm.1.range(s..).chain(bm.1.range(..s)) {
                 processed += 1;
-                if let Some(free) = self.filter(pod, slot) {
+                if let Some(free) = self.filter(pod, &req, slot) {
                     self.feasible.push((slot, free));
                     if self.feasible.len() >= want {
                         break;
@@ -302,7 +397,7 @@ impl<'a> Worker<'a> {
         } else {
             for slot in (start..n).chain(0..start) {
                 processed += 1;
-                if let Some(free) = self.filter(pod, slot as u32) {
+                if let Some(free) = self.filter(pod, &req, slot as u32) {
                     self.feasible.push((slot as u32, free));
                     if self.feasible.len() >= want {
                         break;
@@ -317,11 +412,35 @@ impl<'a> Worker<'a> {
             return None;
         }
         let feasible = std::mem::take(&mut self.feasible);
+        // PodTopologySpread Score: raw = sum over constraints of the domain
+        // count; normalized so the least-loaded node gets MaxNodeScore.
+        let (mut spread_lo, mut spread_hi) = (u32::MAX, 0u32);
+        if !pod.spread.is_empty() {
+            self.spread_raw.clear();
+            for &(slot, _) in &feasible {
+                let mut raw = 0u32;
+                for c in &pod.spread {
+                    raw += self.spread_count(c.group, slot).1;
+                }
+                spread_lo = spread_lo.min(raw);
+                spread_hi = spread_hi.max(raw);
+                self.spread_raw.push(raw);
+            }
+        }
         let mut best = feasible[0].0;
         let mut best_score = i64::MIN;
         let mut ties = 0u32;
-        for &(slot, free) in &feasible {
-            let sc = self.score(pod, slot, free);
+        for (k, &(slot, free)) in feasible.iter().enumerate() {
+            let mut sc = self.score(pod, slot, free);
+            if !pod.spread.is_empty() {
+                let raw = self.spread_raw[k];
+                let norm = if spread_hi == spread_lo {
+                    MAX_NODE_SCORE
+                } else {
+                    (spread_hi - raw) as i64 * MAX_NODE_SCORE / (spread_hi - spread_lo) as i64
+                };
+                sc += norm * W_SPREAD;
+            }
             if sc > best_score {
                 best_score = sc;
                 best = slot;
@@ -335,13 +454,30 @@ impl<'a> Worker<'a> {
         }
         self.feasible = feasible;
         self.add_pending(best, &pod.req);
+        for &g in &pod.member_of {
+            let key = self.spread.group(g).key;
+            let d = self.nodes.topology(key).domain_of[best as usize];
+            if d != NO_DOMAIN {
+                *self.pending_spread.entry((g, d)).or_default() += 1;
+            }
+        }
         Some(best)
     }
 }
 
 impl<'a> Scheduler<'a> {
-    pub fn new(nodes: &'a NodeTable, pods: &'a PodTable, cfg: SchedulerConfig) -> Self {
-        Self { nodes, pods, cfg }
+    pub fn new(
+        nodes: &'a NodeTable,
+        pods: &'a PodTable,
+        spread: &'a SpreadIndex,
+        cfg: SchedulerConfig,
+    ) -> Self {
+        Self {
+            nodes,
+            pods,
+            spread,
+            cfg,
+        }
     }
 
     /// Schedule every pod, sharding round-robin across threads. Returns when
@@ -365,6 +501,7 @@ impl<'a> Scheduler<'a> {
                         let mut bindings: Vec<Binding> = Vec::with_capacity(batch);
                         let mut owners: Vec<(usize, u32)> = Vec::with_capacity(batch);
                         let mut verdicts: Vec<Verdict> = Vec::with_capacity(batch);
+                        let mut retry: Vec<(usize, u32)> = Vec::new();
 
                         while !queue.is_empty() {
                             bindings.clear();
@@ -386,17 +523,34 @@ impl<'a> Scheduler<'a> {
                                             pod: pod.id,
                                             node,
                                             req: pod.req,
+                                            member_of: pod.member_of.clone(),
+
+                                            hard_spread: pod
+                                                .spread
+                                                .iter()
+                                                .copied()
+                                                .filter(|c| c.hard)
+                                                .collect(),
                                         });
                                         owners.push((i, attempts));
+                                    }
+                                    // No feasible node. Upstream parks the pod
+                                    // until a relevant event; a spread-constrained
+                                    // pod may become feasible once this batch
+                                    // applies, so retry it a bounded number of times.
+                                    None if !pod.spread.is_empty()
+                                        && attempts + 1 < max_attempts =>
+                                    {
+                                        retry.push((i, attempts + 1));
                                     }
                                     None => stats.unschedulable += 1,
                                 }
                             }
-                            if bindings.is_empty() {
-                                continue;
+                            if !bindings.is_empty() {
+                                binder.bind(&bindings, &mut verdicts);
                             }
-                            binder.bind(&bindings, &mut verdicts);
                             w.clear_pending();
+                            queue.extend(retry.drain(..));
                             for (k, v) in verdicts.iter().enumerate() {
                                 match v {
                                     Verdict::Bound => stats.scheduled += 1,
@@ -434,7 +588,9 @@ impl<'a> Scheduler<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sched::{Effect, MemBinder, NodeSpec, Taint, Toleration};
+    use crate::sched::{
+        Effect, MemBinder, NodeSpec, SpreadConstraint, SpreadIndex, Taint, Toleration,
+    };
 
     #[test]
     fn num_feasible_matches_upstream() {
@@ -481,15 +637,18 @@ mod tests {
                 required: vec![],
                 preferred: vec![],
                 toleration_set: tol,
+                spread: vec![],
+                member_of: vec![],
             })
             .collect();
-        let binder = MemBinder::new(&nt, pods.len());
+        let sp = SpreadIndex::new();
+        let binder = MemBinder::new(&nt, &sp, pods.len());
         let cfg = SchedulerConfig {
             threads: 4,
             batch: 16,
             ..Default::default()
         };
-        let stats = Scheduler::new(&nt, &pt, cfg).run(&pods, &binder);
+        let stats = Scheduler::new(&nt, &pt, &sp, cfg).run(&pods, &binder);
         assert_eq!(stats.scheduled, 400);
         assert_eq!(stats.unschedulable, 50);
         nt.verify_no_overcommit().unwrap();
@@ -517,6 +676,8 @@ mod tests {
                 required: vec![],
                 preferred: vec![],
                 toleration_set: none,
+                spread: vec![],
+                member_of: vec![],
             },
             PodRequest {
                 id: 1,
@@ -524,17 +685,67 @@ mod tests {
                 required: vec![vec![z1]],
                 preferred: vec![],
                 toleration_set: all,
+                spread: vec![],
+                member_of: vec![],
             },
         ];
-        let binder = MemBinder::new(&nt, pods.len());
+        let sp = SpreadIndex::new();
+        let binder = MemBinder::new(&nt, &sp, pods.len());
         let cfg = SchedulerConfig {
             threads: 1,
             ..Default::default()
         };
-        let stats = Scheduler::new(&nt, &pt, cfg).run(&pods, &binder);
+        let stats = Scheduler::new(&nt, &pt, &sp, cfg).run(&pods, &binder);
         assert_eq!(stats.unschedulable, 1, "untolerated taint must be rejected");
         assert_eq!(stats.scheduled, 1);
         let slot = binder.assignment(1).unwrap();
         assert_eq!(slot % 3, 1, "selector zone=z1 must be honoured");
+    }
+
+    #[test]
+    fn topology_spread_hard_constraint_bounds_skew() {
+        // 9 nodes in 3 zones; maxSkew 1 on zone, DoNotSchedule. 30 pods must
+        // land 10 per zone, whatever order threads bind them in.
+        let nt = nodes(9, false);
+        let mut pt = PodTable::new();
+        let tol = pt.intern_tolerations(vec![]);
+        let mut sp = SpreadIndex::new();
+        let zone = nt.topology_key("zone").unwrap();
+        let g = sp.register(&nt, zone);
+        let req = Resources::new(100, 1 << 20, 1);
+        let pods: Vec<PodRequest> = (0..30)
+            .map(|i| PodRequest {
+                id: i,
+                req,
+                required: vec![],
+                preferred: vec![],
+                toleration_set: tol,
+                spread: vec![SpreadConstraint {
+                    group: g,
+                    max_skew: 1,
+                    hard: true,
+                }],
+                member_of: vec![g],
+            })
+            .collect();
+        let binder = MemBinder::new(&nt, &sp, pods.len());
+        let cfg = SchedulerConfig {
+            threads: 3,
+            batch: 4,
+            ..Default::default()
+        };
+        let stats = Scheduler::new(&nt, &pt, &sp, cfg).run(&pods, &binder);
+        assert_eq!(stats.scheduled, 30);
+        let mut per_zone = [0u32; 3];
+        for p in 0..30 {
+            per_zone[(binder.assignment(p).unwrap() % 3) as usize] += 1;
+        }
+        let (lo, hi) = (
+            *per_zone.iter().min().unwrap(),
+            *per_zone.iter().max().unwrap(),
+        );
+        assert!(hi - lo <= 1, "skew {} exceeds 1: {:?}", hi - lo, per_zone);
+        let counts: Vec<u32> = (0..3).map(|d| sp.count(g, d)).collect();
+        assert_eq!(counts.iter().sum::<u32>(), 30);
     }
 }

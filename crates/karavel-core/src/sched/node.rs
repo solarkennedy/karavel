@@ -1,6 +1,6 @@
 use super::intern::Interner;
 use roaring::RoaringBitmap;
-use std::sync::atomic::{AtomicI64, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering::Relaxed};
 
 /// The resources the scheduler reasons about. Extended resources come later.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -76,21 +76,46 @@ pub const FLAG_NOT_READY: u8 = 2;
 /// Free resources are written only by the applier (`reserve`/`release`) and
 /// read relaxed by scheduler threads. Tearing across columns is acceptable
 /// because the apply-time check is authoritative.
-/// Free resources for one slot, kept together so a filter touches one cache
-/// line per node rather than three.
-#[repr(C)]
-pub struct FreeCols {
-    cpu: AtomicI64,
-    mem: AtomicI64,
-    pods: AtomicI64,
+/// Everything filter and score touch for one node, in 32 bytes: two nodes
+/// per cache line. At 1M nodes a pod visiting 50k candidates streams ~1.6 MB
+/// instead of ~12 MB with one array per column (docs/phase0, finding 3).
+///
+/// Units: cpu in millicores (u32), memory in KiB (u32, max 4 TiB), pods u16.
+/// Requests are rounded up to KiB at the table boundary.
+#[repr(C, align(32))]
+pub struct Slot {
+    free_cpu: AtomicU32,
+    free_mem_kib: AtomicU32,
+    free_pods: AtomicU16,
+    flags: AtomicU8,
+    _pad: u8,
+    taint_set: AtomicU16,
+    alloc_pods: u16,
+    alloc_cpu: u32,
+    alloc_mem_kib: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<Slot>() == 32);
+
+#[inline]
+fn kib_ceil(bytes: i64) -> u32 {
+    ((bytes.max(0) + 1023) / 1024).min(u32::MAX as i64) as u32
+}
+
+/// Per topology key: which domain (interned label value) each node is in.
+pub struct Topology {
+    pub key: u32,
+    pub domain_of: Vec<u32>,
+    pub domains: u32,
+    pub values: Interner<String>,
 }
 
 pub struct NodeTable {
     names: Vec<String>,
-    alloc: Vec<Resources>,
-    free: Vec<FreeCols>,
-    flags: Vec<AtomicU8>,
-    taint_set: Vec<u32>,
+    slots: Vec<Slot>,
+    /// Label keys, in registration order; `topologies[key_id]` is the index.
+    pub topology_keys: Interner<String>,
+    topologies: Vec<Topology>,
     node_labels: Vec<Vec<u32>>,
     pub taint_sets: Interner<Vec<Taint>>,
     pub label_kv: Interner<(String, String)>,
@@ -102,38 +127,82 @@ impl NodeTable {
         let n = specs.len();
         let mut t = NodeTable {
             names: Vec::with_capacity(n),
-            alloc: Vec::with_capacity(n),
-            free: Vec::with_capacity(n),
-            flags: Vec::with_capacity(n),
-            taint_set: Vec::with_capacity(n),
+            slots: Vec::with_capacity(n),
             node_labels: Vec::with_capacity(n),
             taint_sets: Interner::new(),
             label_kv: Interner::new(),
             label_index: Vec::new(),
+            topology_keys: Interner::new(),
+            topologies: Vec::new(),
         };
         for spec in specs {
             t.push(spec);
         }
+        t.build_topologies();
         t
+    }
+
+    /// Every label key is a potential topology key; build the domain column
+    /// for each. Cost is one pass over labels.
+    fn build_topologies(&mut self) {
+        let n = self.names.len();
+        for slot in 0..n {
+            for &kv in &self.node_labels[slot] {
+                let (k, v) = self.label_kv.get(kv).clone();
+                let key = self.topology_keys.intern(k);
+                if key as usize >= self.topologies.len() {
+                    self.topologies.push(Topology {
+                        key,
+                        domain_of: vec![super::spread::NO_DOMAIN; n],
+                        domains: 0,
+                        values: Interner::new(),
+                    });
+                }
+                let t = &mut self.topologies[key as usize];
+                let d = t.values.intern(v);
+                t.domain_of[slot] = d;
+                t.domains = t.values.len() as u32;
+            }
+        }
+    }
+
+    pub fn topology(&self, key: u32) -> &Topology {
+        &self.topologies[key as usize]
+    }
+
+    pub fn topology_key(&self, name: &str) -> Option<u32> {
+        self.topology_keys.lookup(&name.to_string())
     }
 
     fn push(&mut self, spec: NodeSpec) -> u32 {
         let slot = self.names.len() as u32;
         self.names.push(spec.name);
-        self.alloc.push(spec.allocatable);
-        self.free.push(FreeCols {
-            cpu: AtomicI64::new(spec.allocatable.cpu_milli),
-            mem: AtomicI64::new(spec.allocatable.mem_bytes),
-            pods: AtomicI64::new(spec.allocatable.pods),
-        });
-        self.flags.push(AtomicU8::new(if spec.unschedulable {
-            FLAG_UNSCHEDULABLE
-        } else {
-            0
-        }));
         let mut taints = spec.taints;
         taints.sort_by(|a, b| (&a.key, &a.value).cmp(&(&b.key, &b.value)));
-        self.taint_set.push(self.taint_sets.intern(taints));
+        let taint_set = self.taint_sets.intern(taints);
+        assert!(
+            taint_set <= u16::MAX as u32,
+            "more than 65535 distinct taint sets"
+        );
+        let a = spec.allocatable;
+        let cpu = a.cpu_milli.clamp(0, u32::MAX as i64) as u32;
+        let mem = kib_ceil(a.mem_bytes);
+        let pods = a.pods.clamp(0, u16::MAX as i64) as u16;
+        self.slots.push(Slot {
+            free_cpu: AtomicU32::new(cpu),
+            free_mem_kib: AtomicU32::new(mem),
+            free_pods: AtomicU16::new(pods),
+            flags: AtomicU8::new(if spec.unschedulable {
+                FLAG_UNSCHEDULABLE
+            } else {
+                0
+            }),
+            _pad: 0,
+            taint_set: AtomicU16::new(taint_set as u16),
+            alloc_pods: pods,
+            alloc_cpu: cpu,
+            alloc_mem_kib: mem,
+        });
         let mut ids = Vec::with_capacity(spec.labels.len());
         for kv in spec.labels {
             let id = self.label_kv.intern(kv);
@@ -164,27 +233,32 @@ impl NodeTable {
 
     #[inline]
     pub fn allocatable(&self, slot: u32) -> Resources {
-        self.alloc[slot as usize]
+        let s = &self.slots[slot as usize];
+        Resources::new(
+            s.alloc_cpu as i64,
+            s.alloc_mem_kib as i64 * 1024,
+            s.alloc_pods as i64,
+        )
     }
 
     #[inline]
     pub fn free(&self, slot: u32) -> Resources {
-        let f = &self.free[slot as usize];
+        let s = &self.slots[slot as usize];
         Resources::new(
-            f.cpu.load(Relaxed),
-            f.mem.load(Relaxed),
-            f.pods.load(Relaxed),
+            s.free_cpu.load(Relaxed) as i64,
+            s.free_mem_kib.load(Relaxed) as i64 * 1024,
+            s.free_pods.load(Relaxed) as i64,
         )
     }
 
     #[inline]
     pub fn flags(&self, slot: u32) -> u8 {
-        self.flags[slot as usize].load(Relaxed)
+        self.slots[slot as usize].flags.load(Relaxed)
     }
 
     #[inline]
     pub fn taint_set_id(&self, slot: u32) -> u32 {
-        self.taint_set[slot as usize]
+        self.slots[slot as usize].taint_set.load(Relaxed) as u32
     }
 
     #[inline]
@@ -198,38 +272,52 @@ impl NodeTable {
     }
 
     /// Applier only. Checks and subtracts; never leaves a column negative.
+    /// Memory is rounded up to KiB, matching what the filter compared against.
     pub fn reserve(&self, slot: u32, req: &Resources) -> bool {
-        if !req.fits(&self.free(slot)) || self.flags(slot) != 0 {
+        let s = &self.slots[slot as usize];
+        if s.flags.load(Relaxed) != 0 {
             return false;
         }
-        let f = &self.free[slot as usize];
-        f.cpu.fetch_sub(req.cpu_milli, Relaxed);
-        f.mem.fetch_sub(req.mem_bytes, Relaxed);
-        f.pods.fetch_sub(req.pods, Relaxed);
+        let (cpu, mem, pods) = (
+            req.cpu_milli.max(0) as u32,
+            kib_ceil(req.mem_bytes),
+            req.pods.max(0) as u16,
+        );
+        if cpu > s.free_cpu.load(Relaxed)
+            || mem > s.free_mem_kib.load(Relaxed)
+            || pods > s.free_pods.load(Relaxed)
+        {
+            return false;
+        }
+        s.free_cpu.fetch_sub(cpu, Relaxed);
+        s.free_mem_kib.fetch_sub(mem, Relaxed);
+        s.free_pods.fetch_sub(pods, Relaxed);
         true
     }
 
     /// Applier only.
     pub fn release(&self, slot: u32, req: &Resources) {
-        let f = &self.free[slot as usize];
-        f.cpu.fetch_add(req.cpu_milli, Relaxed);
-        f.mem.fetch_add(req.mem_bytes, Relaxed);
-        f.pods.fetch_add(req.pods, Relaxed);
+        let s = &self.slots[slot as usize];
+        s.free_cpu.fetch_add(req.cpu_milli.max(0) as u32, Relaxed);
+        s.free_mem_kib.fetch_add(kib_ceil(req.mem_bytes), Relaxed);
+        s.free_pods.fetch_add(req.pods.max(0) as u16, Relaxed);
     }
 
     pub fn set_flags(&self, slot: u32, flags: u8) {
-        self.flags[slot as usize].store(flags, Relaxed);
+        self.slots[slot as usize].flags.store(flags, Relaxed);
     }
 
-    /// Debug check that no node is overcommitted.
+    /// Debug check: free never exceeds allocatable. The columns are unsigned,
+    /// so an overcommit would show up as a wrap past allocatable.
     pub fn verify_no_overcommit(&self) -> Result<(), String> {
-        for slot in 0..self.len() as u32 {
-            let f = self.free(slot);
-            if f.cpu_milli < 0 || f.mem_bytes < 0 || f.pods < 0 {
+        for (i, s) in self.slots.iter().enumerate() {
+            if s.free_cpu.load(Relaxed) > s.alloc_cpu
+                || s.free_mem_kib.load(Relaxed) > s.alloc_mem_kib
+                || s.free_pods.load(Relaxed) > s.alloc_pods
+            {
                 return Err(format!(
-                    "node {} overcommitted: free {:?}",
-                    self.name(slot),
-                    f
+                    "node {} free exceeds allocatable (wrapped)",
+                    self.names[i]
                 ));
             }
         }

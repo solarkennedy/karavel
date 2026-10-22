@@ -8,7 +8,9 @@
 use clap::{Parser, ValueEnum};
 use karavel_bench::sampler::{Sampler, Summary};
 use karavel_bench::workload::{self, Shape};
-use karavel_core::sched::{num_feasible_nodes_to_find, MemBinder, Scheduler, SchedulerConfig};
+use karavel_core::sched::{
+    num_feasible_nodes_to_find, MemBinder, Scheduler, SchedulerConfig, SpreadIndex,
+};
 use std::time::Instant;
 
 #[derive(Parser, Debug)]
@@ -60,6 +62,10 @@ enum ShapeArg {
     Affinity,
     /// k8s-1M: 32 cpu / 256Gi / 32 pods, kwok taint; pods no requests, tolerate it.
     K8s1m,
+    /// scheduler_perf TopologySpreading: maxSkew 5 on zone, DoNotSchedule.
+    Spread,
+    /// Spread on kubernetes.io/hostname with maxSkew 1.
+    SpreadHost,
 }
 
 fn main() {
@@ -74,6 +80,8 @@ fn sched(a: SchedArgs) {
         ShapeArg::Basic => Shape::Basic,
         ShapeArg::Affinity => Shape::Affinity,
         ShapeArg::K8s1m => Shape::K8s1m,
+        ShapeArg::Spread => Shape::Spread,
+        ShapeArg::SpreadHost => Shape::SpreadHost,
     };
     let threads = if a.threads == 0 {
         SchedulerConfig::default().threads
@@ -90,8 +98,17 @@ fn sched(a: SchedArgs) {
 
     let t0 = Instant::now();
     let (nt, mut pt) = workload::build_nodes(shape, a.nodes, a.zones);
-    let init = workload::build_pods(shape, &nt, &mut pt, 0, a.init_pods);
-    let measure = workload::build_pods(shape, &nt, &mut pt, a.init_pods as u32, a.measure_pods);
+    let mut sp = SpreadIndex::new();
+    let init = workload::build_pods(shape, &nt, &mut pt, &mut sp, 0, a.init_pods, false);
+    let measure = workload::build_pods(
+        shape,
+        &nt,
+        &mut pt,
+        &mut sp,
+        a.init_pods as u32,
+        a.measure_pods,
+        true,
+    );
     eprintln!(
         "built {} nodes, {} init + {} measure pods in {:.2?}",
         nt.len(),
@@ -105,8 +122,8 @@ fn sched(a: SchedArgs) {
         threads, a.batch, a.pct, a.min_feasible, num_to_find
     );
 
-    let binder = MemBinder::new(&nt, a.init_pods + a.measure_pods);
-    let sched = Scheduler::new(&nt, &pt, cfg);
+    let binder = MemBinder::new(&nt, &sp, a.init_pods + a.measure_pods);
+    let sched = Scheduler::new(&nt, &pt, &sp, cfg);
 
     if !init.is_empty() {
         let s = sched.run(&init, &binder);
@@ -122,6 +139,7 @@ fn sched(a: SchedArgs) {
     let samples = sampler.stop();
     nt.verify_no_overcommit()
         .expect("applier let a node overcommit");
+    let skew = workload::max_skew(shape, &nt, &sp, &binder, a.init_pods as u32, a.measure_pods);
 
     let plain = stats.scheduled as f64 / stats.elapsed.as_secs_f64();
     let mut lat = stats.attempt_ns.clone();
@@ -162,4 +180,12 @@ fn sched(a: SchedArgs) {
         p(0.99),
         lat.last().copied().unwrap_or(0)
     );
+    if let Some((skew, max_skew)) = skew {
+        println!(
+            "topology skew observed={} allowed={} {}",
+            skew,
+            max_skew,
+            if skew <= max_skew { "OK" } else { "VIOLATED" }
+        );
+    }
 }

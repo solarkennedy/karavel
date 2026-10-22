@@ -460,11 +460,16 @@ core at 17k pods/s. The design therefore centres on the global-state plugins
   IDs. A million nodes share a handful of taint sets, so toleration matching
   is a cached map from toleration-set ID to acceptable taint-set IDs.
 - **Roaring bitmaps for everything selector-shaped.** Node label `key=value`
-  → node bitmap; pod label `key=value` → pod bitmap; topology domain → node
-  bitmap and pod bitmap. A `nodeSelector` is an intersection. A topology
-  spread count is a popcount of pod-bitmap intersections, replacing upstream's
-  O(pods) PreFilter scan. Bitmaps are copy-on-write per container under the
-  epoch scheme.
+  → node bitmap; pod label `key=value` → pod bitmap. A `nodeSelector` is an
+  intersection. Bitmaps are copy-on-write per container under the epoch
+  scheme.
+- **Spread groups for topology spread.** One counter per topology domain per
+  distinct (namespace, selector, topology key), maintained by the applier on
+  bind and unbind, with a count histogram so the minimum is O(1). This
+  replaces upstream's O(pods) PreFilter scan with one load per constraint.
+  Counters are dense per domain: trivial for zone-like keys, 4 MB per group
+  for `kubernetes.io/hostname` at 1M nodes — fine for tens of groups, an open
+  question for thousands (§12).
 
 ### Sampling, matched to upstream
 
@@ -497,8 +502,12 @@ the per-pod cost back into milliseconds and is not what upstream does either.
 
 Bindings are batched into the staging ring, hundreds per submission. The
 applier updates the pod, the free-resource columns, the `spec.nodeName` index
-and the spread bitmaps, and **rejects on overcommit**; rejected bindings return
-to the scheduler with backoff. At 17k/s the applier is nowhere near busy; the
+and the spread counters, and **rejects on overcommit or on a violated
+DoNotSchedule constraint**, re-checked from committed state under the single
+writer; rejected bindings return to the scheduler with backoff. The
+proposer's own filter is an optimization, never the guarantee — Phase 0
+showed two proposers racing to the same minimum-count node break topology
+spread otherwise (`docs/phase0`, finding 6). At 17k/s the applier is nowhere near busy; the
 dominant cost is the ~10 KB pod copy-on-write, about 170 MB/s.
 
 ### Plugin scope for the benchmark
@@ -957,6 +966,9 @@ ClusterLoader2 density and load.
   benchmark workload.
 - Inter-pod affinity in the benchmark (§6): required for the comparison, or
   deferred? Decide once the benchmark workload is defined.
+- Spread-group memory for hostname-keyed constraints at 1M nodes (§6): dense
+  counters are 4 MB per group; thousands of ReplicaSets with hostname spread
+  would need a sparse representation.
 - `resourceVersionMatch=Exact` and list-at-RV: immutable versions make
   historical reads possible until truncation. Serve them, or `410 Gone`?
   Controllers' relist behaviour depends on the answer.

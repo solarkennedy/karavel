@@ -18,9 +18,12 @@ mod intern;
 mod node;
 mod pod;
 mod scheduler;
+mod spread;
 
 pub use binder::{Binder, Binding, MemBinder, Verdict};
 pub use intern::Interner;
+pub use node::Topology;
 pub use node::{Effect, NodeSpec, NodeTable, Resources, Taint, FLAG_NOT_READY, FLAG_UNSCHEDULABLE};
 pub use pod::{PodRequest, PodTable, Toleration};
 pub use scheduler::{num_feasible_nodes_to_find, RunStats, Scheduler, SchedulerConfig};
+pub use spread::{SpreadConstraint, SpreadIndex, NO_DOMAIN};
