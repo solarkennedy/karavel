@@ -50,19 +50,16 @@ before the rest is built. See §11.
   The running list of what is left out, limited or changed, with reasons,
   is `docs/COMPATIBILITY.md`.
 - No attempt to make one-sided RDMA safe for untrusted tenants. See §10.
-- **No HTTP admission webhooks; admission is embedded code.** A mutating or
+- **No HTTP admission webhooks; admission is CEL policy.** A mutating or
   validating webhook is a synchronous HTTP round trip out of the north door
   on every write, which dwarfs every latency win in this design. The
   trade-off offered instead: mutation and validation are still available,
-  as policy code evaluated in-process at the north door, never over HTTP.
-  Upstream has already moved this way with CEL (`ValidatingAdmissionPolicy`,
-  GA; `MutatingAdmissionPolicy`, alpha in 1.32), evaluated by the same
-  apiserver library the north door reuses, so those objects are the base
-  mechanism and come for free. For logic CEL cannot express, a richer
-  embedded language (Starlark via `starlark-go`, or CUE) with step and
-  allocation limits is the extension point. In practice the webhooks people
+  as upstream's own CEL admission policies (`ValidatingAdmissionPolicy`,
+  GA; `MutatingAdmissionPolicy`, alpha in 1.32), evaluated in-process by
+  the same apiserver library the north door reuses, so they come for free
+  and need no Karavel-specific language. In practice the webhooks people
   actually write (defaulting, label and sidecar injection, policy checks)
-  are expressible this way; anyone needing to call out to another service on
+  are expressible in CEL; anyone needing to call out to another service on
   the write path is asking for a latency the system does not offer.
   Admission runs at the north door, a proposer, so it is outside the
   determinism rule for `apply()` (§4) and never on the node path (§6b).
@@ -1048,12 +1045,6 @@ ClusterLoader2 density and load.
   arena copy and the partial decode are memory-bound (~2 µs each on cold
   slots). Candidates: non-temporal stores for the copy, fusing the decode
   walk with the copy, prefetching the next op's slot.
-- Embedded admission language beyond CEL (§2): Starlark (`starlark-go`,
-  Go-native, familiar, needs an object model for Kubernetes types and a
-  step limit) vs. CUE (unification fits defaulting and validation, mutation
-  is less natural, evaluator cost is less predictable). Decide when the
-  north door runs `MutatingAdmissionPolicy`; measure policy evaluation cost
-  per write against the north door's budget, which is generous.
 - Spread-group memory for hostname-keyed constraints at 1M nodes (§6): dense
   counters are 4 MB per group; thousands of ReplicaSets with hostname spread
   would need a sparse representation.
