@@ -84,7 +84,10 @@ Toolchain is pinned in `rust-toolchain.toml`; `protoc` must be on `PATH`.
 
 ## Status
 
-**Design draft.** Nothing implemented.
+**Phase 0 in progress.** The scheduler exists and runs upstream
+`scheduler_perf` workloads from upstream's own files
+(`cargo run --release -p karavel-bench -- perf --labels performance`); see
+[`docs/phase0/`](docs/phase0/) for results. Nothing else is implemented.
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the design, its open
   questions, and the alternatives that were rejected and why

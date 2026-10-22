@@ -24,6 +24,25 @@ struct Args {
 enum Cmd {
     /// Scheduler throughput on a synthetic node table.
     Sched(SchedArgs),
+    /// Run upstream scheduler_perf workloads from their performance-config.yaml.
+    Perf(PerfArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct PerfArgs {
+    /// performance-config.yaml files or topic directories (default: all vendored topics).
+    #[arg(long)]
+    config: Vec<std::path::PathBuf>,
+    /// Upstream -perf-scheduling-label-filter: comma list, +label required, -label excluded.
+    #[arg(long, default_value = "performance")]
+    labels: String,
+    /// Only workloads whose "TestCase/Workload" name contains this.
+    #[arg(long)]
+    only: Option<String>,
+    #[arg(long, default_value_t = 0)]
+    threads: usize,
+    #[arg(long, default_value_t = 256)]
+    batch: usize,
 }
 
 #[derive(clap::Args, Debug)]
@@ -72,6 +91,92 @@ fn main() {
     let args = Args::parse();
     match args.cmd {
         Cmd::Sched(a) => sched(a),
+        Cmd::Perf(a) => perf(a),
+    }
+}
+
+fn perf(a: PerfArgs) {
+    use karavel_bench::perf::Runner;
+    let threads = if a.threads == 0 {
+        SchedulerConfig::default().threads
+    } else {
+        a.threads
+    };
+    let runner = Runner {
+        cfg: SchedulerConfig {
+            threads,
+            batch: a.batch,
+            ..Default::default()
+        },
+    };
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scheduler_perf");
+    let configs: Vec<std::path::PathBuf> = if a.config.is_empty() {
+        [
+            "misc",
+            "affinity",
+            "topology_spreading",
+            "default_preemption",
+            "volumes",
+            "batching",
+        ]
+        .iter()
+        .map(|t| root.join(t).join("performance-config.yaml"))
+        .collect()
+    } else {
+        a.config
+            .iter()
+            .map(|p| {
+                if p.is_dir() {
+                    p.join("performance-config.yaml")
+                } else {
+                    p.clone()
+                }
+            })
+            .collect()
+    };
+    let mut results = Vec::new();
+    for c in &configs {
+        results.extend(runner.run_file(c, &a.labels, a.only.as_deref()));
+    }
+    println!(
+        "threads={threads} batch={} label-filter={}",
+        a.batch, a.labels
+    );
+    println!(
+        "{:<62} {:>7} {:>8} {:>10} {:>10} {:>9}  {}",
+        "workload", "nodes", "pods", "pods/s", "sampled", "threshold", "verdict"
+    );
+    for r in &results {
+        let name = format!("{}/{}", r.test_case, r.workload);
+        let sampled = r
+            .sampled
+            .map(|s| format!("{:.0}", s.average))
+            .unwrap_or_else(|| "-".into());
+        let thr = r
+            .threshold
+            .map(|t| format!("{t:.0}"))
+            .unwrap_or_else(|| "-".into());
+        match &r.unsupported {
+            Some(u) => println!(
+                "{:<62} {:>7} {:>8} {:>10} {:>10} {:>9}  unsupported: {}",
+                name, r.nodes, "-", "-", "-", thr, u
+            ),
+            None => println!(
+                "{:<62} {:>7} {:>8} {:>10.0} {:>10} {:>9}  {}{}",
+                name,
+                r.nodes,
+                r.measured_pods,
+                r.plain_pods_per_s,
+                sampled,
+                thr,
+                r.verdict(),
+                if r.rejections > 0 {
+                    format!(" [{} apply rejections]", r.rejections)
+                } else {
+                    String::new()
+                }
+            ),
+        }
     }
 }
 
