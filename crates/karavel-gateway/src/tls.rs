@@ -1,0 +1,220 @@
+//! TLS for the south door: standard Kubernetes node mTLS. The gateway
+//! terminates TLS with rustls, optionally verifies client certificates
+//! against a CA, and makes the certificate's common name (`system:node:X`
+//! for kubelet) the request's principal. Also a dev CA for harnesses, so a
+//! test can mint a server cert and one client cert per node agent.
+
+use crate::api::{router, CertPrincipal};
+use crate::store::Store;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio_rustls::TlsAcceptor;
+use tower::ServiceExt;
+
+pub struct TlsConfig {
+    pub cert_pem: Vec<u8>,
+    pub key_pem: Vec<u8>,
+    /// CA to verify client certificates against. Clients without a
+    /// certificate are still accepted (they may carry a bearer token).
+    pub client_ca_pem: Option<Vec<u8>>,
+}
+
+fn certs_from_pem(pem: &[u8]) -> Vec<CertificateDer<'static>> {
+    rustls_pemfile::certs(&mut &pem[..])
+        .collect::<Result<Vec<_>, _>>()
+        .expect("certificate pem")
+}
+
+fn key_from_pem(pem: &[u8]) -> PrivateKeyDer<'static> {
+    rustls_pemfile::private_key(&mut &pem[..])
+        .expect("key pem")
+        .expect("a private key in pem")
+}
+
+pub fn server_config(tls: &TlsConfig) -> Arc<rustls::ServerConfig> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let certs = certs_from_pem(&tls.cert_pem);
+    let key = key_from_pem(&tls.key_pem);
+    let builder = rustls::ServerConfig::builder();
+    let mut cfg = match &tls.client_ca_pem {
+        Some(ca) => {
+            let mut roots = rustls::RootCertStore::empty();
+            for c in certs_from_pem(ca) {
+                roots.add(c).expect("ca cert");
+            }
+            let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+                .allow_unauthenticated()
+                .build()
+                .expect("client verifier");
+            builder.with_client_cert_verifier(verifier)
+        }
+        None => builder.with_no_client_auth(),
+    }
+    .with_single_cert(certs, key)
+    .expect("server cert");
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Arc::new(cfg)
+}
+
+/// Common name of the leaf certificate, e.g. `system:node:kwok-node-0`.
+pub fn common_name(der: &[u8]) -> Option<String> {
+    let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
+    let cn = cert
+        .subject()
+        .iter_common_name()
+        .next()
+        .and_then(|cn| cn.as_str().ok())
+        .map(str::to_string);
+    cn
+}
+
+pub async fn serve_tls(listener: tokio::net::TcpListener, store: Arc<Store>, tls: &TlsConfig) {
+    let acceptor = TlsAcceptor::from(server_config(tls));
+    let app = router(store);
+    loop {
+        let Ok((tcp, _)) = listener.accept().await else {
+            continue;
+        };
+        let _ = tcp.set_nodelay(true);
+        let acceptor = acceptor.clone();
+        let app = app.clone();
+        tokio::spawn(async move {
+            let stream = match acceptor.accept(tcp).await {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            let principal: Option<Arc<str>> = stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|cs| cs.first())
+                .and_then(|c| common_name(c.as_ref()))
+                .map(Arc::from);
+            let svc = hyper::service::service_fn(
+                move |mut req: hyper::Request<hyper::body::Incoming>| {
+                    if let Some(p) = &principal {
+                        req.extensions_mut().insert(CertPrincipal(p.clone()));
+                    }
+                    let app = app.clone();
+                    async move { app.oneshot(req).await }
+                },
+            );
+            let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                .serve_connection_with_upgrades(TokioIo::new(stream), svc)
+                .await;
+        });
+    }
+}
+
+/// Run the TLS gateway on its own tokio runtime in a new thread.
+pub fn spawn_tls_server(
+    addr: SocketAddr,
+    store: Arc<Store>,
+    workers: usize,
+    tls: TlsConfig,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("gateway-tls".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .thread_name("gw-worker")
+                .worker_threads(workers.max(1))
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
+                serve_tls(listener, store, &tls).await;
+            });
+        })
+        .expect("spawn gateway thread")
+}
+
+/// A throwaway CA for harnesses: server certs for an address, client certs
+/// with a given CN (`system:node:<name>` for kubelet-style identities).
+pub struct DevCa {
+    cert: rcgen::Certificate,
+    key: rcgen::KeyPair,
+}
+
+impl Default for DevCa {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DevCa {
+    pub fn new() -> Self {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("ca params");
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "karavel-dev-ca");
+        let key = rcgen::KeyPair::generate().expect("ca key");
+        let cert = params.self_signed(&key).expect("ca cert");
+        DevCa { cert, key }
+    }
+
+    pub fn ca_pem(&self) -> Vec<u8> {
+        self.cert.pem().into_bytes()
+    }
+
+    /// (cert pem, key pem) for a server reachable at `addr`.
+    pub fn server(&self, addr: SocketAddr) -> (Vec<u8>, Vec<u8>) {
+        let mut params =
+            rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("params");
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(addr.ip()));
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "karavel-gateway");
+        let key = rcgen::KeyPair::generate().expect("key");
+        let cert = params
+            .signed_by(&key, &self.cert, &self.key)
+            .expect("server cert");
+        (cert.pem().into_bytes(), key.serialize_pem().into_bytes())
+    }
+
+    /// (cert pem, key pem) for a client with common name `cn` and
+    /// organization `org` (kubelet uses `system:nodes`).
+    pub fn client(&self, cn: &str, org: &str) -> (Vec<u8>, Vec<u8>) {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::OrganizationName, org);
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let key = rcgen::KeyPair::generate().expect("key");
+        let cert = params
+            .signed_by(&key, &self.cert, &self.key)
+            .expect("client cert");
+        (cert.pem().into_bytes(), key.serialize_pem().into_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_ca_round_trip() {
+        let ca = DevCa::new();
+        let (cert, _key) = ca.client("system:node:n1", "system:nodes");
+        let der = certs_from_pem(&cert);
+        assert_eq!(
+            common_name(der[0].as_ref()).as_deref(),
+            Some("system:node:n1")
+        );
+        let (scert, skey) = ca.server("127.0.0.1:1".parse().unwrap());
+        let _ = server_config(&TlsConfig {
+            cert_pem: scert,
+            key_pem: skey,
+            client_ca_pem: Some(ca.ca_pem()),
+        });
+    }
+}

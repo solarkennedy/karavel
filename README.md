@@ -88,8 +88,10 @@ Toolchain is pinned in `rust-toolchain.toml`; `protoc` must be on `PATH`.
 `scheduler_perf` workloads from upstream's own files
 (`cargo run --release -p karavel-bench -- perf --labels performance`). A
 first cut of `karavel-gateway` serves stock kwok v0.6.0 unchanged over
-plain HTTP (`cargo run --release -p karavel-bench -- kwok --nodes 10000
---procs 4 --kwok-bin /path/to/kwok`). See [`docs/phase0/`](docs/phase0/)
+plain HTTP or node mTLS (`cargo run --release -p karavel-bench -- kwok
+--nodes 10000 --procs 4 --tls --kwok-bin /path/to/kwok`), and speaks the
+kubelet protocol: protobuf bodies, strategic merge patches, client
+certificates (`hack/kubeletsim` drives it the way kubelet's client does). See [`docs/phase0/`](docs/phase0/)
 for results. Nothing else is implemented.
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the design, its open

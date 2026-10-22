@@ -6,8 +6,12 @@
 //! stock kwok to register nodes, renew Leases, and report pod status.
 
 pub mod api;
+pub mod proto;
 pub mod selector;
+pub mod smp;
 pub mod store;
+pub mod tls;
 
 pub use api::{router, spawn_server};
 pub use store::{Store, EVENT, KINDS, LEASE, NAMESPACE, NODE, POD};
+pub use tls::{spawn_tls_server, DevCa, TlsConfig};

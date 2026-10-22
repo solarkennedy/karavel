@@ -24,6 +24,11 @@ use tokio::sync::broadcast::error::RecvError;
 #[derive(Clone, Copy)]
 struct KindIdx(usize);
 
+/// Principal from a verified client certificate, inserted per connection
+/// by the TLS listener (`tls.rs`).
+#[derive(Clone, Debug)]
+pub struct CertPrincipal(pub Arc<str>);
+
 /// Bearer-token requests seen, for the harness (process-wide is fine).
 pub static AUTHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -52,8 +57,16 @@ pub fn router(store: Arc<Store>) -> Router {
         .route("/version", get(version))
         .route("/api", get(api_versions))
         .route("/apis", get(api_groups))
-        .route("/api/v1", get(core_resources))
-        .route("/apis/coordination.k8s.io/v1", get(coordination_resources));
+        .route(
+            "/api/v1/namespaces/{ns}/serviceaccounts/{name}/token",
+            axum::routing::post(sa_token),
+        );
+    let mut prefixes: Vec<&'static str> = KINDS.iter().map(|k| k.prefix).collect();
+    prefixes.sort();
+    prefixes.dedup();
+    for p in prefixes {
+        r = r.route(p, get(move || async move { group_resources(p) }));
+    }
     for (i, k) in KINDS.iter().enumerate() {
         let p = k.prefix;
         let pl = k.plural;
@@ -135,15 +148,35 @@ fn parse_filter(q: &ListQuery) -> Result<Filter, ApiError> {
     Ok(Filter { labels, fields })
 }
 
-fn parse_body(body: &Bytes) -> Result<Value, ApiError> {
+/// Request bodies are JSON (kwok) or Kubernetes protobuf (kubelet).
+fn parse_body(headers: &HeaderMap, body: &Bytes) -> Result<Value, ApiError> {
+    if is_protobuf(headers) {
+        PROTOBUF_BODIES.fetch_add(1, Relaxed);
+        return crate::proto::decode(body)
+            .map_err(|e| ApiError::bad_request(format!("invalid protobuf body: {e}")));
+    }
     serde_json::from_slice(body).map_err(|e| ApiError::bad_request(format!("invalid body: {e}")))
 }
 
-/// The caller's identity. A bearer token when present; otherwise the
-/// `Impersonate-User` header, which is the only identity client-go sends
-/// over plain HTTP (it withholds tokens and basic auth unless the scheme
-/// is https). Node mTLS replaces both once TLS lands.
-fn principal(headers: &HeaderMap) -> Option<Arc<str>> {
+fn is_protobuf(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with(crate::proto::CONTENT_TYPE))
+}
+
+/// Protobuf request bodies decoded, for the harness.
+pub static PROTOBUF_BODIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The caller's identity: a verified client certificate's common name,
+/// else a bearer token, else the `Impersonate-User` header, which is the
+/// only identity client-go sends over plain HTTP (it withholds tokens and
+/// basic auth unless the scheme is https).
+fn principal(headers: &HeaderMap, cert: Option<&CertPrincipal>) -> Option<Arc<str>> {
+    if let Some(c) = cert {
+        AUTHED.fetch_add(1, Relaxed);
+        return Some(c.0.clone());
+    }
     if let Some(v) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -183,20 +216,46 @@ async fn api_versions() -> Response<Body> {
     )
 }
 
-async fn api_groups() -> Response<Body> {
-    json_response(
-        StatusCode::OK,
-        Bytes::from_static(
-            br#"{"kind":"APIGroupList","apiVersion":"v1","groups":[{"name":"coordination.k8s.io","versions":[{"groupVersion":"coordination.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"coordination.k8s.io/v1","version":"v1"}}]}"#,
-        ),
-    )
+/// Group and version of a kind's URL prefix: `/apis/<group>/<version>`.
+fn group_version(prefix: &str) -> (String, String) {
+    match prefix.strip_prefix("/apis/") {
+        Some(rest) => {
+            let (g, v) = rest.split_once('/').unwrap_or((rest, "v1"));
+            (g.to_string(), v.to_string())
+        }
+        None => (String::new(), "v1".to_string()),
+    }
 }
 
-fn resource_list(group_version: &str, kinds: &[usize]) -> Bytes {
-    let resources: Vec<Value> = kinds
+async fn api_groups() -> Response<Body> {
+    let mut groups: Vec<Value> = Vec::new();
+    for k in KINDS {
+        let (g, v) = group_version(k.prefix);
+        if g.is_empty() || groups.iter().any(|x| x["name"] == g) {
+            continue;
+        }
+        let gv = format!("{g}/{v}");
+        groups.push(serde_json::json!({
+            "name": g,
+            "versions": [{"groupVersion": gv, "version": v}],
+            "preferredVersion": {"groupVersion": gv, "version": v},
+        }));
+    }
+    let v = serde_json::json!({"kind": "APIGroupList", "apiVersion": "v1", "groups": groups});
+    json_response(StatusCode::OK, Bytes::from(serde_json::to_vec(&v).unwrap()))
+}
+
+fn group_resources(prefix: &str) -> Response<Body> {
+    let (g, ver) = group_version(prefix);
+    let gv = if g.is_empty() {
+        ver
+    } else {
+        format!("{g}/{ver}")
+    };
+    let resources: Vec<Value> = KINDS
         .iter()
-        .map(|&i| {
-            let k = &KINDS[i];
+        .filter(|k| k.prefix == prefix)
+        .map(|k| {
             serde_json::json!({
                 "name": k.plural, "singularName": k.kind.to_lowercase(), "namespaced": k.namespaced,
                 "kind": k.kind, "verbs": ["create","delete","get","list","patch","update","watch"],
@@ -204,22 +263,41 @@ fn resource_list(group_version: &str, kinds: &[usize]) -> Bytes {
         })
         .collect();
     let v = serde_json::json!({
-        "kind": "APIResourceList", "apiVersion": "v1", "groupVersion": group_version, "resources": resources,
+        "kind": "APIResourceList", "apiVersion": "v1", "groupVersion": gv, "resources": resources,
     });
-    Bytes::from(serde_json::to_vec(&v).unwrap())
+    json_response(StatusCode::OK, Bytes::from(serde_json::to_vec(&v).unwrap()))
 }
 
-async fn core_resources() -> Response<Body> {
-    let kinds: Vec<usize> = (0..KINDS.len())
-        .filter(|&i| KINDS[i].prefix == "/api/v1")
-        .collect();
-    json_response(StatusCode::OK, resource_list("v1", &kinds))
-}
-
-async fn coordination_resources() -> Response<Body> {
+/// `serviceaccounts/{name}/token`: a TokenRequest. In the design this is
+/// proxied to the north door (§6b); Phase 0 answers with a placeholder
+/// token so pods with projected tokens can start. Not a credential.
+async fn sa_token(
+    State(store): State<Arc<Store>>,
+    Path(params): Path<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response<Body> {
+    store.stats.requests.fetch_add(1, Relaxed);
+    let ns = params.get("ns").cloned().unwrap_or_default();
+    let name = params.get("name").cloned().unwrap_or_default();
+    let req = parse_body(&headers, &body).unwrap_or(Value::Null);
+    let exp = req["spec"]["expirationSeconds"].as_i64().unwrap_or(3600);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let v = serde_json::json!({
+        "kind": "TokenRequest", "apiVersion": "authentication.k8s.io/v1",
+        "metadata": {"name": name, "namespace": ns, "creationTimestamp": crate::proto::rfc3339(now, 0, 0)},
+        "spec": req["spec"],
+        "status": {
+            "token": format!("karavel-phase0-placeholder.{ns}.{name}"),
+            "expirationTimestamp": crate::proto::rfc3339(now + exp, 0, 0),
+        },
+    });
     json_response(
-        StatusCode::OK,
-        resource_list("coordination.k8s.io/v1", &[LEASE]),
+        StatusCode::CREATED,
+        Bytes::from(serde_json::to_vec(&v).unwrap()),
     )
 }
 
@@ -246,6 +324,7 @@ async fn unknown(
 async fn collection(
     State(store): State<Arc<Store>>,
     Extension(KindIdx(k)): Extension<KindIdx>,
+    cert: Option<Extension<CertPrincipal>>,
     Path(params): Path<HashMap<String, String>>,
     Query(q): Query<ListQuery>,
     method: Method,
@@ -261,7 +340,14 @@ async fn collection(
                 Err(e) => return error(e),
             };
             if is_true(&q.watch) {
-                watch(store, k, ns, filter, &q, principal(&headers))
+                watch(
+                    store,
+                    k,
+                    ns,
+                    filter,
+                    &q,
+                    principal(&headers, cert.as_deref()),
+                )
             } else {
                 list(&store, k, ns.as_deref(), &filter)
             }
@@ -270,11 +356,16 @@ async fn collection(
             if !json_content(&headers) {
                 return unsupported_media(&headers);
             }
-            let v = match parse_body(&body) {
+            let v = match parse_body(&headers, &body) {
                 Ok(v) => v,
                 Err(e) => return error(e),
             };
-            match store.create_as(k, ns.as_deref().unwrap_or(""), v, principal(&headers)) {
+            match store.create_as(
+                k,
+                ns.as_deref().unwrap_or(""),
+                v,
+                principal(&headers, cert.as_deref()),
+            ) {
                 Ok(obj) => {
                     note_write(&store, k);
                     json_response(StatusCode::CREATED, obj.json.clone())
@@ -296,7 +387,11 @@ fn json_content(headers: &HeaderMap) -> bool {
         .and_then(|v| v.to_str().ok())
     {
         None => true,
-        Some(ct) => ct.starts_with("application/json") || ct.contains("+json"),
+        Some(ct) => {
+            ct.starts_with("application/json")
+                || ct.contains("+json")
+                || ct.starts_with(crate::proto::CONTENT_TYPE)
+        }
     }
 }
 
@@ -452,23 +547,25 @@ fn watch(
 async fn item(
     State(store): State<Arc<Store>>,
     Extension(KindIdx(k)): Extension<KindIdx>,
+    cert: Option<Extension<CertPrincipal>>,
     Path(params): Path<HashMap<String, String>>,
     method: Method,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response<Body> {
-    item_or_status(store, k, params, method, headers, body, false).await
+    item_or_status(store, k, params, method, headers, body, false, cert).await
 }
 
 async fn status(
     State(store): State<Arc<Store>>,
     Extension(KindIdx(k)): Extension<KindIdx>,
+    cert: Option<Extension<CertPrincipal>>,
     Path(params): Path<HashMap<String, String>>,
     method: Method,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response<Body> {
-    item_or_status(store, k, params, method, headers, body, true).await
+    item_or_status(store, k, params, method, headers, body, true, cert).await
 }
 
 async fn item_or_status(
@@ -479,6 +576,7 @@ async fn item_or_status(
     headers: HeaderMap,
     body: Bytes,
     status_only: bool,
+    cert: Option<Extension<CertPrincipal>>,
 ) -> Response<Body> {
     store.stats.requests.fetch_add(1, Relaxed);
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -500,8 +598,10 @@ async fn item_or_status(
             if !json_content(&headers) {
                 return unsupported_media(&headers);
             }
-            if k == LEASE && !status_only {
-                if let Some(r) = store.renew_lease_as(ns, name, &body, principal(&headers)) {
+            if k == LEASE && !status_only && !is_protobuf(&headers) {
+                if let Some(r) =
+                    store.renew_lease_as(ns, name, &body, principal(&headers, cert.as_deref()))
+                {
                     return match r {
                         Ok(o) => {
                             note_write(&store, k);
@@ -511,11 +611,18 @@ async fn item_or_status(
                     };
                 }
             }
-            let v = match parse_body(&body) {
+            let v = match parse_body(&headers, &body) {
                 Ok(v) => v,
                 Err(e) => return error(e),
             };
-            match store.update_as(k, ns, name, v, status_only, principal(&headers)) {
+            match store.update_as(
+                k,
+                ns,
+                name,
+                v,
+                status_only,
+                principal(&headers, cert.as_deref()),
+            ) {
                 Ok(o) => {
                     note_write(&store, k);
                     json_response(StatusCode::OK, o.json.clone())

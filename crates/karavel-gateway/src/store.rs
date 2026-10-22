@@ -31,6 +31,13 @@ pub const POD: usize = 1;
 pub const LEASE: usize = 2;
 pub const EVENT: usize = 3;
 pub const NAMESPACE: usize = 4;
+pub const SERVICE: usize = 5;
+pub const CONFIGMAP: usize = 6;
+pub const SECRET: usize = 7;
+pub const SERVICEACCOUNT: usize = 8;
+pub const RUNTIMECLASS: usize = 9;
+pub const CSIDRIVER: usize = 10;
+pub const CSINODE: usize = 11;
 
 pub const KINDS: &[KindInfo] = &[
     KindInfo {
@@ -66,6 +73,55 @@ pub const KINDS: &[KindInfo] = &[
         api_version: "v1",
         kind: "Namespace",
         plural: "namespaces",
+        namespaced: false,
+    },
+    KindInfo {
+        prefix: "/api/v1",
+        api_version: "v1",
+        kind: "Service",
+        plural: "services",
+        namespaced: true,
+    },
+    KindInfo {
+        prefix: "/api/v1",
+        api_version: "v1",
+        kind: "ConfigMap",
+        plural: "configmaps",
+        namespaced: true,
+    },
+    KindInfo {
+        prefix: "/api/v1",
+        api_version: "v1",
+        kind: "Secret",
+        plural: "secrets",
+        namespaced: true,
+    },
+    KindInfo {
+        prefix: "/api/v1",
+        api_version: "v1",
+        kind: "ServiceAccount",
+        plural: "serviceaccounts",
+        namespaced: true,
+    },
+    KindInfo {
+        prefix: "/apis/node.k8s.io/v1",
+        api_version: "node.k8s.io/v1",
+        kind: "RuntimeClass",
+        plural: "runtimeclasses",
+        namespaced: false,
+    },
+    KindInfo {
+        prefix: "/apis/storage.k8s.io/v1",
+        api_version: "storage.k8s.io/v1",
+        kind: "CSIDriver",
+        plural: "csidrivers",
+        namespaced: false,
+    },
+    KindInfo {
+        prefix: "/apis/storage.k8s.io/v1",
+        api_version: "storage.k8s.io/v1",
+        kind: "CSINode",
+        plural: "csinodes",
         namespaced: false,
     },
 ];
@@ -639,9 +695,7 @@ impl Store {
     }
 
     /// Patch. `content_type` selects JSON merge patch (RFC 7386), JSON patch
-    /// (RFC 6902), or strategic merge, which Phase 0 treats as a merge patch
-    /// (kwok sends merge patches; kubelet's strategic patches on status
-    /// condition lists are a known gap, see docs/phase0).
+    /// (RFC 6902), or strategic merge patch (`smp.rs`, what kubelet sends).
     pub fn patch(
         &self,
         k: usize,
@@ -685,7 +739,13 @@ impl Store {
                         )));
                     }
                 }
-                json_patch::merge(&mut current, &patch);
+                if content_type.starts_with("application/strategic-merge-patch+json") {
+                    crate::smp::apply(kind.kind, &mut current, &patch).map_err(|e| {
+                        ApiError::bad_request(format!("strategic merge patch: {e}"))
+                    })?;
+                } else {
+                    json_patch::merge(&mut current, &patch);
+                }
             }
         }
         if status_only {

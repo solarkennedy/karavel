@@ -13,8 +13,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("cargo:rerun-if-changed={}", root.join("VERSION").display());
 
+    let out = PathBuf::from(std::env::var("OUT_DIR")?);
     prost_build::Config::new()
         .bytes(["."])
+        .file_descriptor_set_path(out.join("descriptors.bin"))
         .compile_protos(&files, &[root])?;
     Ok(())
 }

@@ -1,0 +1,105 @@
+//! Serve the gateway on its own, for external clients: stock kubelet, the
+//! kubelet-shaped Go client in `hack/kubeletsim`, kubectl. Writes a dev CA,
+//! a kubeconfig, and a client certificate per requested identity, then
+//! prints request statistics until interrupted.
+
+use karavel_gateway::{spawn_server, spawn_tls_server, DevCa, Store, TlsConfig, NAMESPACE};
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(clap::Args, Debug)]
+pub struct GatewayArgs {
+    #[arg(long, default_value = "127.0.0.1:6443")]
+    pub listen: String,
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub tls: bool,
+    #[arg(long, default_value_t = 4)]
+    pub workers: usize,
+    /// Identities to mint client certificates for, e.g. system:node:n1.
+    #[arg(long, value_delimiter = ',')]
+    pub client: Vec<String>,
+    /// Where ca.pem, kubeconfig-<n> and client certs are written.
+    #[arg(long, default_value = "target/gateway-run")]
+    pub run_dir: PathBuf,
+    /// Print statistics every this many seconds.
+    #[arg(long, default_value_t = 5)]
+    pub stats_secs: u64,
+}
+
+pub fn run(a: GatewayArgs) {
+    let addr: std::net::SocketAddr = a.listen.parse().expect("listen addr");
+    std::fs::create_dir_all(&a.run_dir).expect("run dir");
+    let dir = std::fs::canonicalize(&a.run_dir).unwrap();
+    let store = Arc::new(Store::new());
+    for ns in ["default", "kube-system", "kube-node-lease", "kube-public"] {
+        store
+            .create(NAMESPACE, "", json!({"metadata": {"name": ns}}))
+            .unwrap();
+    }
+    let ca = DevCa::new();
+    std::fs::write(dir.join("ca.pem"), ca.ca_pem()).unwrap();
+    let scheme = if a.tls { "https" } else { "http" };
+    let _server = if a.tls {
+        let (cert_pem, key_pem) = ca.server(addr);
+        spawn_tls_server(
+            addr,
+            store.clone(),
+            a.workers,
+            TlsConfig {
+                cert_pem,
+                key_pem,
+                client_ca_pem: Some(ca.ca_pem()),
+            },
+        )
+    } else {
+        spawn_server(addr, store.clone(), a.workers)
+    };
+    for (i, cn) in a.client.iter().enumerate() {
+        let (c, k) = ca.client(cn, "system:nodes");
+        let cert = dir.join(format!("client-{i}.pem"));
+        let key = dir.join(format!("client-{i}-key.pem"));
+        std::fs::write(&cert, c).unwrap();
+        std::fs::write(&key, k).unwrap();
+        let kc = dir.join(format!("kubeconfig-{i}"));
+        std::fs::write(
+            &kc,
+            format!(
+                "apiVersion: v1\nkind: Config\ncurrent-context: karavel\nclusters:\n- name: karavel\n  cluster:\n    server: {scheme}://{addr}\n    certificate-authority: {}\ncontexts:\n- name: karavel\n  context:\n    cluster: karavel\n    user: {cn}\nusers:\n- name: {cn}\n  user:\n    client-certificate: {}\n    client-key: {}\n",
+                dir.join("ca.pem").display(),
+                cert.display(),
+                key.display()
+            ),
+        )
+        .unwrap();
+        println!("{cn}: kubeconfig {}", kc.display());
+    }
+    println!(
+        "gateway serving {scheme}://{addr}; ca {}",
+        dir.join("ca.pem").display()
+    );
+    loop {
+        std::thread::sleep(Duration::from_secs(a.stats_secs));
+        let s = &store.stats;
+        println!(
+            "requests={} lists={} watches={} watch_events={} lease_writes={} node_status_patches={} pod_status_patches={} events={} conflicts={} protobuf_bodies={} identities={} unknown_routes={}",
+            s.requests.load(Relaxed),
+            s.lists.load(Relaxed),
+            s.watches.load(Relaxed),
+            s.watch_events.load(Relaxed),
+            s.lease_writes.load(Relaxed),
+            s.node_status_patches.load(Relaxed),
+            s.pod_status_patches.load(Relaxed),
+            s.events_created.load(Relaxed),
+            s.conflicts.load(Relaxed),
+            karavel_gateway::api::PROTOBUF_BODIES.load(Relaxed),
+            karavel_gateway::api::AUTHED.load(Relaxed),
+            s.unknown_routes.load(Relaxed),
+        );
+        for u in s.unknown.lock().unwrap().iter() {
+            println!("  unhandled: {u}");
+        }
+    }
+}

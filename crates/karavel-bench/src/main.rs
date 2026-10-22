@@ -30,6 +30,8 @@ enum Cmd {
     Kwok(karavel_bench::kwok::KwokArgs),
     /// Lease renewals from a Rust client against the in-process gateway.
     Leaseflood(karavel_bench::leaseflood::FloodArgs),
+    /// Serve the gateway alone for external clients (kubelet, kubectl).
+    Gateway(karavel_bench::gateway::GatewayArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -98,6 +100,7 @@ fn main() {
         Cmd::Perf(a) => perf(a),
         Cmd::Kwok(a) => karavel_bench::kwok::run(a),
         Cmd::Leaseflood(a) => karavel_bench::leaseflood::run(a),
+        Cmd::Gateway(a) => karavel_bench::gateway::run(a),
     }
 }
 

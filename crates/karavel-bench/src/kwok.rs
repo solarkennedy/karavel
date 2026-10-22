@@ -8,7 +8,9 @@
 //! reports them Running. See `research/k8s-1m kwok simulator reference.md`.
 
 use crate::sampler::{Sampler, Summary};
-use karavel_gateway::{spawn_server, Store, NAMESPACE, NODE, POD};
+use karavel_gateway::{
+    spawn_server, spawn_tls_server, DevCa, Store, TlsConfig, NAMESPACE, NODE, POD,
+};
 use serde_json::json;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -57,6 +59,10 @@ pub struct KwokArgs {
     /// route Lease renewals to their holder and fans them out to all.
     #[arg(long, default_value_t = false)]
     pub shared_identity: bool,
+    /// Serve HTTPS with a dev CA and give each kwok process a client
+    /// certificate (CN kwok-N), the way kubelet authenticates.
+    #[arg(long, default_value_t = false)]
+    pub tls: bool,
     /// Leave the gateway and kwok running at the end for inspection.
     #[arg(long, default_value_t = false)]
     pub keep: bool,
@@ -213,7 +219,29 @@ fn spawn_kwok(
 pub fn run(a: KwokArgs) {
     let addr: std::net::SocketAddr = a.listen.parse().expect("listen addr");
     let store = Arc::new(Store::new());
-    let _server = spawn_server(addr, store.clone(), a.workers);
+    let run_dir = a
+        .run_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("target/kwok-run"));
+    std::fs::create_dir_all(&run_dir).expect("run dir");
+    let ca = DevCa::new();
+    let scheme = if a.tls { "https" } else { "http" };
+    let _server = if a.tls {
+        let (cert_pem, key_pem) = ca.server(addr);
+        std::fs::write(run_dir.join("ca.pem"), ca.ca_pem()).unwrap();
+        spawn_tls_server(
+            addr,
+            store.clone(),
+            a.workers,
+            TlsConfig {
+                cert_pem,
+                key_pem,
+                client_ca_pem: Some(ca.ca_pem()),
+            },
+        )
+    } else {
+        spawn_server(addr, store.clone(), a.workers)
+    };
     let t0 = Instant::now();
     while std::net::TcpStream::connect(addr).is_err() {
         assert!(
@@ -235,15 +263,36 @@ pub fn run(a: KwokArgs) {
     std::fs::create_dir_all(&run_dir).expect("run dir");
     let kubeconfig = |g: usize| run_dir.join(format!("kubeconfig-{g}"));
     for g in 0..a.procs {
-        let token = if a.shared_identity {
+        let ident = if a.shared_identity {
             "kwok".to_string()
         } else {
             format!("kwok-{g}")
         };
+        let user = if a.tls {
+            let (c, k) = ca.client(&ident, "system:nodes");
+            std::fs::write(run_dir.join(format!("client-{g}.pem")), c).unwrap();
+            std::fs::write(run_dir.join(format!("client-{g}-key.pem")), k).unwrap();
+            let dir = std::fs::canonicalize(&run_dir).unwrap();
+            format!(
+                "    client-certificate: {}/client-{g}.pem\n    client-key: {}/client-{g}-key.pem\n",
+                dir.display(),
+                dir.display()
+            )
+        } else {
+            format!("    as: {ident}\n")
+        };
+        let cluster = if a.tls {
+            format!(
+                "    server: https://{addr}\n    certificate-authority: {}/ca.pem\n",
+                std::fs::canonicalize(&run_dir).unwrap().display()
+            )
+        } else {
+            format!("    server: http://{addr}\n")
+        };
         std::fs::write(
             kubeconfig(g),
             format!(
-                "apiVersion: v1\nkind: Config\ncurrent-context: karavel\nclusters:\n- name: karavel\n  cluster:\n    server: http://{addr}\ncontexts:\n- name: karavel\n  context:\n    cluster: karavel\n    user: karavel\nusers:\n- name: karavel\n  user:\n    as: {token}\n"
+                "apiVersion: v1\nkind: Config\ncurrent-context: karavel\nclusters:\n- name: karavel\n  cluster:\n{cluster}contexts:\n- name: karavel\n  context:\n    cluster: karavel\n    user: karavel\nusers:\n- name: karavel\n  user:\n{user}"
             ),
         )
         .expect("kubeconfig");
@@ -257,7 +306,7 @@ pub fn run(a: KwokArgs) {
     }
     let node_create = t.elapsed();
     eprintln!(
-        "created {} nodes in {:.2}s ({:.0}/s); gateway on http://{addr}; kubeconfig {}",
+        "created {} nodes in {:.2}s ({:.0}/s); gateway on {scheme}://{addr}; kubeconfig {}",
         a.nodes,
         node_create.as_secs_f64(),
         a.nodes as f64 / node_create.as_secs_f64(),
@@ -478,7 +527,7 @@ pub fn run(a: KwokArgs) {
 
     if a.keep {
         eprintln!(
-            "--keep: gateway at http://{addr}, kubeconfig {}; Ctrl-C to exit",
+            "--keep: gateway at {scheme}://{addr}, kubeconfig {}; Ctrl-C to exit",
             kubeconfig(0).display()
         );
         loop {

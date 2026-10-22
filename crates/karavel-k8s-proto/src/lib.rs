@@ -12,6 +12,10 @@
 #![allow(clippy::all)]
 #![allow(rustdoc::all)]
 
+/// The serialized `FileDescriptorSet` of every vendored proto, for dynamic
+/// decoding (the gateway's protobuf request path).
+pub const DESCRIPTORS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descriptors.bin"));
+
 pub mod k8s {
     pub mod io {
         pub mod api {

@@ -713,13 +713,19 @@ but the same request rate.
 
 ### Phase 0 status
 
-A first cut exists (`crates/karavel-gateway`): JSON over plain HTTP from an
-in-process store, no TLS, no protobuf, no link to core. Stock kwok v0.6.0
-runs against it unchanged with zero unhandled routes; the surface it needs
-is exactly the Node, Pod, Lease and Event rows above plus Namespace. The
-Lease PUT fast path (version spliced into the client's bytes, nothing
-decoded) and holder-only delivery of Lease renewals are implemented. Measured costs and what kwok actually sends are in
-`docs/phase0/kwok-2026-10-22.md`.
+`crates/karavel-gateway` serves the whitelist from an in-process store,
+with no link to core yet. Stock kwok v0.6.0 runs against it unchanged with
+zero unhandled routes, over plain HTTP or node mTLS. The kubelet protocol
+is in place and verified with a kubelet-shaped client-go program
+(`hack/kubeletsim`): node mTLS with the certificate CN as principal,
+protobuf request bodies decoded dynamically from the vendored descriptors,
+strategic merge patches on `nodes/status` and `pods/status`, JSON
+responses (kubelet accepts protobuf or JSON), and every kind kubelet
+touches at startup. The Lease PUT fast path and holder-only delivery of
+Lease renewals are implemented. The ServiceAccount token subresource is a
+labelled placeholder until the north-door proxy exists. Measured costs and
+what the agents actually send are in `docs/phase0/kwok-2026-10-22.md` and
+`docs/phase0/kubelet-2026-10-22.md`.
 
 ### Upward path
 
