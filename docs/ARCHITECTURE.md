@@ -47,6 +47,8 @@ before the rest is built. See §11.
   k8s-1M measured inside the apiserver is out of scope by construction.
 - Not aiming for 100% API coverage. Aiming for the subset real applications and
   common controllers use, plus CRDs for ecosystem compatibility.
+  The running list of what is left out, limited or changed, with reasons,
+  is `docs/COMPATIBILITY.md`.
 - No attempt to make one-sided RDMA safe for untrusted tenants. See §10.
 - **Admission webhooks are deferred, and that is a stance, not a gap.** A
   mutating or validating webhook is a synchronous HTTP round trip out of the

@@ -100,6 +100,8 @@ Nothing else is implemented.
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the design, its open
   questions, and the alternatives that were rejected and why
+- [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) — what Karavel leaves
+  out, limits or changes, and why; performance stances first
 - [`research/`](research/) — cloud RDMA capability survey and RDMA RPC
   framework landscape, with sources
 

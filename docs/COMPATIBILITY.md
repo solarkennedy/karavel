@@ -1,0 +1,56 @@
+# What Karavel does not do, and why
+
+A running list of Kubernetes behaviour Karavel leaves out, limits, or
+changes. Three sections, by reason: things left out **on purpose for
+performance** (a stance, revisited only with a measurement that says
+otherwise), things **deferred** (wanted, not yet justified), and the
+**current gaps** of the Phase 0 code, which are just unfinished work.
+Sources: `ARCHITECTURE.md` (section numbers below) and `docs/phase0/`.
+
+## 1. Left out for performance
+
+| Feature | What Karavel does instead | Why |
+|---|---|---|
+| **Admission webhooks** (mutating and validating) | Not called. If an ecosystem controller we care about cannot run without them, the north door may call them for *its* clients only; the engine never will. | A webhook is a synchronous HTTP round trip on every write, which dwarfs every latency win in the design (§2). |
+| **Lease renewals as writes** | A Lease PUT is a heartbeat into the leader's timer wheel, never a log entry; the Lease object is synthesized on read. Only the holder sees its own renewal as a watch event (measured 2026-10-22: fan-out 8.3 → 1.3 events per renewal, kwok CPU halved). | 1M nodes renewing every 10 s is 100k writes/s, the single number that sets upstream's cluster-size limit (§4). **Consequence:** a controller cannot learn liveness by watching Leases; node-lifecycle logic reads the wheel. |
+| **Every node status report as a version** | Pod status patches from nodes are coalesced by the applier: versions are proportional to transitions, not reports. | Status churn is the second largest write source; intermediate reports that change nothing observable cost entries for nothing (§4). **Consequence:** a watcher is not guaranteed to see every intermediate status a kubelet sent, only every change. |
+| **Node traffic through the Kubernetes API server** | Kubelets and kwok talk to `karavel-gateway`, a Rust server for the kubelet's API subset; the north door (stock apiserver code, Go) accepts top-level intent from hundreds of clients, not millions. | Everything k8s-1M measured as the ceiling (watch cache contention, Go GC, 256 GiB heaps) lives in the apiserver's node-facing paths (§2, §6b). |
+| **Scoring every feasible node** | Upstream's own sampling knobs (`percentageOfNodesToScore`, `minFeasibleNodesToFind`) with the same semantics and the same defaults, so comparisons use identical values on both sides. | Scoring 1M nodes per pod would put the per-pod cost back into milliseconds. Upstream does not do it either (§6). |
+| **Inter-pod affinity in full** | Implemented on the spread-group counters: own affinity/anti-affinity terms, the symmetric check against existing pods' anti-affinity terms, preferred terms scored by weight × count, required anti-affinity re-checked by the applier. Explicit `namespaces` lists are honoured. **Not** `namespaceSelector`, `matchLabelKeys`, or selector operators other than `In`; those pods are reported unsupported rather than mis-scheduled. | The plugin's read set is pods, not nodes, which resists the columnar layout; the counter form keeps it O(domains) per pod. `namespaceSelector` would need a namespace-label index on every counter group. Measured 50–300× upstream's `scheduler_perf` thresholds (§6; `phase0/sched`). |
+| **Preemption** | Out for v1. Pods carrying priority classes schedule normally; nothing is evicted to make room. | Preemption is a second scheduling pass over victims per pod; k8s-1M did not exercise it either, so it is off the comparison path (§6). |
+| **Per-shard or per-kind `resourceVersion`** | One global monotonic version from a single applier. | Deliberately *kept* for compatibility: controllers list at an RV and watch from it across resources, which per-shard versions would break. The consequence is that the applier is the bottleneck to make cheaper, never to shard (§13). |
+| **Durable Events** | `Event` objects are slow-path, never fsynced, expire by TTL. | Bursty, high volume, and nobody relies on them surviving a crash (§5, §6b). |
+| **Interpreting CRDs and everything off the fast path** | Stored as opaque bytes with extracted index keys (namespace, name, labels), served by the north door, never decoded by the engine. | Only Pod, Node, and the kubelet's kinds have hand-built partial decoders and columnar indexes; everything else costs nothing in the applier (§5). This is a compatibility *win*, listed here because it bounds what the engine can ever filter on. |
+| **One-sided RDMA reads by external clients** | Local read-only replicas instead. | RDMA rkeys carry ~2.85 bits of entropy; unsafe for untrusted tenants (§10). |
+| **Zero-copy reads for the north door** | The Go north door copies objects out of a read-only mapping (optimistic copy, re-checked on the sequence number). | A cross-process epoch table with reader leases would be the hardest concurrency in the system on a path that is not latency-critical (§8, §13). |
+| **A Cap'n Proto / FlatBuffers arena format** | Protobuf as the kubelet sends it, with a partial decode of 1–2 µs per 10 KB pod. | True zero-copy would cost 1.5–2× memory and replication bandwidth, a schema generator per kind, and the etcd-bytes import property (§13). Revisit only if the decode becomes the dominant applier cost. |
+
+## 2. Deferred: wanted, not yet justified
+
+| Feature | Status |
+|---|---|
+| `namespaceSelector` on affinity and topology-spread terms, `matchLabelKeys`, `NotIn`/`Exists`/`DoesNotExist` in affinity selectors | Reported unsupported by the scheduler today. The index work is known (`phase0/sched`, §12). |
+| Scheduling of pods with volumes, `hostPort`, node allocatable strategies | Filters not implemented; `scheduler_perf` workloads needing them are reported unsupported. |
+| `resourceVersionMatch=Exact` and list-at-RV | Immutable versions make it possible until truncation; whether to serve it or answer `410 Gone` is open (§12). |
+| Streaming lists (`sendInitialEvents`) | Either implemented or rejected the way client-go falls back from; not decided (§6b). |
+| Owner-reference garbage collection in core | Tier A (`kube-controller-manager`) does it first; in-core only if the graph traversal proves to need pointer access (§6a). |
+| kube-proxy and `EndpointSlice` on the gateway | Open whether kube-proxy is in scope (§6b). |
+
+## 3. Current gaps in the Phase 0 code
+
+These are unfinished, not decided. The gateway serves stock kwok v0.6.0 and
+stock kubelet v1.32.4 with the following known holes (`phase0/kubelet`,
+`phase0/kwok`):
+
+- No durability: the gateway store is in memory. The state machine's
+  RocksDB log is the next increment.
+- The gateway is not yet on the state machine; it keeps its own JSON store.
+- Protobuf is accepted but responses are JSON (client-go accepts both).
+- CSR bootstrap, `TokenReview`, `SubjectAccessReview`: not served and not
+  yet proxied; the node authorizer is not enforced.
+- ServiceAccount token requests return a placeholder token.
+- `spec.clusterIP` is the only field selector beyond name, namespace and
+  `spec.nodeName`.
+- Watch bookmarks are not sent.
+- A watch cursor that falls behind the ring is answered `410 Gone`, as
+  upstream; the ring size is the truncation policy.
