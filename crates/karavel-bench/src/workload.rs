@@ -140,6 +140,8 @@ pub fn build_pods(
             toleration_set: tol,
             spread: spread.clone(),
             member_of: member_of.clone(),
+            affinity: vec![],
+            sym: vec![],
         })
         .collect()
 }

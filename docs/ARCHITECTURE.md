@@ -514,10 +514,16 @@ dominant cost is the ~10 KB pod copy-on-write, about 170 MB/s.
 
 In: resource fit (LeastAllocated and Balanced scoring), `nodeSelector` and
 required node affinity, preferred node affinity, taints and tolerations, pod
-topology spread. Out for v1: preemption (k8s-1M did not distribute evictions
-either). *Inter-pod affinity is undecided (§12)*: it is the one plugin whose
-read set resists columnar layout, and whether the comparison needs it depends
-on the benchmark workload.
+topology spread, and inter-pod affinity. Out for v1: preemption (k8s-1M did
+not distribute evictions either), `namespaceSelector` on affinity terms.
+
+Inter-pod affinity was the plugin whose read set resists columnar layout
+(it depends on pods, not nodes). It is implemented on the same counters as
+topology spread: a matching group per (namespaces, selector, key) answers
+the pod's own terms, a carrier group per distinct term answers the
+symmetric case (existing pods' anti-affinity terms the incoming pod
+matches), and required anti-affinity is re-checked by the applier. Phase 0
+measured it at 50–300× upstream's thresholds (`docs/phase0`, increment 4).
 
 ### Benchmarks
 
@@ -962,10 +968,12 @@ ClusterLoader2 density and load.
   as `429` from the north door rather than blocking. Needs specifying.
 - Scheduler partition model (§6): partitions as a per-thread preference with
   cross-partition fallback, or strictly independent per-partition instances?
-  Also assignment and rebalancing as nodes join and leave. Decide against the
-  benchmark workload.
-- Inter-pod affinity in the benchmark (§6): required for the comparison, or
-  deferred? Decide once the benchmark workload is defined.
+  Also assignment and rebalancing as nodes join and leave. Phase 0 findings
+  10 and 11 (`docs/phase0`) show the cost of proposers racing for the same
+  node: ~10% rejections when every pod fills a node, >100% when a preferred
+  affinity makes every pod want the same node. Candidate fixes: proposers
+  share a short-lived view of pending choices, or pods with identical
+  constraints route to one proposer.
 - Spread-group memory for hostname-keyed constraints at 1M nodes (§6): dense
   counters are 4 MB per group; thousands of ReplicaSets with hostname spread
   would need a sparse representation.

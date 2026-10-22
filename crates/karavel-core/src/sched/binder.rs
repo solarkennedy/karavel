@@ -16,6 +16,9 @@ pub struct Binding {
     pub member_of: Vec<u32>,
     /// DoNotSchedule constraints the applier re-checks.
     pub hard_spread: Vec<SpreadConstraint>,
+    /// Groups that must have no member in the node's domain: required
+    /// anti-affinity, own and symmetric. Re-checked at apply.
+    pub anti_groups: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +88,13 @@ impl<'a> MemBinder<'a> {
                 return false;
             }
             if self.spread.count(c.group, d) + 1 > self.spread.min(c.group) + c.max_skew {
+                return false;
+            }
+        }
+        for &g in &b.anti_groups {
+            let key = self.spread.group(g).key;
+            let d = self.nodes.topology(key).domain_of[b.node as usize];
+            if d != NO_DOMAIN && self.spread.count(g, d) > 0 {
                 return false;
             }
         }

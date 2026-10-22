@@ -12,8 +12,8 @@ pub mod template;
 
 use crate::sampler::{Sampler, Summary};
 use karavel_core::sched::{
-    MemBinder, NodeSpec, NodeTable, PodRequest, PodTable, Scheduler, SchedulerConfig,
-    SpreadConstraint, SpreadIndex,
+    AffinityTerm, MemBinder, NodeSpec, NodeTable, PodRequest, PodTable, Scheduler, SchedulerConfig,
+    SpreadConstraint, SpreadIndex, SymTerm,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -187,10 +187,28 @@ struct Build {
     table: Option<NodeTable>,
     pods: PodTable,
     spread: SpreadIndex,
-    /// (namespace, selector, topology key) → group id, so pods sharing a
-    /// constraint share counters and membership is computed per pod.
-    groups: Vec<(String, Vec<(String, String)>, String, u32)>,
+    /// Matching groups: (namespaces, selector, topology key) → group id,
+    /// counting pods whose namespace is in the set and whose labels match.
+    /// Shared by spread constraints and own affinity terms.
+    groups: Vec<MatchGroup>,
+    /// Carrier groups: one per distinct affinity term, counting pods that
+    /// carry the term per domain, for the symmetric check.
+    terms: Vec<TermRec>,
     next_pod: u32,
+}
+
+struct MatchGroup {
+    namespaces: Vec<String>,
+    selector: Vec<(String, String)>,
+    key: String,
+    group: u32,
+}
+
+struct TermRec {
+    shape: template::AffinityShape,
+    /// Namespaces the term applies to (explicit list, or the carrier's own).
+    namespaces: Vec<String>,
+    carrier_group: u32,
 }
 
 impl Build {
@@ -203,25 +221,59 @@ impl Build {
 
     fn group_for(
         &mut self,
-        ns: &str,
+        namespaces: &[String],
         selector: &[(String, String)],
         key: &str,
     ) -> Result<u32, Unsupported> {
         if let Some(g) = self
             .groups
             .iter()
-            .find(|(n, s, k, _)| n == ns && s == selector && k == key)
+            .find(|g| g.namespaces == namespaces && g.selector == selector && g.key == key)
         {
-            return Ok(g.3);
+            return Ok(g.group);
         }
         let table = self.table.as_ref().expect("nodes before pods");
         let kid = table
             .topology_key(key)
             .ok_or_else(|| Unsupported(format!("no node carries topology key {key}")))?;
-        let g = self.spread.register(table, kid);
-        self.groups
-            .push((ns.to_string(), selector.to_vec(), key.to_string(), g));
-        Ok(g)
+        let group = self.spread.register(table, kid);
+        self.groups.push(MatchGroup {
+            namespaces: namespaces.to_vec(),
+            selector: selector.to_vec(),
+            key: key.to_string(),
+            group,
+        });
+        Ok(group)
+    }
+
+    /// Carrier group for a term, registering it on first sight.
+    fn term_for(&mut self, shape: &template::AffinityShape, ns: &str) -> Result<u32, Unsupported> {
+        let namespaces = if shape.namespaces.is_empty() {
+            vec![ns.to_string()]
+        } else {
+            shape.namespaces.clone()
+        };
+        if let Some(t) = self
+            .terms
+            .iter()
+            .find(|t| t.shape == *shape && t.namespaces == namespaces)
+        {
+            return Ok(t.carrier_group);
+        }
+        let table = self.table.as_ref().expect("nodes before pods");
+        let kid = table.topology_key(&shape.topology_key).ok_or_else(|| {
+            Unsupported(format!(
+                "no node carries topology key {}",
+                shape.topology_key
+            ))
+        })?;
+        let carrier_group = self.spread.register(table, kid);
+        self.terms.push(TermRec {
+            shape: shape.clone(),
+            namespaces,
+            carrier_group,
+        });
+        Ok(carrier_group)
     }
 
     fn pods_from(
@@ -230,21 +282,63 @@ impl Build {
         ns: &str,
         count: usize,
     ) -> Result<Vec<PodRequest>, Unsupported> {
-        // Register this pod's own spread groups first so membership can find them.
+        // Register this pod's own spread groups and affinity terms first so
+        // membership can find them.
+        let own_ns = vec![ns.to_string()];
         let mut spread = Vec::new();
         for c in &shape.spread {
-            let g = self.group_for(ns, &c.selector, &c.topology_key)?;
+            let g = self.group_for(&own_ns, &c.selector, &c.topology_key)?;
             spread.push(SpreadConstraint {
                 group: g,
                 max_skew: c.max_skew,
                 hard: c.hard,
             });
         }
-        let member_of: Vec<u32> = self
+        let mut affinity = Vec::new();
+        let mut carried = Vec::new();
+        for a in &shape.affinity {
+            let namespaces = if a.namespaces.is_empty() {
+                own_ns.clone()
+            } else {
+                a.namespaces.clone()
+            };
+            let g = self.group_for(&namespaces, &a.selector, &a.topology_key)?;
+            let self_match = namespaces.iter().any(|n| n == ns)
+                && a.selector.iter().all(|kv| shape.labels.contains(kv));
+            affinity.push(AffinityTerm {
+                group: g,
+                anti: a.anti,
+                weight: a.weight,
+                self_match,
+            });
+            carried.push(self.term_for(a, ns)?);
+        }
+        // Matching groups this pod counts toward, plus the terms it carries.
+        let mut member_of: Vec<u32> = self
             .groups
             .iter()
-            .filter(|(n, sel, _, _)| n == ns && sel.iter().all(|kv| shape.labels.contains(kv)))
-            .map(|g| g.3)
+            .filter(|g| {
+                g.namespaces.iter().any(|n| n == ns)
+                    && g.selector.iter().all(|kv| shape.labels.contains(kv))
+            })
+            .map(|g| g.group)
+            .collect();
+        member_of.extend(carried);
+        member_of.sort_unstable();
+        member_of.dedup();
+        // Existing terms this pod matches: the symmetric side.
+        let sym: Vec<SymTerm> = self
+            .terms
+            .iter()
+            .filter(|t| {
+                t.namespaces.iter().any(|n| n == ns)
+                    && t.shape.selector.iter().all(|kv| shape.labels.contains(kv))
+            })
+            .map(|t| SymTerm {
+                group: t.carrier_group,
+                anti: t.shape.anti,
+                weight: t.shape.weight,
+            })
             .collect();
         let table = self.table.as_ref().unwrap();
         let lookup = |kv: &(String, String)| table.label_kv.lookup(kv);
@@ -272,6 +366,8 @@ impl Build {
                 toleration_set: tol,
                 spread: spread.clone(),
                 member_of: member_of.clone(),
+                affinity: affinity.clone(),
+                sym: sym.clone(),
             })
             .collect())
     }
@@ -344,6 +440,7 @@ impl Runner {
             pods: PodTable::new(),
             spread: SpreadIndex::new(),
             groups: Vec::new(),
+            terms: Vec::new(),
             next_pod: 0,
         };
         let path = |p: &str| -> PathBuf { dir.join(p) };

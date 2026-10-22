@@ -26,6 +26,8 @@ pub struct SpreadGroup {
     counts: Vec<AtomicU32>,
     /// Minimum count over domains, maintained by the applier.
     min: AtomicU32,
+    /// Sum over domains.
+    total: AtomicU32,
     /// `hist[c]` = number of domains whose count is `c`. Applier only.
     hist: Mutex<Vec<u32>>,
 }
@@ -48,6 +50,7 @@ impl SpreadIndex {
             key: topology_key,
             counts: (0..domains).map(|_| AtomicU32::new(0)).collect(),
             min: AtomicU32::new(0),
+            total: AtomicU32::new(0),
             hist: Mutex::new(vec![domains as u32]),
         });
         (self.groups.len() - 1) as u32
@@ -72,6 +75,12 @@ impl SpreadIndex {
         self.groups[g as usize].min.load(Relaxed)
     }
 
+    /// Total members across all domains.
+    #[inline]
+    pub fn total(&self, g: u32) -> u32 {
+        self.groups[g as usize].total.load(Relaxed)
+    }
+
     /// Number of domains currently at the minimum count. Applier-maintained;
     /// scheduler threads read it to decide whether their pending proposals
     /// could have raised the minimum.
@@ -89,6 +98,7 @@ impl SpreadIndex {
             return;
         }
         let grp = &self.groups[g as usize];
+        grp.total.fetch_add(1, Relaxed);
         let c = grp.counts[domain as usize].fetch_add(1, Relaxed) as usize;
         let mut hist = grp.hist.lock().unwrap();
         if hist.len() <= c + 1 {
@@ -108,6 +118,7 @@ impl SpreadIndex {
             return;
         }
         let grp = &self.groups[g as usize];
+        grp.total.fetch_sub(1, Relaxed);
         let c = grp.counts[domain as usize].fetch_sub(1, Relaxed) as usize;
         let mut hist = grp.hist.lock().unwrap();
         hist[c] -= 1;

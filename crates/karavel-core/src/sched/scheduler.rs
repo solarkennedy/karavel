@@ -64,6 +64,7 @@ const W_BALANCED: i64 = 1;
 const W_NODE_AFFINITY: i64 = 2;
 const W_TAINT: i64 = 3;
 const W_SPREAD: i64 = 2;
+const W_INTERPOD: i64 = 2;
 const MAX_NODE_SCORE: i64 = 100;
 
 #[derive(Debug, Default, Clone)]
@@ -110,6 +111,7 @@ struct Worker<'a> {
     spread_min: Vec<u32>,
     /// Per-pod scratch: raw spread score per feasible node, for normalization.
     spread_raw: Vec<u32>,
+    affinity_raw_buf: Vec<i64>,
 }
 
 impl<'a> Worker<'a> {
@@ -139,6 +141,7 @@ impl<'a> Worker<'a> {
             pending_spread: FxHashMap::default(),
             spread_min: Vec::new(),
             spread_raw: Vec::new(),
+            affinity_raw_buf: Vec::new(),
         }
     }
 
@@ -237,6 +240,65 @@ impl<'a> Worker<'a> {
             .unwrap_or(0)
     }
 
+    /// Upstream InterPodAffinity Filter. Own required affinity: a matching
+    /// pod exists in the node's domain (or the pod matches itself and no
+    /// matching pod exists anywhere). Own required anti-affinity: none
+    /// exists. Symmetric: no pod carrying a required anti-affinity term the
+    /// incoming pod matches sits in the domain.
+    #[inline]
+    fn affinity_filter(&self, pod: &PodRequest, slot: u32) -> bool {
+        for t in &pod.affinity {
+            if t.weight.is_some() {
+                continue;
+            }
+            let (d, cnt) = self.spread_count(t.group, slot);
+            if d == NO_DOMAIN {
+                return false;
+            }
+            if t.anti {
+                if cnt > 0 {
+                    return false;
+                }
+            } else if cnt == 0 {
+                let none_anywhere = self.spread.total(t.group) == 0
+                    && !self.pending_spread.keys().any(|(g, _)| *g == t.group);
+                if !(t.self_match && none_anywhere) {
+                    return false;
+                }
+            }
+        }
+        for t in &pod.sym {
+            if t.weight.is_some() || !t.anti {
+                continue;
+            }
+            let (d, cnt) = self.spread_count(t.group, slot);
+            if d != NO_DOMAIN && cnt > 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Upstream InterPodAffinity Score, before normalization: sum of
+    /// weight × matching-pod count over the node's domain, negative for
+    /// anti-affinity, over own preferred terms and symmetric preferred terms.
+    #[inline]
+    fn affinity_raw(&self, pod: &PodRequest, slot: u32) -> i64 {
+        let mut raw = 0i64;
+        for t in pod
+            .affinity
+            .iter()
+            .map(|t| (t.group, t.anti, t.weight))
+            .chain(pod.sym.iter().map(|t| (t.group, t.anti, t.weight)))
+        {
+            if let (g, anti, Some(w)) = t {
+                let c = self.spread_count(g, slot).1 as i64;
+                raw += if anti { -(w as i64) * c } else { w as i64 * c };
+            }
+        }
+        raw
+    }
+
     /// Upstream PodTopologySpread Filter: for each DoNotSchedule constraint,
     /// `count[domain] + 1 - min > maxSkew` fails; a node without the key fails.
     #[inline]
@@ -270,6 +332,9 @@ impl<'a> Worker<'a> {
             return None;
         }
         if !pod.spread.is_empty() && !self.spread_filter(pod, slot) {
+            return None;
+        }
+        if (!pod.affinity.is_empty() || !pod.sym.is_empty()) && !self.affinity_filter(pod, slot) {
             return None;
         }
         Some(free)
@@ -427,11 +492,32 @@ impl<'a> Worker<'a> {
                 self.spread_raw.push(raw);
             }
         }
+        let scored_affinity = pod.affinity.iter().any(|t| t.weight.is_some())
+            || pod.sym.iter().any(|t| t.weight.is_some());
+        let (mut aff_lo, mut aff_hi) = (i64::MAX, i64::MIN);
+        if scored_affinity {
+            self.affinity_raw_buf.clear();
+            for &(slot, _) in &feasible {
+                let r = self.affinity_raw(pod, slot);
+                aff_lo = aff_lo.min(r);
+                aff_hi = aff_hi.max(r);
+                self.affinity_raw_buf.push(r);
+            }
+        }
         let mut best = feasible[0].0;
         let mut best_score = i64::MIN;
         let mut ties = 0u32;
         for (k, &(slot, free)) in feasible.iter().enumerate() {
             let mut sc = self.score(pod, slot, free);
+            if scored_affinity {
+                let r = self.affinity_raw_buf[k];
+                let norm = if aff_hi == aff_lo {
+                    MAX_NODE_SCORE
+                } else {
+                    (r - aff_lo) * MAX_NODE_SCORE / (aff_hi - aff_lo)
+                };
+                sc += norm * W_INTERPOD;
+            }
             if !pod.spread.is_empty() {
                 let raw = self.spread_raw[k];
                 let norm = if spread_hi == spread_lo {
@@ -531,6 +617,18 @@ impl<'a> Scheduler<'a> {
                                                 .copied()
                                                 .filter(|c| c.hard)
                                                 .collect(),
+                                            anti_groups: pod
+                                                .affinity
+                                                .iter()
+                                                .filter(|t| t.anti && t.weight.is_none())
+                                                .map(|t| t.group)
+                                                .chain(
+                                                    pod.sym
+                                                        .iter()
+                                                        .filter(|t| t.anti && t.weight.is_none())
+                                                        .map(|t| t.group),
+                                                )
+                                                .collect(),
                                         });
                                         owners.push((i, attempts));
                                     }
@@ -538,7 +636,9 @@ impl<'a> Scheduler<'a> {
                                     // until a relevant event; a spread-constrained
                                     // pod may become feasible once this batch
                                     // applies, so retry it a bounded number of times.
-                                    None if !pod.spread.is_empty()
+                                    None if (!pod.spread.is_empty()
+                                        || !pod.affinity.is_empty()
+                                        || !pod.sym.is_empty())
                                         && attempts + 1 < max_attempts =>
                                     {
                                         retry.push((i, attempts + 1));
@@ -589,7 +689,8 @@ impl<'a> Scheduler<'a> {
 mod tests {
     use super::*;
     use crate::sched::{
-        Effect, MemBinder, NodeSpec, SpreadConstraint, SpreadIndex, Taint, Toleration,
+        AffinityTerm, Effect, MemBinder, NodeSpec, SpreadConstraint, SpreadIndex, SymTerm, Taint,
+        Toleration,
     };
 
     #[test]
@@ -639,6 +740,8 @@ mod tests {
                 toleration_set: tol,
                 spread: vec![],
                 member_of: vec![],
+                affinity: vec![],
+                sym: vec![],
             })
             .collect();
         let sp = SpreadIndex::new();
@@ -678,6 +781,8 @@ mod tests {
                 toleration_set: none,
                 spread: vec![],
                 member_of: vec![],
+                affinity: vec![],
+                sym: vec![],
             },
             PodRequest {
                 id: 1,
@@ -687,6 +792,8 @@ mod tests {
                 toleration_set: all,
                 spread: vec![],
                 member_of: vec![],
+                affinity: vec![],
+                sym: vec![],
             },
         ];
         let sp = SpreadIndex::new();
@@ -726,6 +833,8 @@ mod tests {
                     hard: true,
                 }],
                 member_of: vec![g],
+                affinity: vec![],
+                sym: vec![],
             })
             .collect();
         let binder = MemBinder::new(&nt, &sp, pods.len());
@@ -747,5 +856,102 @@ mod tests {
         assert!(hi - lo <= 1, "skew {} exceeds 1: {:?}", hi - lo, per_zone);
         let counts: Vec<u32> = (0..3).map(|d| sp.count(g, d)).collect();
         assert_eq!(counts.iter().sum::<u32>(), 30);
+    }
+
+    #[test]
+    fn required_anti_affinity_spreads_and_then_blocks() {
+        // 3 nodes in 3 zones; pods carry anti-affinity against their own
+        // label on zone. Three schedule, the fourth is unschedulable, across
+        // threads and batches.
+        let nt = nodes(3, false);
+        let mut pt = PodTable::new();
+        let tol = pt.intern_tolerations(vec![]);
+        let mut sp = SpreadIndex::new();
+        let zone = nt.topology_key("zone").unwrap();
+        let matching = sp.register(&nt, zone);
+        let carriers = sp.register(&nt, zone);
+        let req = Resources::new(100, 1 << 20, 1);
+        let pods: Vec<PodRequest> = (0..4)
+            .map(|i| PodRequest {
+                id: i,
+                req,
+                required: vec![],
+                preferred: vec![],
+                toleration_set: tol,
+                spread: vec![],
+                member_of: vec![matching, carriers],
+                affinity: vec![AffinityTerm {
+                    group: matching,
+                    anti: true,
+                    weight: None,
+                    self_match: true,
+                }],
+                sym: vec![SymTerm {
+                    group: carriers,
+                    anti: true,
+                    weight: None,
+                }],
+            })
+            .collect();
+        let binder = MemBinder::new(&nt, &sp, pods.len());
+        let cfg = SchedulerConfig {
+            threads: 2,
+            batch: 2,
+            max_attempts: 3,
+            ..Default::default()
+        };
+        let stats = Scheduler::new(&nt, &pt, &sp, cfg).run(&pods, &binder);
+        assert_eq!(stats.scheduled, 3);
+        assert_eq!(stats.unschedulable, 1);
+        let mut per: Vec<u32> = (0..4)
+            .filter_map(|p| binder.assignment(p))
+            .map(|n| n % 3)
+            .collect();
+        per.sort();
+        assert_eq!(per, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn required_affinity_self_match_then_co_locates() {
+        // 9 nodes in 3 zones. Pod 0 has affinity to color=blue on zone and is
+        // blue itself: nothing matches yet, so it may go anywhere. Pods 1..5
+        // must land in pod 0's zone.
+        let nt = nodes(9, false);
+        let mut pt = PodTable::new();
+        let tol = pt.intern_tolerations(vec![]);
+        let mut sp = SpreadIndex::new();
+        let zone = nt.topology_key("zone").unwrap();
+        let blue = sp.register(&nt, zone);
+        let req = Resources::new(100, 1 << 20, 1);
+        let pods: Vec<PodRequest> = (0..6)
+            .map(|i| PodRequest {
+                id: i,
+                req,
+                required: vec![],
+                preferred: vec![],
+                toleration_set: tol,
+                spread: vec![],
+                member_of: vec![blue],
+                affinity: vec![AffinityTerm {
+                    group: blue,
+                    anti: false,
+                    weight: None,
+                    self_match: true,
+                }],
+                sym: vec![],
+            })
+            .collect();
+        let binder = MemBinder::new(&nt, &sp, pods.len());
+        let cfg = SchedulerConfig {
+            threads: 1,
+            batch: 2,
+            ..Default::default()
+        };
+        let stats = Scheduler::new(&nt, &pt, &sp, cfg).run(&pods, &binder);
+        assert_eq!(stats.scheduled, 6, "unschedulable={}", stats.unschedulable);
+        let z0 = binder.assignment(0).unwrap() % 3;
+        for p in 1..6 {
+            assert_eq!(binder.assignment(p).unwrap() % 3, z0);
+        }
     }
 }

@@ -61,9 +61,37 @@ pub struct PodRequest {
     pub toleration_set: u32,
     /// `topologySpreadConstraints`, each resolved to a registered group.
     pub spread: Vec<SpreadConstraint>,
-    /// Spread groups whose selector this pod's labels match, i.e. the
-    /// counters the applier increments when this pod is bound.
+    /// Groups whose membership this pod satisfies (spread selectors it
+    /// matches, affinity-term selectors it matches, affinity terms it
+    /// carries), i.e. the counters the applier increments when it is bound.
     pub member_of: Vec<u32>,
+    /// The pod's own `podAffinity` / `podAntiAffinity` terms.
+    pub affinity: Vec<AffinityTerm>,
+    /// Existing pods' terms whose selector this pod matches (the symmetric
+    /// side), expressed against the term's carrier group.
+    pub sym: Vec<SymTerm>,
+}
+
+/// One of the pod's own inter-pod affinity terms. `group` counts pods that
+/// match the term's selector per topology domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AffinityTerm {
+    pub group: u32,
+    pub anti: bool,
+    /// Required (filter) when `Some(None)`-less; weight for preferred terms.
+    pub weight: Option<i32>,
+    /// The pod matches its own selector: upstream lets a required affinity
+    /// term be satisfied by the pod itself when no other pod matches.
+    pub self_match: bool,
+}
+
+/// An existing pods' term this pod matches. `group` counts pods *carrying*
+/// the term per domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SymTerm {
+    pub group: u32,
+    pub anti: bool,
+    pub weight: Option<i32>,
 }
 
 /// Interned toleration sets, shared by all scheduler threads.

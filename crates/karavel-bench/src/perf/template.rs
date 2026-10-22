@@ -200,9 +200,41 @@ pub struct AffinityYaml {
     #[serde(default)]
     pub node_affinity: Option<NodeAffinityYaml>,
     #[serde(default)]
-    pub pod_affinity: Option<serde_yaml::Value>,
+    pub pod_affinity: Option<PodAffinityYaml>,
     #[serde(default)]
-    pub pod_anti_affinity: Option<serde_yaml::Value>,
+    pub pod_anti_affinity: Option<PodAffinityYaml>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PodAffinityYaml {
+    #[serde(default)]
+    pub required_during_scheduling_ignored_during_execution: Vec<PodAffinityTermYaml>,
+    #[serde(default)]
+    pub preferred_during_scheduling_ignored_during_execution: Vec<WeightedPodAffinityTermYaml>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WeightedPodAffinityTermYaml {
+    pub weight: i32,
+    pub pod_affinity_term: PodAffinityTermYaml,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PodAffinityTermYaml {
+    #[serde(default)]
+    pub label_selector: Option<LabelSelectorYaml>,
+    #[serde(default)]
+    pub namespaces: Vec<String>,
+    #[serde(default)]
+    pub namespace_selector: Option<serde_yaml::Value>,
+    pub topology_key: String,
+    #[serde(default)]
+    pub match_label_keys: Vec<String>,
+    #[serde(default)]
+    pub mismatch_label_keys: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -296,6 +328,20 @@ pub struct PodShape {
     pub preferred: Vec<((String, String), i32)>,
     pub tolerations: Vec<Toleration>,
     pub spread: Vec<SpreadShape>,
+    pub affinity: Vec<AffinityShape>,
+}
+
+/// One `podAffinity` / `podAntiAffinity` term.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AffinityShape {
+    pub anti: bool,
+    /// `None` for required terms.
+    pub weight: Option<i32>,
+    /// `matchLabels` plus `In` expressions, sorted.
+    pub selector: Vec<(String, String)>,
+    /// Explicit `namespaces`; empty means the pod's own namespace.
+    pub namespaces: Vec<String>,
+    pub topology_key: String,
 }
 
 #[derive(Debug, Clone)]
@@ -310,9 +356,20 @@ pub struct SpreadShape {
 impl PodTemplate {
     pub fn shape(&self) -> Result<PodShape, Unsupported> {
         let s = &self.spec;
+        let mut affinity = Vec::new();
         if let Some(a) = &s.affinity {
-            if a.pod_affinity.is_some() || a.pod_anti_affinity.is_some() {
-                return Err(Unsupported("InterPodAffinity".into()));
+            for (anti, pa) in [(false, &a.pod_affinity), (true, &a.pod_anti_affinity)] {
+                let Some(pa) = pa else { continue };
+                for t in &pa.required_during_scheduling_ignored_during_execution {
+                    affinity.push(pod_affinity_term(t, anti, None)?);
+                }
+                for w in &pa.preferred_during_scheduling_ignored_during_execution {
+                    affinity.push(pod_affinity_term(
+                        &w.pod_affinity_term,
+                        anti,
+                        Some(w.weight),
+                    )?);
+                }
             }
         }
         if !s.scheduling_gates.is_empty() {
@@ -481,8 +538,46 @@ impl PodTemplate {
             preferred,
             tolerations,
             spread,
+            affinity,
         })
     }
+}
+
+fn pod_affinity_term(
+    t: &PodAffinityTermYaml,
+    anti: bool,
+    weight: Option<i32>,
+) -> Result<AffinityShape, Unsupported> {
+    if t.namespace_selector.is_some() {
+        return Err(Unsupported("InterPodAffinity namespaceSelector".into()));
+    }
+    if !t.match_label_keys.is_empty() || !t.mismatch_label_keys.is_empty() {
+        return Err(Unsupported("InterPodAffinity matchLabelKeys".into()));
+    }
+    let mut selector: Vec<(String, String)> = Vec::new();
+    if let Some(sel) = &t.label_selector {
+        selector.extend(sel.match_labels.iter().map(|(k, v)| (k.clone(), v.clone())));
+        for e in &sel.match_expressions {
+            if e.operator != "In" || e.values.len() != 1 {
+                return Err(Unsupported(format!(
+                    "InterPodAffinity selector operator {} with {} values",
+                    e.operator,
+                    e.values.len()
+                )));
+            }
+            selector.push((e.key.clone(), e.values[0].clone()));
+        }
+    }
+    selector.sort();
+    let mut namespaces = t.namespaces.clone();
+    namespaces.sort();
+    Ok(AffinityShape {
+        anti,
+        weight,
+        selector,
+        namespaces,
+        topology_key: t.topology_key.clone(),
+    })
 }
 
 fn expr_to_term(e: &ReqYaml) -> Result<Vec<(String, String)>, Unsupported> {
