@@ -5,6 +5,38 @@ A Kubernetes-compatible control plane over a monolithic, RDMA-native engine.
 > The monolith is where the speed comes from. RDMA is what makes the monolith's
 > high availability nearly free.
 
+## Goal: the k8s-1M problem
+
+Karavel exists to solve the problem posed by
+[k8s-1m](https://bchess.github.io/k8s-1m/): run a functional Kubernetes
+cluster with **one million nodes**. That write-up pushed upstream Kubernetes to
+1M (kwok) nodes and 1M pods and recorded where it broke. Its findings are the
+requirements for this project:
+
+| Bottleneck found at 1M nodes | Upstream limit | What it implies for Karavel |
+|---|---|---|
+| Lease renewals (1 per node per 10 s) | ~100k writes/s; etcd sustains ~50k | Heartbeats must not be API writes through a general-purpose log applier |
+| Watch fan-out (18 watches per kubelet, ~18M total) | apiserver watch cache lock contention at ~40k events/s; Go GC is the largest aggregate limit | Watches are log cursors over already-encoded bytes; fan-out served by a horizontally scalable tier, not by the state owner |
+| Scheduling | stock scheduler: 50k pods on 50k nodes in 4.5 min; 256 sharded Go schedulers reached ~14k pods/s | In-process scheduler over a columnar node index; target 1M pods in under a minute (~17k pods/s) |
+| Durability | fsync caps a single store at ~100k writes/s | Durability policy per kind: ephemeral kinds are not fsync-bound |
+| Connections | ~2M TCP connections across 8 apiservers | One multiplexed stream per node agent, terminated by a stateless gateway tier |
+
+The author's conclusion is that cluster size matters less than the rate of
+operations on a single resource kind, and that upstream's ceiling is the
+apiserver's watch cache and garbage collector rather than etcd. Karavel's
+answer is to move the state, the log, and the scheduler into one native process
+and to keep the Kubernetes API as the compatibility surface rather than the
+engine.
+
+**The Kubernetes front end is not on the scale path.** At 1M nodes it accepts
+top-level intent such as ReplicaSets from humans and ordinary controllers.
+Nodes run **stock kubelet and stock kwok**; the 1M-node run uses kwok exactly
+as k8s-1M did. They speak the Kubernetes API to `karavel-gateway`, a Rust
+implementation of the kubelet-facing subset of that API served straight from
+the engine's memory, so heartbeats, pod status, and pod watches never touch
+the Go front door. The embedded scheduler is the main bet: k8s-1M reached ~14k pods/s with 256 sharded
+Go schedulers on ~8,700 cores; Karavel aims to beat that on one machine.
+
 ## Premise
 
 Kubernetes' API is good. Its implementation is a federation of loosely-coupled
@@ -29,7 +61,8 @@ Karavel keeps the API and replaces the engine:
 |---|---|---|
 | `karavel-core` | Rust | Log, arena, index, scheduler, lifecycle, transport |
 | `karavel-api` | Go | Kubernetes north door on `k8s.io/apiserver` |
-| `karavel-agent` | Rust | Per worker node; plain gRPC, not on the fast path |
+| `karavel-gateway` | Rust | South door: the kubelet-facing Kubernetes API subset, served from the arena; proxies the rest |
+| nodes | stock | Unmodified `kubelet` and `kwok`; no Karavel agent |
 
 Shared-memory arena holding objects in Kubernetes protobuf encoding; consensus
 from `openraft`; RDMA via UCX behind a swappable `Transport` trait.
@@ -43,5 +76,8 @@ from `openraft`; RDMA via UCX behind a swappable `Transport` trait.
 - [`research/`](research/) — cloud RDMA capability survey and RDMA RPC
   framework landscape, with sources
 
-Next step is Phase 0: measure the monolith delta and the RDMA delta separately,
-before building on either.
+Benchmarks, at three layers: upstream `scheduler_perf` workloads verbatim for
+the scheduler, SIG Scalability's ClusterLoader2 and its SLOs for the control
+plane, and the k8s-1M run itself. Next step is Phase 0: the scheduler against
+`scheduler_perf` at 1M nodes, the state machine and heartbeat path at k8s-1M
+rates, then the RDMA delta.

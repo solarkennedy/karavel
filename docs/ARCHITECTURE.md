@@ -1,6 +1,7 @@
 # Karavel Architecture
 
-Status: **design draft**, 2026-10-21. Nothing implemented.
+Status: **design draft**, 2026-10-21, revised the same day against the k8s-1M
+goal (`docs/REVIEW-2026-10-21-k8s-1m.md`). Nothing implemented.
 
 ## 1. Thesis
 
@@ -13,13 +14,22 @@ repeatedly, re-serializing them per watcher, deserializing the world inside the
 scheduler, and round-tripping every write through etcd over TCP.
 
 Karavel keeps the API and collapses the implementation into one process that
-holds state in native form. Reads become pointer dereferences. Watches become
-cursors into a log. Scheduling becomes a local scan over an in-memory index.
+holds state in one place. Reads become pointer dereferences to already-encoded
+bytes. Watches become cursors into a log. Scheduling becomes a local scan over
+a columnar index, so the scheduler never decodes an object at all.
 
 RDMA is confined to exactly one subsystem: replicating the log. That is the one
 hop where it delivers a large multiple (a quorum commit plausibly moving from
 ~1 ms over TCP to ~5–10 µs), and it is what removes the usual choice between
 "fast and single-node" and "replicated and millisecond-bound."
+
+**The goal is the k8s-1M problem**: one million nodes and one million pods
+(see README). That write-up found upstream's limits in write rate (Lease
+renewals), watch fan-out, apiserver GC, and scheduler throughput — none of them
+commit latency. RDMA is therefore orthogonal to the goal; it makes replicated
+HA cost about what single-node costs, which is worth having, and it stays
+behind one trait. What is on the path to 1M is the monolith: heartbeats as
+soft state, watches as log cursors, and above all the in-process scheduler.
 
 **This thesis is a hypothesis, not a conclusion.** Phase 0 exists to measure it
 before the rest is built. See §11.
@@ -30,6 +40,11 @@ before the rest is built. See §11.
 - Not a distributed database. Consensus and persistence are libraries.
 - Not an RDMA-only system. TCP is a first-class transport, not a fallback of
   last resort; most deployments will never have RDMA.
+- **The Kubernetes API is not on the scale path.** At 1M nodes the north door
+  accepts top-level intent (ReplicaSets and the like) from humans and ordinary
+  controllers, on the order of hundreds of clients. Node agents, heartbeats,
+  pod status, pod assignment, and scheduling never touch it. Everything
+  k8s-1M measured inside the apiserver is out of scope by construction.
 - Not aiming for 100% API coverage. Aiming for the subset real applications and
   common controllers use, plus CRDs for ecosystem compatibility.
 - No attempt to make one-sided RDMA safe for untrusted tenants. See §10.
@@ -53,7 +68,8 @@ The monolith. Single process per control-plane node, owning:
 - the scheduler
 - Tier C controllers only — initially none beyond the scheduler (§6a)
 - pod lifecycle and node reconciliation
-- RDMA/TCP endpoints to peer replicas and to node agents
+- node liveness as soft state (§4)
+- RDMA/TCP endpoints to peer replicas; the south protocol to gateways (§6b)
 
 Threading: **one writer** thread applies the log and is the only mutator. Many
 reader threads serve lookups over epoch-protected immutable object versions.
@@ -87,11 +103,41 @@ It is a **client** of the south door, with no privileged back channel. If the
 south API is not sufficient to build a full control plane on, that is a bug in
 the south API.
 
-### `karavel-agent` (Rust)
+Scale target: hundreds of clients, not a million. It runs with the generic
+registry's watch cache **disabled**, so watches land on the custom
+`storage.Interface` as log cursors rather than a second copy of the world on
+the Go heap. The only large-scale load it sees is a Tier A controller listing
+Pods or Nodes, which materializes that list in Go once per request; that is
+the cost that eventually moves pod production to Tier B (§6a).
 
-Per worker node. Speaks ordinary gRPC/TCP to core — worker nodes are explicitly
-*not* on the fast path. Owns the container runtime interface and node status
-reporting.
+Transport between north door and core is shared memory (§8). UCX or any RDMA
+transport for this hop was considered and rejected: for colocated processes
+mmap is the floor, and UCX from Go would put cgo and a progress thread on the
+data path for nothing (§13).
+
+### `karavel-gateway` (Rust)
+
+The south door: a Rust implementation of the **kubelet-facing subset of the
+Kubernetes API**, served directly from the arena and the log, so that stock
+`kubelet` and stock `kwok` work unchanged at 1M nodes without touching the Go
+north door. Stateless, horizontally scalable. Terminates node TLS (standard
+kubelet mTLS and bootstrap), serves the node's list/watch streams as log
+cursors, turns Lease renewals into heartbeats, and proxies anything outside
+its whitelist to the north door. Core never holds node connections; the
+applier's cores never see TLS. See §6b.
+
+### Node agent: stock `kubelet` and stock `kwok`
+
+There is no Karavel agent. Worker nodes run unmodified `kubelet`; the 1M-node
+benchmark runs unmodified `kwok` exactly as k8s-1M did (100 controller
+processes, 10k nodes each; see `research/k8s-1m kwok simulator reference.md`
+for the node and pod templates and the rates they generate). Both speak the
+Kubernetes API to a gateway (§6b). Worker nodes are explicitly *not* on the
+RDMA fast path.
+
+This is what makes the k8s-1M comparison apples-to-apples, and it is what
+makes the gateway's API fidelity the compatibility test for the south door, in
+the same way `kube-controller-manager` is for the north door.
 
 ## 4. State model
 
@@ -115,10 +161,30 @@ writer. Nothing mutates the arena except the applier.
 scoring order. Anything time-derived becomes an explicit logged decision by the
 leader.
 
-The case that forces this: **lease expiry.** If each replica expired node leases
-against its own clock, replicas would mark different nodes `NotReady` at
-different times and diverge. The leader writes `lease X expired at index N`;
-followers apply that entry rather than evaluating time themselves.
+The case that forces this: **node liveness.** If each replica expired node
+leases against its own clock, replicas would mark different nodes `NotReady` at
+different times and diverge. The leader writes `node X unreachable at index N`
+(and later `node X recovered at index N`); followers apply that entry rather
+than evaluating time themselves.
+
+### Heartbeats are soft state; only transitions are logged
+
+k8s-1M's largest write source is Lease renewal: 1M nodes every 10 s is 100k
+writes/s, and that one number sets upstream's cluster size limit. Nodes still
+send them — stock kubelet and kwok PUT a Lease every 10 s — but the gateway
+(§6b) turns the PUT into a heartbeat: renewals are **never log entries**. The
+leader keeps liveness in a timer wheel over 1M nodes, outside the arena. Followers do
+not need it: on leader change the new leader starts a fresh grace period for
+every node, which is also what makes failover deterministic.
+
+The `coordination.v1.Lease` object is **virtual**: synthesized on read from
+soft state so `kubectl get lease`, kubelet's own get-then-update, and
+node-lifecycle logic still work, with `resourceVersion` equal to the index of
+the last logged transition. The PUT returns the synthesized object with a
+fresh `resourceVersion`, which is all the client checks.
+
+Pod status patches from nodes are coalesced by the applier, so status churn
+costs entries proportional to transitions rather than to reports.
 
 This is the same rule that makes the scheduler a proposer (§6): log **outcomes,
 never intents**. It applies equally to Tier B and Tier C controllers, which are
@@ -169,20 +235,139 @@ Rejected alternatives were pre-registering one oversized region (wasteful,
 inflexible) and On-Demand Paging (NVIDIA-specific, reintroduces page-fault
 latency into the RDMA path).
 
-Scale budget, since this memory is pinned and cannot be swapped: ~150k pods at
-~10 KB of protobuf is ~1.5 GB, plus copy-on-write garbage awaiting reclamation,
-plus columnar indexes. Single-digit GB.
+Scale budget, since this memory is pinned and cannot be swapped, at the 1M
+target with real (not kwok) object sizes:
+
+| Kind | Count | Size | Total |
+|---|---|---|---|
+| Node | 1M | 10–50 KB (dominated by `status.images`) | 10–50 GB |
+| Pod | 1M | ~10 KB | ~10 GB |
+| Lease | virtual | — | 0 |
+| CoW garbage at 100k updates/s × 10 KB | | | ~1 GB/s churn |
+
+Tens of GB of hugepages on one machine, which is ordinary for the machine class
+this runs on. Consequences: `status.images` is stored as a separately-updated
+slow-path blob so the hot Node object stays small; reclamation must sustain
+~1 GB/s of retired versions with size-class free lists that do not fragment
+under 1M-object churn (a Phase 0 measurement); and a snapshot or follower
+catch-up is tens of GB, so both need a transfer policy even though neither
+stops the writer.
 
 ### Persistence and consensus are bought, not built
 
 | Layer | Choice | Rationale |
 |---|---|---|
 | Consensus | `openraft` (transport-agnostic) or `raft-rs` | Raft is a solved library; writing one is not the project |
-| Durable log + snapshots | `redb` or RocksDB | Local persistence engine, no clustering needed from it |
+| Durable log + snapshots | RocksDB, group commit | k8s-1M measured fsync capping a single store at ~100k/s; group commit with a per-kind durability policy is the answer. `redb` is single-writer with per-commit fsync and rejected (§13) |
 | Transport | UCX behind a `Transport` trait | §7 |
 
 What remains for us to write is the state machine. That is the only part that is
-actually Karavel.
+actually Karavel. The rest of this section specifies it. Decisions marked
+*(by recommendation)* were taken 2026-10-21 without a measurement behind them
+and are the first to revisit if Phase 0 disagrees.
+
+### Log entries
+
+Two operations carry almost everything:
+
+- `Put { key, expected_rv, bytes }` — the complete new object in Kubernetes
+  protobuf, produced by the proposer. `key` is (kind, namespace, name).
+- `Delete { key, expected_rv }`
+
+plus `Transition { node, state }` for liveness (leader only), `Expire { key }`
+for TTL (leader timer), and raft's own membership entries. A raft entry is a
+**batch** of operations — what one ring drain produces.
+
+A `Put` may carry a **capacity assertion** `{ node slot, request vector }`.
+That is how a binding works: the scheduler decodes the pod on its own thread,
+sets `spec.nodeName` and the `PodScheduled` condition, encodes, and submits a
+`Put` with the assertion. The applier checks capacity, checks the version,
+swaps. The applier never decodes a whole pod on the hot path.
+
+**Patches are resolved by the proposer, not the applier** *(by
+recommendation)*. The gateway or north door reads the current object with an
+optimistic copy, applies the patch, and submits a `Put` with the version it
+read. On conflict it retries — the same loop the apiserver runs internally in
+`GuaranteedUpdate`. Merge logic stays out of the applier; contention is low
+because one node owns each pod's status.
+
+**The applier extracts index keys itself.** A partial protobuf decode of
+fast-path kinds pulls only labels, `spec.nodeName`, resource requests, owner
+references and config references, skipping everything else: ~1–2 µs for a
+10 KB pod. Proposers never supply derived fields, so a buggy proposer cannot
+corrupt an index. This is the one place the trust boundary costs CPU.
+
+### Arena layout
+
+One reserved virtual range, committed in 1 GiB hugepage chunks on demand, each
+chunk registered separately for RDMA; offsets are plain `u64`. Each slot has a
+header: seqlock-style sequence number, size class, kind, `resourceVersion`.
+Size classes are geometric from 256 B to 64 KB; larger objects (a Node with a
+big image list, a 1 MB ConfigMap) go to a page-granular large class.
+
+Free lists are owned by the applier thread, so allocation is lock-free.
+Epoch reclamation returns freed slots through a per-class lock-free stack
+that the applier drains at the start of each batch. The index entry stores
+(offset, sequence) together, so an external optimistic reader (§8) that
+follows a stale pointer into a reused slot detects it on the re-read.
+
+### Index: left-right, flipped per batch
+
+*(by recommendation)* Single writer, many readers is the shape left-right
+structures exist for. The writer applies a batch to the write side and flips;
+readers see a snapshot **as of a log index**, never a half-applied batch. A
+consistent list at a `resourceVersion` falls out for free. Cost: double memory
+for index structures (not objects) and a flip proportional to the batch.
+
+Every index uses the same mechanism: the primary map (kind, namespace, name)
+→ (offset, sequence, rv); per-namespace ordered name maps for pagination;
+`spec.nodeName` → pods; roaring label bitmaps; the config reference index;
+the columnar scheduling columns (atomics, §6); and the dense-ID allocators
+behind the bitmaps.
+
+### Watch ring
+
+After apply, each operation appends a 64-byte record — index, kind, key,
+offset, sequence, op — to an in-memory ring that watch cursors in the gateway
+and north door read. 10M records is 640 MB and ~100 s of history at 100k
+ops/s; older cursors get `410 Gone`. Ring size is the truncation policy.
+Leases never appear in it.
+
+### Applier budget
+
+Per operation: lookup, version check, partial decode, allocate and copy
+10 KB, index updates, columnar update, ring append, retire the old slot.
+**3–5 µs**, a ceiling of 200–300k ops/s. The k8s-1M creation burst is ~50k
+ops/s across pod creates, bindings and status patches — about a quarter of
+the applier. Phase 0 measurement 2 checks this number.
+
+### Snapshots are log compaction
+
+Objects are immutable and versioned, so the log after index N is already the
+incremental delta from a snapshot at N. RocksDB holds two column families:
+the log keyed by index, and a compacted live-object set built by a background
+job that walks the index at N and reads the arena with no copy. Log entries
+below N are truncated after the job commits. Recovery loads the object set
+into the arena and replays the log from N. Follower catch-up ships a RocksDB
+checkpoint — tens of GB, hence the transfer-policy open question.
+
+### Durability
+
+RocksDB write-ahead log with group commit: one fsync per applied batch,
+bounded at ~1 ms. **One policy for every entry** — a per-kind no-fsync flag
+is meaningless when fsync is per batch. Quorum-without-fsync stays a later
+experiment, not a v1 option.
+
+**Events go in the log** *(by recommendation)* like everything else, with
+TTL via `Expire`. Keeping them out would break "the log is the only mutation
+path" for a kind whose volume is small once Leases are virtual. If Event
+volume with real kubelets proves otherwise, the fallback is a separate
+unreplicated ring, not a special case in the applier.
+
+### Determinism, restated
+
+Timestamps, UIDs and `managedFields` come from the proposer, as the apiserver
+sets them today. The applier reads nothing but the entry and the arena.
 
 ## 5. Fast path and slow path
 
@@ -195,14 +380,20 @@ and derived columnar indexes:
 
 - `v1.Pod`
 - `v1.Node`
-- `v1.Service`
-- `discovery.v1.EndpointSlice`
-- `coordination.v1.Lease`
-- `v1.PersistentVolumeClaim`
+- `coordination.v1.Lease` (virtual; §4)
 
-*Open: this list is a proposal. v1 could plausibly ship with Pod, Node, Lease
-only, treating Service/EndpointSlice/PVC as slow-path until networking and
-storage are designed.*
+Decided for v1. `v1.Service`, `discovery.v1.EndpointSlice` and
+`v1.PersistentVolumeClaim` are slow-path until networking and storage are
+designed. `v1.ConfigMap` and `v1.Secret` are slow-path bytes, but the applier
+maintains a **reference index** (pod → referenced ConfigMaps/Secrets, and the
+inverse) because the gateway must serve kubelet's per-object watches and
+enforce node authorization for them (§6b).
+`v1.Event` is slow-path with no durability and an aggressive TTL; k8s-1M's
+etcd was dominated by Events once real kubelets were involved.
+
+Indexes the applier maintains beyond name/namespace/kind, because fan-out and
+scheduling must be lookups rather than scans: `spec.nodeName → pods`,
+pod → config references and inverse, and the columnar scheduling index below.
 
 **Slow path** — everything else, including all CRDs: stored as opaque bytes with
 extracted index keys (namespace, name, labels). Served by the north door,
@@ -223,9 +414,14 @@ microsecond-vs-millisecond scheduling cycle.
 
 ## 6. Scheduler
 
-In-process, same address space, dereferencing live objects. In Kubernetes the
-scheduler is the heaviest read-amplifier in the system, re-deserializing the
-entire node and pod set through watch streams; here that cost goes to ~zero.
+In-process, same address space, reading the columnar index (§5) and
+dereferencing live objects only when a decision needs a field the index does
+not carry. In Kubernetes the scheduler is the heaviest read-amplifier in the
+system, re-deserializing the entire node and pod set through watch streams;
+here that cost goes to ~zero. Note that protobuf in the arena is *not*
+zero-copy at the field level — decoding with `prost` copies — which is
+exactly why the columnar index exists and why the applier does a partial
+decode rather than a full one (§4).
 
 **The scheduler is a proposer, not a mutator.** It reads via pointers for free,
 computes a binding, and submits a log entry. Critically, the log records the
@@ -234,6 +430,114 @@ scheduler"). If followers had to recompute scoring, correctness would depend on
 bit-identical float ordering across replicas and binary versions forever.
 
 Zero-copy read path, single-writer commit path.
+
+### This is the main bet
+
+k8s-1M reached ~14k pods/s with 256 sharded Go schedulers, 29 relays, and
+~8,700 cores, and most of the effort went into relays, long-tail latency and GC
+tuning rather than scheduling. Embedding removes all of it: no watch stream, no
+scatter-gather over gRPC, no stragglers, no Permit round trip. **Target: 1M
+pods in under a minute (~17k pods/s) on one machine**, with upstream-equivalent
+filter and score semantics for the plugins in scope.
+
+The columnar index (§5) fixes the per-node cost. It does not fix the per-pod
+cost: a scan is still O(N) per pod, and at 1M nodes that is milliseconds per
+pod on one core, an order of magnitude short. Hence:
+
+With the index below and upstream's own sampling rule, filter-and-score is
+**not** the bottleneck: a pod costs single-digit microseconds, under 10% of one
+core at 17k pods/s. The design therefore centres on the global-state plugins
+(topology spread) and the commit path.
+
+### Index layout
+
+- **Struct of arrays, one slot per node.** Free CPU, free memory, free pod
+  slots, and flags (unschedulable, not-ready) as `Vec<AtomicU64>`. The applier
+  stores relaxed, readers load relaxed. No copy-on-write for columns; tearing
+  across columns is acceptable because the apply-time capacity check is
+  authoritative.
+- **Interned sets.** Taint sets and topology domains are interned to small
+  IDs. A million nodes share a handful of taint sets, so toleration matching
+  is a cached map from toleration-set ID to acceptable taint-set IDs.
+- **Roaring bitmaps for everything selector-shaped.** Node label `key=value`
+  → node bitmap; pod label `key=value` → pod bitmap; topology domain → node
+  bitmap and pod bitmap. A `nodeSelector` is an intersection. A topology
+  spread count is a popcount of pod-bitmap intersections, replacing upstream's
+  O(pods) PreFilter scan. Bitmaps are copy-on-write per container under the
+  epoch scheme.
+
+### Sampling, matched to upstream
+
+Upstream scores a sample at scale: `percentageOfNodesToScore` (adaptive by
+default, 5% above 500 nodes) with `minFeasibleNodesToFind = 100`, scanning from
+a rotating start index. Karavel implements **the same two knobs with the same
+semantics**, so the benchmark sets identical values on Karavel and on the
+stock cluster it is compared against. Scoring every feasible node would put
+the per-pod cost back into milliseconds and is not what upstream does either.
+
+### Threads and partitions
+
+- Many scheduler threads. Reads are epoch-protected pointers and the
+  scheduler is a proposer, so N threads run over the same index and submit
+  bindings independently. Scheduler cores are a first-class resource.
+- Nodes are split into P partitions, P well above the thread count. Each
+  thread owns partitions and makes its first placement attempt there from a
+  rotating offset, which bounds conflicts without locking. Bitmap narrowing
+  runs globally first; if the feasible set within owned partitions is empty
+  the thread crosses partitions. *Open (§12): whether this preference model
+  or a stricter per-partition-instance model is right is a benchmark question.*
+- Each thread keeps local tentative reservations for bindings it has proposed
+  but the applier has not yet applied, so it never conflicts with itself.
+- The unscheduled-pod queue is an applier-maintained index sharded by hash
+  across threads. A thread pulls a batch; pods from the same ReplicaSet in a
+  batch share one narrowing and one spread computation, which is where most of
+  the per-pod cost disappears for real workloads.
+
+### Commit path
+
+Bindings are batched into the staging ring, hundreds per submission. The
+applier updates the pod, the free-resource columns, the `spec.nodeName` index
+and the spread bitmaps, and **rejects on overcommit**; rejected bindings return
+to the scheduler with backoff. At 17k/s the applier is nowhere near busy; the
+dominant cost is the ~10 KB pod copy-on-write, about 170 MB/s.
+
+### Plugin scope for the benchmark
+
+In: resource fit (LeastAllocated and Balanced scoring), `nodeSelector` and
+required node affinity, preferred node affinity, taints and tolerations, pod
+topology spread. Out for v1: preemption (k8s-1M did not distribute evictions
+either). *Inter-pod affinity is undecided (§12)*: it is the one plugin whose
+read set resists columnar layout, and whether the comparison needs it depends
+on the benchmark workload.
+
+### Benchmarks
+
+Three, at three layers. The harness is a standalone crate that can drive each.
+
+1. **`scheduler_perf`** (`kubernetes/test/integration/scheduler_perf`), the
+   SIG Scheduling benchmark, for the scheduler in isolation. Its YAML workloads
+   (SchedulingBasic, SchedulingNodeAffinity, TopologySpreading,
+   SchedulingPodAntiAffinity, Preemption, and the rest) are adopted **verbatim**
+   — node and pod templates included — so there is no argument about workload
+   shape, plus one Karavel-specific variant at 1M nodes. Metric: scheduling
+   throughput in pods/s and scheduler-side latency histograms. Each variant is
+   reported as supported or unsupported; the anti-affinity and preemption
+   variants are the plugin-scope question made concrete rather than decided
+   up front.
+2. **ClusterLoader2** (`kubernetes/perf-tests`), the SIG Scalability tool
+   behind the official 5k-node tests, for the whole control plane. The density
+   and load suites and their published SLOs (pod startup p99 < 5 s, mutating
+   API p99 < 1 s, large non-mutating lists < 30 s) are the Phase 2b acceptance
+   test. It drives Deployments through the north door, which is the intent
+   path, and the engine does the rest.
+3. **k8s-1M**, the headline: 1M simulated nodes, 1M pods, against the
+   published ~14k pods/s on ~8,700 cores, using the kwok setup from that
+   write-up's RUNNING page as the reference for node and pod shape.
+
+Placement quality for 1 is checked by running the same `scheduler_perf`
+workload through stock `kube-scheduler` with identical sampling knobs and
+comparing resource balance and spread skew. The open questions above are
+closed against these workloads, not in the abstract.
 
 ## 6a. Built-in controllers
 
@@ -316,6 +620,106 @@ live outside the staging repos and its `go.mod` is a thicket of `v0.0.0` replace
 directives. `apimachinery`, `client-go` and the API types import cleanly;
 `pkg/controller` does not. Expect to port logic rather than import it.
 
+## 6b. The south door: kubelet-facing API in Rust
+
+This is the path a million nodes use, so it is the one that has to be right.
+Stock `kubelet` and `kwok` speak the Kubernetes API, so the south door is a
+**Rust implementation of the subset of that API a node uses**, served from the
+arena and the log, not from `k8s.io/apiserver`.
+
+### The whitelist
+
+Served natively by the gateway, in both protobuf and JSON content types:
+
+| Kind | Verbs a node uses | Rate at 1M nodes | Handling |
+|---|---|---|---|
+| `Lease` (`kube-node-lease`) | create, get, update | 100k/s | **heartbeat**: never a log entry; updates the leader's timer wheel (§4). Lease is virtual; get synthesizes it |
+| `Node` | create, get, watch (own), patch/update status | status ~1.65k/s (kwok), on change (kubelet) | log entry; `status.images` to the slow-path blob |
+| `Pod` | list, watch (`spec.nodeName=` field selector), get, create/delete (mirror pods), patch status | status: one per transition; watch: per binding | status patches coalesced by the applier; watch served from the `spec.nodeName` index as a log cursor |
+| `ServiceAccount` token subresource | create | one per pod with a projected token (kubelet only; kwok never) | proxied to the north door initially; it is a JWT signature and moves into the gateway if the proxy rate matters |
+| `ConfigMap`, `Secret` | get, list, watch (by `metadata.name` field selector) | kubelet's config-change strategy is Watch; kwok none | slow-path bytes; watch served via the reference index |
+| `Service`, `Endpoints`/`EndpointSlice` (kubelet env vars, kube-proxy) | list, watch | one stream per node | slow-path bytes; log cursor. Open: whether kube-proxy is in scope |
+| `Namespace`, `RuntimeClass`, `CSIDriver`, `NetworkPolicy` | list, watch | one stream per node | slow-path bytes; log cursor |
+| `Event` | create, patch | bursty | slow-path, no durability, TTL (§5) |
+
+Everything else — CSR bootstrap, `TokenReview`, `SubjectAccessReview`,
+discovery, anything not on the list — is **proxied to the north door**. The
+whitelist is a hard-coded table, not a guess at runtime, so the gateway's
+compatibility surface is enumerable and testable.
+
+Semantics the gateway must get right, because stock clients depend on them:
+`resourceVersion` on list, watch-from-RV, bookmarks, `410 Gone` beyond
+truncation, `409 Conflict` on stale update, strategic-merge patch on
+`Pod.status` and `Node.status` (kubelet) and JSON-merge patch (kwok), both
+wire encodings (kubelet speaks protobuf in the Kubernetes `Unknown` envelope;
+kwok speaks JSON), the streaming-list request (`sendInitialEvents`) either
+implemented or rejected the way client-go falls back from, and HTTP/2 with
+the kubelet's standard mTLS client certs and bootstrap flow.
+
+Sizing: none of the expensive apiserver machinery applies — no OpenAPI,
+admission, CRDs, conversion, or server-side apply — so this is a REST server
+with two encodings, two patch formats and watch semantics, comparable to what
+kine implements on the etcd side. Rust has the pieces (hyper, rustls, prost,
+`k8s-openapi` for exact JSON). Estimate two to three months for a version
+that passes stock kubelet and kwok; Phase 0 needs only the Lease and Pod
+watch paths. The compatibility oracle is free: real kubelet, real kwok, and
+the node conformance e2e suite. Auth is
+ordinary Kubernetes node auth: the Node authorizer's rules (a node may only
+read pods bound to it, secrets those pods reference, etc.) are implemented in
+the gateway for the whitelisted verbs.
+
+### Watches as cursors
+
+Watches are the fan-out problem. kubelet opens ~18; kwok opens a handful per
+controller process. The gateway serves each from the log: a watch on pods for
+node X is a cursor over the log filtered through the `spec.nodeName → pods`
+index, so delivering a binding is an index lookup followed by a copy of the
+already-encoded protobuf bytes to the socket. No per-watcher
+re-serialization, no Go heap, no watch cache.
+
+### How the gateway sees the log
+
+**Core routes per-node deltas to gateways; gateways are not replicas.**
+(Decided 2026-10-21 by recommendation, revisit if measurement disagrees.) The
+alternative — every gateway machine tailing a full local read-only replica —
+works for 3–5 machines and breaks beyond: each replica receives the full log,
+~1 GB/s at k8s-1M churn, so 20 gateway machines would be 20 GB/s of leader
+egress. Instead core keeps a soft-state map of node → gateway (from the
+node's current connection), and the applier, having already looked up
+`spec.nodeName` for a binding, routes the delta to the owning gateway's
+outbound ring. Delta traffic is bounded by the real change rate (~170 MB/s
+at 17k pods/s), split across gateways. Gateways on control-plane machines use
+a shared-memory ring; remote gateways use the `Transport` trait over TCP.
+Cluster-scoped watches (Services, RuntimeClass) are low-churn broadcasts.
+
+A gateway can hold ~200k TLS connections in ~10 GB, so 5–10 gateway
+processes cover 1M kubelets. kwok needs far fewer connections (100 processes)
+but the same request rate.
+
+### Upward path
+
+Writes from nodes (status patches, lease updates, events) go into the
+gateway's staging ring to its local core, exactly as the north door's do
+(§8); a gateway on a follower's machine has its replica forward to the leader.
+Lease updates short-circuit before the ring: the gateway batches the slot IDs
+of nodes that renewed in the last 100 ms into one heartbeat message, so core
+sees ten small messages per second per gateway instead of 100k requests.
+
+### Reconnect storms
+
+A core or gateway restart makes up to 1M kubelets relist and rewatch. Relist
+of a node's pods is a few hundred objects from the `spec.nodeName` index;
+with bookmarks and watch-from-RV most reconnects resume without a relist at
+all. The gateway rate-limits relists per second and returns `429` with
+`Retry-After` beyond that, which stock kubelet honours with backoff.
+
+### Backpressure
+
+Per-connection HTTP/2 flow control is the window. A kubelet that stops
+reading has its watch events queued at the gateway up to a cap, after which
+the watch is closed and the kubelet relists, which is upstream's own
+behaviour for a slow watcher.
+
 ## 7. Replication and transport
 
 ```rust
@@ -378,6 +782,14 @@ region** of the segment, and hands core a handle. Core validates and links it
 into the index. The staging region exists so a buggy or compromised front door
 cannot corrupt live state.
 
+Completion: the north door cannot return `201` until the entry is committed by
+a quorum, so the ring carries a committed-sequence counter that core advances
+and the Go side waits on with a futex/eventfd wake (a few µs cross-process,
+fine for intent writes). This is where RDMA's commit latency reaches the front
+end: the wait is on core's replication, not on this hop. A north door on a
+follower's machine submits into that replica's ring and the replica forwards
+to the leader over the `Transport` trait.
+
 Read path: the north door **copies** the encoded object out of the arena, then
 serves it. Protobuf clients need no conversion beyond that copy — the bytes are
 already in the right format. JSON clients additionally pay one
@@ -426,6 +838,8 @@ Honesty matters more than the slogan here:
 | JSON client read | arena → api buffer → Go struct → JSON → socket |
 | Any write | JSON → struct → protobuf → arena (once) |
 | Log replication | arena → log ring → peer ring |
+| Pod watch event to a kubelet | arena → gateway → socket, bytes already protobuf |
+| Lease PUT from a kubelet | socket → gateway → core timer wheel; never touches the arena or log |
 | Columnar index | scheduling fields duplicated, deliberately (§5) |
 
 Most copies that motivated this project were never network copies — they were
@@ -477,21 +891,33 @@ Therefore:
 
 ## 11. Phases
 
-**Phase 0 — validate the premise.** No RDMA, no Kubernetes compatibility. Two
-measurements, each isolating one variable:
+**Phase 0 — validate the premise against the k8s-1M workload.** No RDMA, no
+Kubernetes compatibility. Four measurements, each isolating one variable, in
+this order:
 
-1. A parse-once in-process state machine vs. apiserver+etcd on the same write
-   and watch workload. Measures the *monolith* delta.
-2. The replication hop over TCP vs. SoftRoCE vs. real hardware. Measures the
-   *RDMA* delta.
+1. **Scheduling.** Synthetic 1M-node columnar index, 1M pods, plugins per §6.
+   The number to beat is k8s-1M's ~14k pods/s on ~8,700 cores; the target is
+   ~17k pods/s on one 192-core-class box. This is the headline result and is
+   measurable with none of the rest built.
+2. **State machine.** The single applier at 100k+ entries/s of 10 KB objects
+   with CoW, index maintenance and epoch reclamation (§4). Pass criteria:
+   `Put` of a 10 KB pod with full index maintenance under 5 µs p50; RSS flat
+   over ten minutes at 100k updates/s; left-right flip of a 1000-op batch
+   under 100 µs.
+3. **Heartbeats and fan-out.** 100k Lease PUTs/s through a gateway into the
+   timer wheel, and pod-watch fan-out to 1M nodes. Driven by stock kwok, so
+   the gateway's Lease and Pod watch paths are Phase 0 work.
+4. **The replication hop** over TCP vs. SoftRoCE vs. real hardware. Measures
+   the *RDMA* delta. Can slip without affecting the goal.
 
-Target hardware: develop free on SoftRoCE (alive in mainline, actively patched
-through 2026, one-sided READ/WRITE are core paths), then rent Azure
-`Standard_HC44-16rs` — $3.168/hr/node, ~$6.34/hr for two, and the only cloud SKU
-whose own documentation states RC, UD, *and* DCT in one sentence. Note it
-retires 2027-05-31, so it is a measurement target, not a CI dependency.
+Target hardware: one large-memory cloud box (c4d-highmem class, as k8s-1M used)
+plus a few hundred small VMs for kwok. SoftRoCE for RDMA development
+(alive in mainline, actively patched through 2026, one-sided READ/WRITE are
+core paths); Azure `Standard_HC44-16rs` ($3.168/hr/node, the only cloud SKU
+documenting RC, UD and DCT together; retires 2027-05-31) only for measurement
+4, and only after 1–3 have numbers.
 
-If the monolith is 20× and RDMA is 5%, we want to know in week two. The
+If the scheduler is 20× and RDMA is 5%, we want to know in week two. The
 architecture survives either result because RDMA is confined behind one trait.
 
 **Phase 1 — single node, no consensus.** WAL + snapshot, full fast-path types,
@@ -508,24 +934,37 @@ proves the migration path exists before the project depends on it.
 **Phase 2 — replication.** openraft over the `Transport` trait, TCP backend,
 then UCX. Followers serve reads.
 
-**Phase 3 — worker nodes.** `karavel-agent`, CRI, real workloads.
+**Phase 2b — the south door at scale.** `karavel-gateway` serving the full
+kubelet whitelist, stock kwok at 1M nodes against a replicated core. This is
+the k8s-1M run.
+
+**Phase 3 — real worker nodes.** Stock kubelet, CRI, real workloads;
+ClusterLoader2 density and load.
 
 ## 12. Open questions
 
-- Fast-path type list (§5) — six kinds, or three for v1?
-- Durability policy: fsync-per-entry, group commit, or quorum-without-fsync?
-  RDMA's cheap commit makes the last option genuinely tempting and genuinely
-  dangerous.
+- Quorum-without-fsync as a later experiment (§4): RDMA's cheap commit makes
+  it genuinely tempting and genuinely dangerous. Not a v1 option.
 - Networking: Services and EndpointSlices imply a dataplane. kube-proxy
   replacement, eBPF, or delegate to an existing CNI?
-- Log truncation policy vs. `410 Gone` tolerance of real controllers, which also
-  sizes the shared-memory log ring the north door tails.
+- Watch ring size (§4) vs. `410 Gone` tolerance of real controllers and
+  kubelets: 10M records is a starting point, not a measurement.
 - Staging-region backpressure: the ring is bounded, so a full ring must surface
   as `429` from the north door rather than blocking. Needs specifying.
-- Scheduler retry storms: many pods targeting one hot node produce bindings that
-  fail capacity checks at apply time and retry. The applier should do
-  last-moment capacity reservation and the scheduler needs backoff, or livelock
-  presents as "the scheduler is busy but nothing is being scheduled."
+- Scheduler partition model (§6): partitions as a per-thread preference with
+  cross-partition fallback, or strictly independent per-partition instances?
+  Also assignment and rebalancing as nodes join and leave. Decide against the
+  benchmark workload.
+- Inter-pod affinity in the benchmark (§6): required for the comparison, or
+  deferred? Decide once the benchmark workload is defined.
+- `resourceVersionMatch=Exact` and list-at-RV: immutable versions make
+  historical reads possible until truncation. Serve them, or `410 Gone`?
+  Controllers' relist behaviour depends on the answer.
+- Staging-ring `429` backpressure must compose with the apiserver's priority
+  and fairness rather than fight it.
+- Snapshot and follower catch-up transfer policy for a tens-of-GB arena (§4).
+- Is kube-proxy in scope for the south door whitelist (§6b)? It adds Service
+  and EndpointSlice watches per node, and depends on the networking decision.
 - Controller fidelity: how do we validate reimplemented controller semantics
   against upstream behaviour that is largely unspecified? (Run the Kubernetes
   e2e conformance suite against Karavel?)
@@ -550,4 +989,12 @@ then UCX. Followers serve reads.
 | Cross-process epoch table with reader leases | Would give the north door zero-copy reads, at the cost of the hardest concurrency in the system plus a watchdog reaping dead readers — on a path that is not latency-critical (§8) |
 | Controllers reaching the API over HTTP *permanently* | Pod production would cap at round-trip rates and starve the scheduler. Note this indicts HTTP, not out-of-process execution — hence Tier B (§6a) |
 | Rewriting all controllers in core up front | Largest body of work in the project, gating a working system on the least interesting part of it. Tier A gives a correct baseline immediately and makes each migration independently justified (§6a) |
-| Per-node RDMA to every kubelet | Worker nodes do not need the fast path; this is what forced the deleted relay tier and the DC dependency |
+| Per-node RDMA to every kubelet | Worker nodes do not need the fast path; this is what forced the deleted relay tier and the DC dependency. A relay tier returned as `karavel-gateway` (§6b) for a different reason: terminating 1M TLS streams and fanning out, over TCP |
+| Lease renewals as log entries | 100k entries/s spent on the least interesting write in the system, forcing the durability question for the worst case. Heartbeats are soft state; only transitions are logged (§4) |
+| UCX between the Go north door and core | For colocated processes mmap is the floor; UCX would add cgo and a progress thread on the data path. UCX is core-to-core only (§8) |
+| `redb` for the durable log | Single-writer, per-commit fsync; will not sustain 100k commits/s. RocksDB with group commit (§4) |
+| Cap'n Proto (or FlatBuffers) as the arena format | Would give true zero-copy field access and remove the applier's 1–2 µs partial decode. Costs a schema generator for every Kubernetes kind, conversion at both doors, 1.5–2× memory and replication bandwidth (unpacked), and the etcd-bytes import property. The decode it removes is a minority of a 3–5 µs apply and the scheduler already avoids it via the columnar index. Revisit with Phase 0's decode number or if Tier C controllers beyond the scheduler become a priority; this is a v1-only decision in practice |
+| A custom Karavel agent and south protocol | Would have been faster per node, but forfeits stock kubelet and kwok, and with them the apples-to-apples k8s-1M comparison and every existing node-side tool. The kubelet's API subset is small enough to serve natively in Rust (§6b) |
+| Serving the kubelet API from the Go north door | Exactly the component k8s-1M measured as the ceiling: watch cache contention, Go GC, 256 GiB heaps. The north door accepts intent; the gateway serves nodes (§6b) |
+| Gateways as full read-only replicas | Full-log fan-out to every gateway machine, ~1 GB/s each at k8s-1M churn. Core routes per-node deltas instead (§6b) |
+| Nodes connecting to core directly | 1M TLS streams into the applier's process, reconnect storms on restart; contradicts keeping the engine off the cores doing TLS (§6b) |
