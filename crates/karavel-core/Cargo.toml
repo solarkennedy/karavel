@@ -6,3 +6,6 @@ license.workspace = true
 
 [dependencies]
 karavel-k8s-proto = { workspace = true }
+roaring = "0.10"
+rustc-hash = "2"
+fastrand = "2"

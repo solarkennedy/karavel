@@ -77,7 +77,10 @@ pub mod k8s {
             }
             pub mod scheduling {
                 pub mod v1alpha3 {
-                    include!(concat!(env!("OUT_DIR"), "/k8s.io.api.scheduling.v1alpha3.rs"));
+                    include!(concat!(
+                        env!("OUT_DIR"),
+                        "/k8s.io.api.scheduling.v1alpha3.rs"
+                    ));
                 }
             }
         }
@@ -86,23 +89,35 @@ pub mod k8s {
                 pub mod apis {
                     pub mod meta {
                         pub mod v1 {
-                            include!(concat!(env!("OUT_DIR"), "/k8s.io.apimachinery.pkg.apis.meta.v1.rs"));
+                            include!(concat!(
+                                env!("OUT_DIR"),
+                                "/k8s.io.apimachinery.pkg.apis.meta.v1.rs"
+                            ));
                         }
                     }
                 }
                 pub mod runtime {
                     // `runtime/schema/generated.proto` declares no messages, so
                     // prost emits nothing for it.
-                    include!(concat!(env!("OUT_DIR"), "/k8s.io.apimachinery.pkg.runtime.rs"));
+                    include!(concat!(
+                        env!("OUT_DIR"),
+                        "/k8s.io.apimachinery.pkg.runtime.rs"
+                    ));
                 }
                 pub mod api {
                     pub mod resource {
-                        include!(concat!(env!("OUT_DIR"), "/k8s.io.apimachinery.pkg.api.resource.rs"));
+                        include!(concat!(
+                            env!("OUT_DIR"),
+                            "/k8s.io.apimachinery.pkg.api.resource.rs"
+                        ));
                     }
                 }
                 pub mod util {
                     pub mod intstr {
-                        include!(concat!(env!("OUT_DIR"), "/k8s.io.apimachinery.pkg.util.intstr.rs"));
+                        include!(concat!(
+                            env!("OUT_DIR"),
+                            "/k8s.io.apimachinery.pkg.util.intstr.rs"
+                        ));
                     }
                 }
             }

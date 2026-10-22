@@ -6,3 +6,8 @@ license.workspace = true
 
 [dependencies]
 karavel-core = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+
+[[bin]]
+name = "karavel-bench"
+path = "src/main.rs"
