@@ -392,6 +392,16 @@ checkpoint — tens of GB, hence the transfer-policy open question.
 
 ### Durability
 
+**The target is etcd's guarantee and nothing beyond it** (decided
+2026-10-24): a write is acknowledged to the client only after it is fsynced
+on a quorum (on the single node, in Phase 1), a restart recovers every
+acknowledged write, and nothing acknowledged is ever lost by a quorum of
+healthy replicas. That is what upstream offers through etcd and what
+controllers assume; stronger guarantees buy nothing a Kubernetes client can
+observe. Note the reference run is *weaker* than this: k8s-1M ran
+`mem_etcd`, an in-memory store with no fsync, so the k8s-1M benchmark
+here runs with durability on and the comparison favours upstream.
+
 RocksDB write-ahead log with group commit: one fsync per applied batch,
 bounded at ~1 ms. **One policy for every entry** — a per-kind no-fsync flag
 is meaningless when fsync is per batch. Quorum-without-fsync stays a later
@@ -592,6 +602,29 @@ Placement quality for 1 is checked by running the same `scheduler_perf`
 workload through stock `kube-scheduler` with identical sampling knobs and
 comparing resource balance and spread skew. The open questions above are
 closed against these workloads, not in the abstract.
+
+**What the k8s-1M run has to show** (pinned 2026-10-24, so "achieved" has
+a definition). Same node and pod shape as k8s-1M, stock kwok, durability
+on, one core box of the class k8s-1M used for *one* of its five
+apiservers (c4d-highmem-192 or equivalent), gateways on the same box or a
+few small ones, kwok on its own hosts as k8s-1M did:
+
+| criterion | k8s-1M got | pass |
+|---|---|---|
+| nodes registered and Ready | 1M | 1M, all renewing |
+| Lease renewals sustained | ~100k/s across 5 apiservers | 100k/s on the one box, holder-only delivery |
+| pods created, scheduled, reported Running by kwok | 1M at ~14k pods/s on ~8,700 scheduler cores | 1M at ≥ 17k pods/s end to end, scheduler on the core box only |
+| placement | not reported | no overcommit, spread invariants hold, skew within upstream's on the same knobs |
+| control-plane cores (core + gateways) | 5 × 192 + etcd | ≤ 192 |
+| behaviour after a core restart mid-run | not tested | nodes stay Ready from the wheel rebuild, no pod is rescheduled, kwok reconnects |
+
+Where the numbers come from today: 100k leases/s is measured at 117k/s on
+3.5 laptop cores; 17k pods/s is a *projection* from 15 ms per attempt at
+1M nodes on a throttled laptop (`phase0/sched`), unmeasured at server
+clock; the 1M-pod state machine is measured flat over ten minutes on the
+NAS. The kwok fleet is the cost item, not the control plane: 0.6–1.6 ms
+of kwok CPU per request puts 100k renewals/s plus pod status at 150–300
+kwok cores, the 7 × 32 k8s-1M used.
 
 ## 6a. Built-in controllers
 
@@ -991,6 +1024,20 @@ this order:
    ~30 µs per renewal at 2 GHz, 117k renewals/s on 3.5 cores (`docs/phase0`).
 4. **The replication hop** over TCP vs. SoftRoCE vs. real hardware. Measures
    the *RDMA* delta. Can slip without affecting the goal.
+5. **Determinism across replicas** (added 2026-10-24). Everything above is
+   one process on one box, and the whole replication story rests on
+   `apply()` being a pure function of the log (§4). That is cheap to test
+   long before Raft exists: two state machines in one process fed the
+   same batches from one log, with the published snapshots, the derived
+   index contents and the interner tables diffed after every batch, under
+   the churn harness and with batch boundaries deliberately chosen
+   differently on the two replicas. Pass: zero divergence over a soak,
+   including after a simulated crash and replay from a snapshot. Anything
+   that leaks into `apply()` (clock, hash order, interner id assignment,
+   allocator state) shows up here as a diff, not months later as split
+   brain. This runs right after the gateway lands on the state machine and
+   before durability work, because it is the single riskiest assumption
+   in the design.
 
 Target hardware: one large-memory cloud box (c4d-highmem class, as k8s-1M used)
 plus a few hundred small VMs for kwok. SoftRoCE for RDMA development
