@@ -15,7 +15,105 @@ use serde_json::{Map, Value};
 use std::sync::OnceLock;
 
 pub const CONTENT_TYPE: &str = "application/vnd.kubernetes.protobuf";
-const MAGIC: &[u8] = &[0x6b, 0x38, 0x73, 0x00];
+/// What a protobuf watch stream is served as (`watch.go`): length-delimited
+/// `WatchEvent`s, each embedding the object with the full envelope.
+pub const STREAM_CONTENT_TYPE: &str = "application/vnd.kubernetes.protobuf;stream=watch";
+pub const MAGIC: &[u8] = &[0x6b, 0x38, 0x73, 0x00];
+
+fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+/// A length-delimited field: key, length, payload.
+fn put_bytes_field(out: &mut Vec<u8>, field: u32, payload: &[u8]) {
+    put_varint(out, ((field as u64) << 3) | 2);
+    put_varint(out, payload.len() as u64);
+    out.extend_from_slice(payload);
+}
+
+/// The stored message with `metadata.resourceVersion` set: protobuf merges
+/// repeated occurrences of an embedded message field, so appending an
+/// `ObjectMeta { resourceVersion }` sets the field without decoding
+/// anything. This is how the arena's bytes become a response.
+pub fn with_rv(stored: &[u8], rv: u64) -> Vec<u8> {
+    let rv = rv.to_string();
+    let mut meta = Vec::with_capacity(rv.len() + 2);
+    put_bytes_field(&mut meta, 6, rv.as_bytes());
+    let mut out = Vec::with_capacity(stored.len() + meta.len() + 4);
+    out.extend_from_slice(stored);
+    put_bytes_field(&mut out, 1, &meta);
+    out
+}
+
+/// The wire form of an object: magic, then `runtime.Unknown { typeMeta,
+/// raw }`, which is what client-go's protobuf serializer reads.
+pub fn envelope(api_version: &str, kind: &str, raw: &[u8]) -> Vec<u8> {
+    let mut tm = Vec::with_capacity(api_version.len() + kind.len() + 4);
+    put_bytes_field(&mut tm, 1, api_version.as_bytes());
+    put_bytes_field(&mut tm, 2, kind.as_bytes());
+    let mut out = Vec::with_capacity(raw.len() + tm.len() + MAGIC.len() + 8);
+    out.extend_from_slice(MAGIC);
+    put_bytes_field(&mut out, 1, &tm);
+    put_bytes_field(&mut out, 2, raw);
+    out
+}
+
+/// A `<Kind>List` message: `ListMeta { resourceVersion }` at 1, items at 2.
+pub fn list_message(rv: u64, items: impl Iterator<Item = Vec<u8>>) -> Vec<u8> {
+    let rv = rv.to_string();
+    let mut lm = Vec::new();
+    put_bytes_field(&mut lm, 2, rv.as_bytes());
+    let mut out = Vec::new();
+    put_bytes_field(&mut out, 1, &lm);
+    for it in items {
+        put_bytes_field(&mut out, 2, &it);
+    }
+    out
+}
+
+/// One frame of a protobuf watch stream: 4-byte big-endian length, then
+/// `WatchEvent { type, object: RawExtension { raw: <envelope> } }`.
+pub fn watch_frame(ty: &str, enveloped: &[u8]) -> Vec<u8> {
+    let mut ext = Vec::with_capacity(enveloped.len() + 8);
+    put_bytes_field(&mut ext, 1, enveloped);
+    let mut ev = Vec::with_capacity(ext.len() + ty.len() + 8);
+    put_bytes_field(&mut ev, 1, ty.as_bytes());
+    put_bytes_field(&mut ev, 2, &ext);
+    let mut out = Vec::with_capacity(ev.len() + 4);
+    out.extend_from_slice(&(ev.len() as u32).to_be_bytes());
+    out.extend_from_slice(&ev);
+    out
+}
+
+/// Split a request body into (apiVersion, kind, raw message).
+pub fn open_envelope(body: &[u8]) -> Result<(String, String, Vec<u8>), String> {
+    let raw = body
+        .strip_prefix(MAGIC)
+        .ok_or_else(|| "missing k8s protobuf magic".to_string())?;
+    let unknown = pool()
+        .get_message_by_name("k8s.io.apimachinery.pkg.runtime.Unknown")
+        .ok_or("no Unknown descriptor")?;
+    let env = DynamicMessage::decode(unknown, raw).map_err(|e| format!("envelope: {e}"))?;
+    let tm = env.get_field_by_name("typeMeta").ok_or("no typeMeta")?;
+    let tm = tm.as_message().ok_or("typeMeta not a message")?;
+    let api_version = tm
+        .get_field_by_name("apiVersion")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let kind = tm
+        .get_field_by_name("kind")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let inner = env
+        .get_field_by_name("raw")
+        .and_then(|v| v.as_bytes().cloned())
+        .unwrap_or_default();
+    Ok((api_version, kind, inner.to_vec()))
+}
 
 fn pool() -> &'static DescriptorPool {
     static POOL: OnceLock<DescriptorPool> = OnceLock::new();
@@ -54,34 +152,8 @@ fn message_for(api_version: &str, kind: &str) -> Option<MessageDescriptor> {
 
 /// Decode a protobuf request body into the object's JSON.
 pub fn decode(body: &[u8]) -> Result<Value, String> {
-    let raw = body
-        .strip_prefix(MAGIC)
-        .ok_or_else(|| "missing k8s protobuf magic".to_string())?;
-    let unknown = pool()
-        .get_message_by_name("k8s.io.apimachinery.pkg.runtime.Unknown")
-        .ok_or("no Unknown descriptor")?;
-    let env = DynamicMessage::decode(unknown, raw).map_err(|e| format!("envelope: {e}"))?;
-    let tm = env.get_field_by_name("typeMeta").ok_or("no typeMeta")?;
-    let tm = tm.as_message().ok_or("typeMeta not a message")?;
-    let api_version = tm
-        .get_field_by_name("apiVersion")
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default();
-    let kind = tm
-        .get_field_by_name("kind")
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default();
-    let inner = env
-        .get_field_by_name("raw")
-        .and_then(|v| v.as_bytes().cloned())
-        .unwrap_or_default();
-    let desc = message_for(&api_version, &kind)
-        .ok_or_else(|| format!("no descriptor for {api_version} {kind}"))?;
-    let msg = DynamicMessage::decode(desc, &inner[..]).map_err(|e| format!("{kind}: {e}"))?;
-    let mut v = to_json(&msg);
-    v["apiVersion"] = Value::String(api_version);
-    v["kind"] = Value::String(kind);
-    Ok(v)
+    let (api_version, kind, inner) = open_envelope(body)?;
+    decode_object(&api_version, &kind, &inner)
 }
 
 /// Fields Go embeds anonymously with an empty JSON tag, so their JSON is
@@ -702,5 +774,26 @@ mod tests {
             Some((1_700_000_000, 0))
         );
         assert_eq!(rfc3339(1_700_000_000, 0, 0), "2023-11-14T22:13:20Z");
+        // Appending ObjectMeta { resourceVersion } merges into the stored
+        // message; the envelope round-trips through the body decoder.
+        let versioned = with_rv(&bytes, 4242);
+        let env = envelope("v1", "Pod", &versioned);
+        let v2 = decode(&env).unwrap();
+        assert_eq!(v2["kind"], "Pod");
+        assert_eq!(v2["metadata"]["resourceVersion"], "4242");
+        assert_eq!(v2["metadata"]["name"], "p1");
+        assert_eq!(v2["spec"]["nodeName"], "n7");
+        let (av, kd, raw) = open_envelope(&env).unwrap();
+        assert_eq!((av.as_str(), kd.as_str()), ("v1", "Pod"));
+        assert_eq!(raw, versioned);
+        let frame = watch_frame("ADDED", &env);
+        assert_eq!(
+            u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize,
+            frame.len() - 4
+        );
+        let lm = list_message(7, [versioned.clone()].into_iter());
+        let list = decode_object("v1", "PodList", &lm).unwrap();
+        assert_eq!(list["metadata"]["resourceVersion"], "7");
+        assert_eq!(list["items"][0]["metadata"]["name"], "p1");
     }
 }

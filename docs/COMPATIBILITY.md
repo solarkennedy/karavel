@@ -46,10 +46,11 @@ stock kubelet v1.37.1 with the following known holes (`phase0/kubelet`,
 - No durability: the state machine is in memory; a restart loses the
   cluster and kubelet does not re-register a node the server forgot. The
   RocksDB log follows the protobuf fast path.
-- Protobuf is accepted but responses are JSON (client-go accepts both), and
-  every request is converted JSON ↔ protobuf dynamically at the arena
-  boundary, 10–20× the cost of static types (`phase0/gateway-state`). Next
-  increment.
+- Protobuf clients (kubelet) are served the arena bytes with no
+  conversion: creates of Pods and Nodes, gets, lists, watch streams.
+  JSON clients (kwok, kubectl) and patches of any kind go through a
+  dynamic JSON ↔ protobuf conversion, 10–20× the cost of static code
+  (`phase0/gateway-state`). A static converter for Pod and Node is next.
 - A watch record whose arena slot was recycled before the cursor read it is
   skipped; the later record for the key carries the current state. Counted
   as `watch_skipped`; it is the §1 "status reports are coalesced" stance

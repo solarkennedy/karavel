@@ -106,14 +106,60 @@ is 10–20× what static generated types take.
    snapshot is correct; serving it in reasonable time wants the
    protobuf response path (bytes out, no decode).
 
+## Second increment, same day: the protobuf fast path
+
+kubelet speaks protobuf both ways, so its path now has no JSON in it:
+
+- **Bodies stored as sent.** A protobuf POST of a Pod or Node is decoded
+  on the generated `prost` type, given what the apiserver sets (name
+  from `generateName`, namespace, uid, creation timestamp) and the pod
+  defaults (`defaults::pod_proto`, the same list as the JSON version,
+  checked field by field in a test), re-encoded, and stored. Other kinds
+  sent as protobuf still go through JSON; none is on the scale path.
+- **Responses from arena bytes.** When the client accepts protobuf
+  (kubelet does; kwok does not), a get, create, patch or delete response
+  is the stored message with `metadata.resourceVersion` *merged in by
+  appending an `ObjectMeta { resourceVersion }`* (protobuf merges repeated
+  embedded messages), wrapped in the `runtime.Unknown` envelope. A list is
+  a `<Kind>List` built the same way. No decode anywhere.
+- **Protobuf watch streams.** `application/vnd.kubernetes.protobuf;stream=watch`:
+  4-byte length-prefixed `WatchEvent { type, object: RawExtension { raw:
+  <envelope> } }` frames, the framing `watch.go` and the protobuf
+  `RawSerializer` define. Errors in the stream are a protobuf `Status`.
+- **Objects carry bytes, JSON is lazy.** `Obj` holds the arena bytes and
+  decodes to JSON only when a JSON client asks, once, cached on the
+  object. Index keys and readiness for filtering come from the same
+  partial decode the applier uses (`partial::decode` now also reads
+  `status.phase` / the `Ready` condition), so a list filters without
+  decoding anything, whichever format it is served in.
+
+| check | state machine, JSON | + fast path |
+|---|---|---|
+| `hack/kubeletsim`: node create (protobuf) | 5.8 ms | 2.3 ms |
+| `hack/kubeletsim`: pods list by node | 7.6 ms | 1.2 ms |
+| `hack/kubeletsim`: 19 steps | 19 pass | 19 pass |
+| kubelet 1.37.1 on the NAS: pod with a volume → Running | 0.56 s | 0.17 s |
+| kubelet 1.37.1 on the NAS: graceful delete → gone | 1.4 s | 0.9 s |
+| kwok 2000 nodes: gateway CPU µs per pod | 4,065 | 2,745 |
+| kwok 2000 nodes: pods Running/s (sampler) | 330 | 446 |
+| kwok 2000 nodes: node create into the store, /s | 3,900 | 3,900 |
+
+kubelet's own numbers improved the most because its every read is now
+a memcpy. kwok is a JSON client, so it gained only the filter side
+(no decode to match a selector); its remaining cost is the dynamic
+JSON ↔ protobuf conversion on status patches and watch events, and the
+harness's JSON node creates. Both are the next thing to make static.
+
 ## Next
 
-- **Protobuf fast path** (agreed 2026-10-24, ahead of durability): store
-  kubelet's protobuf bodies as sent, serve protobuf responses and watch
-  streams from the arena bytes, do strategic merge patch on generated
-  `prost` types for Pod and Node, and give JSON clients (kwok, kubectl, the
-  north door) a static converter for those two kinds. The reflective
-  converter stays for the kinds nobody benchmarks.
+- **Static JSON for Pod and Node**, for kwok and the harness: the
+  reflective converter is 10–20× slower than generated code. Options are
+  a schema-driven streaming transcoder (wire format ↔ JSON tokens without
+  an intermediate tree, generic over the descriptors) or generated
+  per-kind code; the transcoder covers every kind with one implementation
+  and is the first to try.
+- Strategic merge patch on the generated types instead of JSON, for
+  kubelet's status patches.
 - Phase 0 measurement 5, two replicas from one log, now that there is one
   log to feed them (ARCHITECTURE.md §11).
 - RocksDB log with group commit; then `first_index` goes away.

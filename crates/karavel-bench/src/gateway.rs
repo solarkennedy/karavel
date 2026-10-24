@@ -93,7 +93,7 @@ pub fn run(a: GatewayArgs) {
         std::thread::sleep(Duration::from_secs(a.stats_secs));
         let s = &store.stats;
         println!(
-            "requests={} lists={} watches={} watch_events={} lease_writes={} node_status_patches={} pod_status_patches={} events={} conflicts={} protobuf_bodies={} identities={} unknown_routes={}",
+            "requests={} lists={} watches={} watch_events={} lease_writes={} node_status_patches={} pod_status_patches={} events={} conflicts={} protobuf_bodies={} protobuf_responses={} identities={} unknown_routes={}",
             s.requests.load(Relaxed),
             s.lists.load(Relaxed),
             s.watches.load(Relaxed),
@@ -104,6 +104,7 @@ pub fn run(a: GatewayArgs) {
             s.events_created.load(Relaxed),
             s.conflicts.load(Relaxed),
             karavel_gateway::api::PROTOBUF_BODIES.load(Relaxed),
+            karavel_gateway::api::PROTOBUF_RESPONSES.load(Relaxed),
             karavel_gateway::api::AUTHED.load(Relaxed),
             s.unknown_routes.load(Relaxed),
         );

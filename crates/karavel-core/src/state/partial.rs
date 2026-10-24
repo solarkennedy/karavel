@@ -15,6 +15,9 @@ pub struct Partial<'a> {
     pub node_name: &'a str,
     pub owner_uid: &'a str,
     pub deletion_timestamp: bool,
+    /// Pod: `status.phase == "Running"`. Node: a `Ready` condition with
+    /// status `True`. False for other layouts.
+    pub ready: bool,
 }
 
 #[derive(Debug)]
@@ -88,6 +91,42 @@ pub fn decode<'a>(layout: Layout, mut buf: &'a [u8]) -> Result<Partial<'a>, Deco
                     let (t, w) = decode_key(&mut s).map_err(|_| DecodeError("key"))?;
                     if t == 10 && w == WireType::LengthDelimited {
                         p.node_name = take_str(&mut s)?;
+                    } else {
+                        skip(&mut s, w)?;
+                    }
+                }
+            }
+            (3, WireType::LengthDelimited) if layout == Layout::Pod => {
+                // PodStatus: 1 = phase.
+                let mut s = take_bytes(&mut buf)?;
+                while !s.is_empty() {
+                    let (t, w) = decode_key(&mut s).map_err(|_| DecodeError("key"))?;
+                    if t == 1 && w == WireType::LengthDelimited {
+                        p.ready = take_str(&mut s)? == "Running";
+                    } else {
+                        skip(&mut s, w)?;
+                    }
+                }
+            }
+            (3, WireType::LengthDelimited) if layout == Layout::Node => {
+                // NodeStatus: 4 = repeated NodeCondition { 1 type, 2 status }.
+                let mut s = take_bytes(&mut buf)?;
+                while !s.is_empty() {
+                    let (t, w) = decode_key(&mut s).map_err(|_| DecodeError("key"))?;
+                    if t == 4 && w == WireType::LengthDelimited {
+                        let mut c = take_bytes(&mut s)?;
+                        let (mut ty, mut st) = ("", "");
+                        while !c.is_empty() {
+                            let (ct, cw) = decode_key(&mut c).map_err(|_| DecodeError("key"))?;
+                            match (ct, cw) {
+                                (1, WireType::LengthDelimited) => ty = take_str(&mut c)?,
+                                (2, WireType::LengthDelimited) => st = take_str(&mut c)?,
+                                (_, cw) => skip(&mut c, cw)?,
+                            }
+                        }
+                        if ty == "Ready" && st == "True" {
+                            p.ready = true;
+                        }
                     } else {
                         skip(&mut s, w)?;
                     }
@@ -185,5 +224,33 @@ mod tests {
         assert_eq!(p.node_name, "n7");
         assert_eq!(p.owner_uid, "u-1");
         assert!(!p.deletion_timestamp);
+        assert!(p.ready);
+        let node = core::Node {
+            metadata: Some(meta::ObjectMeta {
+                name: Some("n1".into()),
+                ..Default::default()
+            }),
+            status: Some(core::NodeStatus {
+                conditions: vec![
+                    core::NodeCondition {
+                        r#type: Some("MemoryPressure".into()),
+                        status: Some("False".into()),
+                        ..Default::default()
+                    },
+                    core::NodeCondition {
+                        r#type: Some("Ready".into()),
+                        status: Some("True".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let nb = node.encode_to_vec();
+        let n = decode(Layout::Node, &nb).unwrap();
+        assert_eq!(n.name, "n1");
+        assert!(n.ready);
+        assert!(!decode(Layout::Generic, &nb).unwrap().ready);
     }
 }

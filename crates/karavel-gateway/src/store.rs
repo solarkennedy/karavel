@@ -18,14 +18,18 @@ use crate::proto;
 use crate::selector::{Field, FieldSelector, LabelReq, LabelSelector};
 use bytes::Bytes;
 use karavel_core::state::machine::MachineStats;
+use karavel_core::state::partial::{self, Layout};
 use karavel_core::state::{
     ApplyError, ArenaOpts, Entry, Key, Machine, MachineOpts, Op, Reader, Record, KIND_NODE,
     KIND_POD, OP_DELETE, OP_PUT,
 };
+use karavel_k8s_proto::k8s::io::api::core::v1 as core;
+use karavel_k8s_proto::k8s::io::apimachinery::pkg::apis::meta::v1 as meta;
+use prost::Message;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
 use tokio::sync::{broadcast, oneshot, watch};
 
@@ -176,16 +180,113 @@ pub struct Meta {
     pub ready: bool,
 }
 
-/// An object as the API returns it: the JSON with `resourceVersion` set.
+/// An object as the API returns it. Objects from the machine carry the
+/// arena's protobuf bytes; a protobuf response is those bytes with the
+/// version merged in (`proto::with_rv`) and no decode, a JSON response is
+/// decoded once on demand and kept. Leases, which live in JSON, carry JSON.
 #[derive(Debug)]
 pub struct Obj {
     pub rv: u64,
     pub meta: Meta,
-    pub json: Bytes,
+    kind: usize,
+    repr: Repr,
+    json: OnceLock<Bytes>,
     pub created: Instant,
     /// Leases only: the principal that last renewed, so renewals are
     /// delivered to their holder alone.
     pub writer: Writer,
+}
+
+#[derive(Debug, Clone)]
+enum Repr {
+    /// The stored message, without `resourceVersion`.
+    Proto(Bytes),
+    /// JSON only (Leases, synthesized objects); the `json` cell is set.
+    Json,
+}
+
+impl Obj {
+    fn new_proto(kind: usize, rv: u64, meta: Meta, bytes: Bytes, json: Option<Bytes>) -> Arc<Obj> {
+        let cell = OnceLock::new();
+        if let Some(j) = json {
+            let _ = cell.set(j);
+        }
+        Arc::new(Obj {
+            rv,
+            meta,
+            kind,
+            repr: Repr::Proto(bytes),
+            json: cell,
+            created: Instant::now(),
+            writer: None,
+        })
+    }
+
+    fn new_json(kind: usize, rv: u64, meta: Meta, json: Bytes, writer: Writer) -> Arc<Obj> {
+        let cell = OnceLock::new();
+        let _ = cell.set(json);
+        Arc::new(Obj {
+            rv,
+            meta,
+            kind,
+            repr: Repr::Json,
+            json: cell,
+            created: Instant::now(),
+            writer,
+        })
+    }
+
+    /// The same object under a new version (a Deleted event carries the
+    /// last state with the deletion's version).
+    fn with_rv(&self, rv: u64, writer: Writer) -> Arc<Obj> {
+        let json = match self.repr {
+            Repr::Json => self.json.get().cloned(),
+            Repr::Proto(_) => None,
+        };
+        let cell = OnceLock::new();
+        if let Some(j) = json {
+            let _ = cell.set(j);
+        }
+        Arc::new(Obj {
+            rv,
+            meta: self.meta.clone(),
+            kind: self.kind,
+            repr: self.repr.clone(),
+            json: cell,
+            created: self.created,
+            writer,
+        })
+    }
+
+    pub fn kind(&self) -> &'static KindInfo {
+        &KINDS[self.kind]
+    }
+
+    /// JSON with `resourceVersion` set; decoded from the stored bytes the
+    /// first time it is asked for.
+    pub fn json(&self) -> Bytes {
+        self.json
+            .get_or_init(|| {
+                let Repr::Proto(b) = &self.repr else {
+                    unreachable!("JSON repr without JSON")
+                };
+                let kind = self.kind();
+                let mut v = proto::decode_object(kind.api_version, kind.kind, b)
+                    .unwrap_or_else(|e| json!({"kind": kind.kind, "apiVersion": kind.api_version, "metadata": {"name": self.meta.name, "namespace": self.meta.namespace}, "karavelDecodeError": e}));
+                v["metadata"]["resourceVersion"] = Value::String(self.rv.to_string());
+                Bytes::from(serde_json::to_vec(&v).expect("json encode"))
+            })
+            .clone()
+    }
+
+    /// The stored message with `resourceVersion` merged in, ready for the
+    /// envelope; `None` for JSON-only objects.
+    pub fn proto(&self) -> Option<Bytes> {
+        match &self.repr {
+            Repr::Proto(b) => Some(Bytes::from(proto::with_rv(b, self.rv))),
+            Repr::Json => None,
+        }
+    }
 }
 
 pub type Writer = Option<Arc<str>>;
@@ -563,17 +664,56 @@ impl Store {
         }
     }
 
-    /// The API form of an object: JSON with the version spliced in.
-    fn encode_obj(kind: &KindInfo, mut v: Value, rv: u64, writer: Writer) -> Arc<Obj> {
+    /// An object from its JSON (what a JSON write produced), with the
+    /// version spliced in and, when the write encoded it, the stored bytes
+    /// so a protobuf reader gets them without a second conversion.
+    fn encode_obj(
+        k: usize,
+        mut v: Value,
+        rv: u64,
+        writer: Writer,
+        bytes: Option<Bytes>,
+    ) -> Arc<Obj> {
+        let kind = &KINDS[k];
         v["metadata"]["resourceVersion"] = Value::String(rv.to_string());
         let meta = Self::extract_meta(kind, &v);
         let json = Bytes::from(serde_json::to_vec(&v).expect("json encode"));
-        Arc::new(Obj {
-            rv,
-            meta,
-            json,
-            created: Instant::now(),
-            writer,
+        match bytes {
+            Some(b) => Obj::new_proto(k, rv, meta, b, Some(json)),
+            None => Obj::new_json(k, rv, meta, json, writer),
+        }
+    }
+
+    /// Index keys and readiness from the stored bytes, by the same partial
+    /// decode the applier uses: no JSON. Kinds whose selector fields the
+    /// partial decoder does not read (`Service.spec.clusterIP`,
+    /// `ResourceSlice.spec.nodeName`) fall back to a full decode; neither
+    /// is on the scale path.
+    fn meta_from_proto(k: usize, bytes: &[u8]) -> Result<Meta, ApiError> {
+        let kind = &KINDS[k];
+        if k == SERVICE || k == RESOURCESLICE {
+            let v = proto::decode_object(kind.api_version, kind.kind, bytes)
+                .map_err(|e| ApiError::internal(format!("decode {}: {e}", kind.kind)))?;
+            return Ok(Self::extract_meta(kind, &v));
+        }
+        let layout = match k {
+            POD => Layout::Pod,
+            NODE => Layout::Node,
+            _ => Layout::Generic,
+        };
+        let p = partial::decode(layout, bytes)
+            .map_err(|e| ApiError::internal(format!("decode {}: {}", kind.kind, e.0)))?;
+        let mut labels = BTreeMap::new();
+        for (a, b) in &p.labels {
+            labels.insert(a.to_string(), b.to_string());
+        }
+        Ok(Meta {
+            name: p.name.to_string(),
+            namespace: p.namespace.to_string(),
+            labels,
+            node_name: p.node_name.to_string(),
+            cluster_ip: String::new(),
+            ready: p.ready,
         })
     }
 
@@ -583,11 +723,9 @@ impl Store {
             .map_err(|e| ApiError::bad_request(format!("encode {}: {e}", kind.kind)))
     }
 
-    fn from_bytes(k: usize, bytes: &[u8], rv: u64) -> Result<Arc<Obj>, ApiError> {
-        let kind = &KINDS[k];
-        let v = proto::decode_object(kind.api_version, kind.kind, bytes)
-            .map_err(|e| ApiError::internal(format!("decode {}: {e}", kind.kind)))?;
-        Ok(Self::encode_obj(kind, v, rv, None))
+    fn from_bytes(k: usize, bytes: Bytes, rv: u64) -> Result<Arc<Obj>, ApiError> {
+        let meta = Self::meta_from_proto(k, &bytes)?;
+        Ok(Obj::new_proto(k, rv, meta, bytes, None))
     }
 
     fn api_err(kind: &KindInfo, name: &str, e: ApplyError) -> ApiError {
@@ -694,11 +832,97 @@ impl Store {
         Ok((Self::key(k, &ns, &name), v))
     }
 
-    fn finish_create(&self, k: usize, key: &Key, v: Value, rv: u64) -> Arc<Obj> {
+    fn finish_create(&self, k: usize, key: &Key, v: Value, rv: u64, bytes: Bytes) -> Arc<Obj> {
         self.counts[k].fetch_add(1, Relaxed);
-        let obj = Self::encode_obj(&KINDS[k], v, rv, None);
+        let obj = Self::encode_obj(k, v, rv, None, Some(bytes));
         self.on_write(k, &Self::skey(k, &key.ns, &key.name), &obj, true);
         obj
+    }
+
+    /// What the apiserver sets on create, on the generated metadata type.
+    fn prepare_meta_proto(
+        &self,
+        kind: &KindInfo,
+        ns: &str,
+        md: &mut meta::ObjectMeta,
+    ) -> Result<(), ApiError> {
+        if md.name.as_deref().unwrap_or("").is_empty() {
+            let gen = md.generate_name.clone().unwrap_or_default();
+            if gen.is_empty() {
+                return Err(ApiError::bad_request("metadata.name is required".into()));
+            }
+            md.name = Some(format!(
+                "{gen}{:05x}",
+                self.uid.fetch_add(1, Relaxed) & 0xfffff
+            ));
+        }
+        if kind.namespaced {
+            let got = md.namespace.clone().unwrap_or_default();
+            if !got.is_empty() && !ns.is_empty() && got != ns {
+                return Err(ApiError::bad_request(
+                    "namespace in body does not match URL".into(),
+                ));
+            }
+            md.namespace = Some(if ns.is_empty() { got } else { ns.to_string() });
+        } else {
+            md.namespace = None;
+        }
+        let uid = self.uid.fetch_add(1, Relaxed);
+        md.uid = Some(format!("00000000-0000-4000-8000-{uid:012x}"));
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        md.creation_timestamp = Some(meta::Time {
+            seconds: Some(now),
+            nanos: Some(0),
+        });
+        md.resource_version = None;
+        Ok(())
+    }
+
+    /// Create from a protobuf body as kubelet sends it, for the kinds with
+    /// a static path (Pod, Node): decode on the generated type, fill in
+    /// what the apiserver sets, default, encode, store. No JSON anywhere;
+    /// the response is the stored bytes.
+    pub async fn create_proto(&self, k: usize, ns: &str, raw: &[u8]) -> Result<Arc<Obj>, ApiError> {
+        let kind = &KINDS[k];
+        let bad = |e: prost::DecodeError| ApiError::bad_request(format!("{}: {e}", kind.kind));
+        let bytes = match k {
+            POD => {
+                let mut p = core::Pod::decode(raw).map_err(bad)?;
+                self.prepare_meta_proto(kind, ns, p.metadata.get_or_insert_with(Default::default))?;
+                crate::defaults::pod_proto(&mut p);
+                Bytes::from(p.encode_to_vec())
+            }
+            NODE => {
+                let mut n = core::Node::decode(raw).map_err(bad)?;
+                self.prepare_meta_proto(kind, ns, n.metadata.get_or_insert_with(Default::default))?;
+                Bytes::from(n.encode_to_vec())
+            }
+            _ => {
+                return Err(ApiError::internal(format!(
+                    "no static protobuf path for {}",
+                    kind.kind
+                )))
+            }
+        };
+        let meta = Self::meta_from_proto(k, &bytes)?;
+        let key = Self::key(k, &meta.namespace, &meta.name);
+        let op = Op::Put {
+            key: key.clone(),
+            expected_rv: Some(0),
+            bytes: bytes.clone(),
+        };
+        match self.submit(op).await {
+            Ok(rv) => {
+                self.counts[k].fetch_add(1, Relaxed);
+                let obj = Obj::new_proto(k, rv, meta, bytes, None);
+                self.on_write(k, &Self::skey(k, &key.ns, &key.name), &obj, true);
+                Ok(obj)
+            }
+            Err(e) => Err(Self::api_err(kind, &key.name, e)),
+        }
     }
 
     /// Create. `ns` is the URL namespace (ignored for cluster-scoped kinds).
@@ -717,10 +941,10 @@ impl Store {
         let op = Op::Put {
             key: key.clone(),
             expected_rv: Some(0),
-            bytes,
+            bytes: bytes.clone(),
         };
         match self.submit(op).await {
-            Ok(rv) => Ok(self.finish_create(k, &key, v, rv)),
+            Ok(rv) => Ok(self.finish_create(k, &key, v, rv, bytes)),
             Err(e) => Err(Self::api_err(&KINDS[k], &key.name, e)),
         }
     }
@@ -735,10 +959,10 @@ impl Store {
         let op = Op::Put {
             key: key.clone(),
             expected_rv: Some(0),
-            bytes,
+            bytes: bytes.clone(),
         };
         match self.submit_blocking(op) {
-            Ok(rv) => Ok(self.finish_create(k, &key, v, rv)),
+            Ok(rv) => Ok(self.finish_create(k, &key, v, rv, bytes)),
             Err(e) => Err(Self::api_err(&KINDS[k], &key.name, e)),
         }
     }
@@ -753,7 +977,12 @@ impl Store {
     ) -> Vec<Result<Arc<Obj>, ApiError>> {
         assert!(k != LEASE, "bulk lease create");
         enum Q {
-            Sent(Key, Value, oneshot::Receiver<Result<u64, ApplyError>>),
+            Sent(
+                Key,
+                Value,
+                Bytes,
+                oneshot::Receiver<Result<u64, ApplyError>>,
+            ),
             Failed(ApiError),
         }
         // Encode everything first, then queue everything: the applier
@@ -776,12 +1005,12 @@ impl Store {
                     let op = Op::Put {
                         key: key.clone(),
                         expected_rv: Some(0),
-                        bytes,
+                        bytes: bytes.clone(),
                     };
                     if self.tx.send(Pending { op, reply }).is_err() {
                         Q::Failed(ApiError::internal("applier stopped".into()))
                     } else {
-                        Q::Sent(key, v, rx)
+                        Q::Sent(key, v, bytes, rx)
                     }
                 }
             };
@@ -791,11 +1020,11 @@ impl Store {
             .into_iter()
             .map(|q| match q {
                 Q::Failed(e) => Err(e),
-                Q::Sent(key, v, rx) => match rx
+                Q::Sent(key, v, bytes, rx) => match rx
                     .blocking_recv()
                     .unwrap_or(Err(ApplyError::Decode("applier stopped")))
                 {
-                    Ok(rv) => Ok(self.finish_create(k, &key, v, rv)),
+                    Ok(rv) => Ok(self.finish_create(k, &key, v, rv, bytes)),
                     Err(e) => Err(Self::api_err(&KINDS[k], &key.name, e)),
                 },
             })
@@ -812,7 +1041,7 @@ impl Store {
             let e = self.reader.entry(&key)?;
             (self.reader.copy(&e)?, e.rv)
         };
-        Self::from_bytes(k, &bytes, rv).ok()
+        Self::from_bytes(k, bytes, rv).ok()
     }
 
     /// List. Returns the version the list is consistent with. Exact
@@ -857,7 +1086,7 @@ impl Store {
         };
         let items = raw
             .into_iter()
-            .filter_map(|(b, rv)| Self::from_bytes(k, &b, rv).ok())
+            .filter_map(|(b, rv)| Self::from_bytes(k, b, rv).ok())
             .filter(|o| ns.is_none_or(|n| o.meta.namespace == n) && f.matches(&o.meta))
             .collect();
         (rv, items)
@@ -894,17 +1123,17 @@ impl Store {
                     ));
                 }
             }
-            let current: Value = serde_json::from_slice(&old.json).expect("stored json");
+            let current: Value = serde_json::from_slice(&old.json()).expect("stored json");
             let next = f(current)?;
             let bytes = Self::to_bytes(kind, &next)?;
             let op = Op::Put {
                 key: key.clone(),
                 expected_rv: Some(old.rv),
-                bytes,
+                bytes: bytes.clone(),
             };
             match self.submit(op).await {
                 Ok(rv) => {
-                    let obj = Self::encode_obj(kind, next, rv, None);
+                    let obj = Self::encode_obj(k, next, rv, None, Some(bytes));
                     self.on_write(k, &skey, &obj, false);
                     return Ok(obj);
                 }
@@ -1112,13 +1341,7 @@ impl Store {
                         .lock()
                         .unwrap()
                         .remove(&Self::skey(k, ns, name));
-                    return Ok(Arc::new(Obj {
-                        rv,
-                        meta: old.meta.clone(),
-                        json: old.json.clone(),
-                        created: old.created,
-                        writer: None,
-                    }));
+                    return Ok(old.with_rv(rv, None));
                 }
                 Err(ApplyError::Conflict { .. }) if attempt < 8 => attempt += 1,
                 Err(e) => return Err(Self::api_err(kind, name, e)),
@@ -1203,7 +1426,7 @@ impl Store {
                     Some(o) => o,
                     None => {
                         let bytes = self.reader.arena.copy_checked(rec.offset, rec.seq)?;
-                        let o = Self::from_bytes(k, &bytes, rec.index).ok()?;
+                        let o = Self::from_bytes(k, Bytes::from(bytes), rec.index).ok()?;
                         let mut c = self.decoded.lock().unwrap();
                         if c.len() >= 1 << 16 {
                             c.clear();
@@ -1221,7 +1444,7 @@ impl Store {
             OP_DELETE => {
                 let kind = &KINDS[k];
                 let obj = match self.reader.arena.copy_checked(rec.offset, rec.seq) {
-                    Some(b) => Self::from_bytes(k, &b, rec.index).ok()?,
+                    Some(b) => Self::from_bytes(k, Bytes::from(b), rec.index).ok()?,
                     None => {
                         // Last state gone; the key alone is what a client
                         // needs to drop the object.
@@ -1237,7 +1460,7 @@ impl Store {
                         }
                         v["kind"] = Value::String(kind.kind.to_string());
                         v["apiVersion"] = Value::String(kind.api_version.to_string());
-                        Self::encode_obj(kind, v, rec.index, None)
+                        Self::encode_obj(k, v, rec.index, None, None)
                     }
                 };
                 Some(Arc::new(Event {
@@ -1283,7 +1506,7 @@ impl Store {
             )));
         }
         let rv = self.leases.rv.fetch_add(1, Relaxed) + 1;
-        let obj = Self::encode_obj(kind, v, rv, writer);
+        let obj = Self::encode_obj(LEASE, v, rv, writer, None);
         inner.objs.insert(skey, obj.clone());
         self.lease_publish(&mut inner, EventType::Added, obj.clone());
         Ok(obj)
@@ -1336,10 +1559,10 @@ impl Store {
                 ApplyError::Conflict { current: old.rv },
             ));
         }
-        let current: Value = serde_json::from_slice(&old.json).expect("stored json");
+        let current: Value = serde_json::from_slice(&old.json()).expect("stored json");
         let next = Self::merge_update(kind, current, &body, status_only);
         let rv = self.leases.rv.fetch_add(1, Relaxed) + 1;
-        let obj = Self::encode_obj(kind, next, rv, writer);
+        let obj = Self::encode_obj(LEASE, next, rv, writer, None);
         inner.objs.insert(skey, obj.clone());
         self.lease_publish(&mut inner, EventType::Modified, obj.clone());
         Ok(obj)
@@ -1370,10 +1593,10 @@ impl Store {
                 ApplyError::Conflict { current: old.rv },
             ));
         }
-        let current: Value = serde_json::from_slice(&old.json).expect("stored json");
+        let current: Value = serde_json::from_slice(&old.json()).expect("stored json");
         let next = Self::apply_patch(kind, current, content_type, patch, status_only)?;
         let rv = self.leases.rv.fetch_add(1, Relaxed) + 1;
-        let obj = Self::encode_obj(kind, next, rv, old.writer.clone());
+        let obj = Self::encode_obj(LEASE, next, rv, old.writer.clone(), None);
         inner.objs.insert(skey, obj.clone());
         self.lease_publish(&mut inner, EventType::Modified, obj.clone());
         Ok(obj)
@@ -1387,13 +1610,7 @@ impl Store {
             .remove(&Self::lease_key(ns, name))
             .ok_or_else(|| ApiError::not_found(&format!("{} \"{}\"", kind.plural, name)))?;
         let rv = self.leases.rv.fetch_add(1, Relaxed) + 1;
-        let obj = Arc::new(Obj {
-            rv,
-            meta: old.meta.clone(),
-            json: old.json.clone(),
-            created: old.created,
-            writer: old.writer.clone(),
-        });
+        let obj = old.with_rv(rv, old.writer.clone());
         self.lease_publish(&mut inner, EventType::Deleted, obj.clone());
         Ok(obj)
     }
@@ -1441,13 +1658,7 @@ impl Store {
         out.extend_from_slice(&body[..p]);
         out.extend_from_slice(rv_s.as_bytes());
         out.extend_from_slice(&body[end..]);
-        let obj = Arc::new(Obj {
-            rv,
-            meta: old.meta.clone(),
-            json: Bytes::from(out),
-            created: old.created,
-            writer,
-        });
+        let obj = Obj::new_json(LEASE, rv, old.meta.clone(), Bytes::from(out), writer);
         inner.objs.insert(skey, obj.clone());
         self.lease_publish(&mut inner, EventType::Modified, obj.clone());
         Some(Ok(obj))
@@ -1652,6 +1863,59 @@ mod tests {
     }
 
     #[test]
+    fn protobuf_create_round_trip() {
+        let s = Arc::new(Store::new());
+        let pod = core::Pod {
+            metadata: Some(meta::ObjectMeta {
+                name: Some("mirror".into()),
+                labels: [("app".to_string(), "x".to_string())].into_iter().collect(),
+                ..Default::default()
+            }),
+            spec: Some(core::PodSpec {
+                node_name: Some("n1".into()),
+                containers: vec![core::Container {
+                    name: Some("c".into()),
+                    image: Some("busybox".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let o = rt()
+            .block_on(s.create_proto(POD, "kube-system", &pod.encode_to_vec()))
+            .unwrap();
+        assert_eq!(o.meta.namespace, "kube-system");
+        assert_eq!(o.meta.node_name, "n1");
+        assert_eq!(o.meta.labels["app"], "x");
+        assert!(!o.meta.ready);
+        // Protobuf out: the stored bytes with the version merged in.
+        let raw = o.proto().unwrap();
+        let back = core::Pod::decode(&raw[..]).unwrap();
+        let md = back.metadata.unwrap();
+        assert_eq!(
+            md.resource_version.as_deref(),
+            Some(o.rv.to_string().as_str())
+        );
+        assert!(md.uid.is_some() && md.creation_timestamp.is_some());
+        assert_eq!(back.spec.unwrap().restart_policy.as_deref(), Some("Always"));
+        // JSON out, lazily, says the same.
+        let v: Value = serde_json::from_slice(&o.json()).unwrap();
+        assert_eq!(v["metadata"]["resourceVersion"], o.rv.to_string());
+        assert_eq!(v["spec"]["dnsPolicy"], "ClusterFirst");
+        // Reads see it through the node index without a JSON decode.
+        let f = Filter {
+            labels: None,
+            fields: Some(FieldSelector::parse("spec.nodeName=n1").unwrap()),
+        };
+        let (_, items) = s.list(POD, Some("kube-system"), &f);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].proto().is_some());
+        let dup = rt().block_on(s.create_proto(POD, "kube-system", &pod.encode_to_vec()));
+        assert_eq!(dup.unwrap_err().code, 409);
+    }
+
+    #[test]
     fn lease_fast_path() {
         let s = Store::new();
         let l = s
@@ -1661,7 +1925,7 @@ mod tests {
                 json!({"metadata": {"name": "n1"}, "spec": {"renewTime": "2026-10-24T00:00:00Z"}}),
             )
             .unwrap();
-        let body = String::from_utf8(l.json.to_vec())
+        let body = String::from_utf8(l.json().to_vec())
             .unwrap()
             .replace("00:00:00Z", "00:00:10Z");
         let l2 = s
@@ -1669,7 +1933,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(l2.rv > l.rv);
-        let v: Value = serde_json::from_slice(&l2.json).unwrap();
+        let v: Value = serde_json::from_slice(&l2.json()).unwrap();
         assert_eq!(v["metadata"]["resourceVersion"], l2.rv.to_string());
         assert_eq!(v["spec"]["renewTime"], "2026-10-24T00:00:10Z");
         assert_eq!(
@@ -1722,7 +1986,7 @@ mod tests {
             ))
             .unwrap();
         assert!(p.meta.ready);
-        let v: Value = serde_json::from_slice(&p.json).unwrap();
+        let v: Value = serde_json::from_slice(&p.json()).unwrap();
         assert_eq!(v["spec"]["containers"][0]["image"], "busybox");
         assert_eq!(v["spec"]["restartPolicy"], "Always");
         assert_eq!(s.stats.pods_running.load(Relaxed), 1);
@@ -1731,7 +1995,7 @@ mod tests {
             .block_on(s.delete(POD, "default", "p", Some(5)))
             .unwrap();
         assert_eq!(s.count(POD), 1);
-        let v: Value = serde_json::from_slice(&graceful.json).unwrap();
+        let v: Value = serde_json::from_slice(&graceful.json()).unwrap();
         assert_eq!(v["metadata"]["deletionGracePeriodSeconds"], 5);
         assert!(v["metadata"]["deletionTimestamp"].is_string());
         rt().block_on(s.delete(POD, "default", "p", Some(0)))

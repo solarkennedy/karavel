@@ -150,13 +150,80 @@ fn parse_filter(q: &ListQuery) -> Result<Filter, ApiError> {
 }
 
 /// Request bodies are JSON (kwok) or Kubernetes protobuf (kubelet).
-fn parse_body(headers: &HeaderMap, body: &Bytes) -> Result<Value, ApiError> {
+/// A request body as sent: protobuf stays protobuf until a handler needs
+/// JSON, so Pod and Node creates from kubelet never see JSON.
+enum Payload {
+    Json(Value),
+    Proto {
+        api_version: String,
+        kind: String,
+        raw: Vec<u8>,
+    },
+}
+
+fn parse_payload(headers: &HeaderMap, body: &Bytes) -> Result<Payload, ApiError> {
     if is_protobuf(headers) {
         PROTOBUF_BODIES.fetch_add(1, Relaxed);
-        return crate::proto::decode(body)
-            .map_err(|e| ApiError::bad_request(format!("invalid protobuf body: {e}")));
+        let (api_version, kind, raw) = crate::proto::open_envelope(body)
+            .map_err(|e| ApiError::bad_request(format!("invalid protobuf body: {e}")))?;
+        return Ok(Payload::Proto {
+            api_version,
+            kind,
+            raw,
+        });
     }
-    serde_json::from_slice(body).map_err(|e| ApiError::bad_request(format!("invalid body: {e}")))
+    serde_json::from_slice(body)
+        .map(Payload::Json)
+        .map_err(|e| ApiError::bad_request(format!("invalid body: {e}")))
+}
+
+fn parse_body(headers: &HeaderMap, body: &Bytes) -> Result<Value, ApiError> {
+    match parse_payload(headers, body)? {
+        Payload::Json(v) => Ok(v),
+        Payload::Proto {
+            api_version,
+            kind,
+            raw,
+        } => crate::proto::decode_object(&api_version, &kind, &raw)
+            .map_err(|e| ApiError::bad_request(format!("invalid protobuf body: {e}"))),
+    }
+}
+
+/// Whether the client takes protobuf back (kubelet: `Accept:
+/// application/vnd.kubernetes.protobuf,application/json`).
+fn accepts_proto(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains(crate::proto::CONTENT_TYPE))
+}
+
+/// Protobuf responses served from arena bytes, for the harness.
+pub static PROTOBUF_RESPONSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn proto_response(code: StatusCode, content_type: &'static str, body: Vec<u8>) -> Response<Body> {
+    PROTOBUF_RESPONSES.fetch_add(1, Relaxed);
+    Response::builder()
+        .status(code)
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from(body))
+        .unwrap()
+}
+
+/// One object, in the format the client asked for: the stored protobuf
+/// with the version merged in when it accepts protobuf, else JSON.
+fn respond(headers: &HeaderMap, code: StatusCode, k: usize, obj: &Obj) -> Response<Body> {
+    if accepts_proto(headers) {
+        if let Some(raw) = obj.proto() {
+            let kind = &KINDS[k];
+            return proto_response(
+                code,
+                crate::proto::CONTENT_TYPE,
+                crate::proto::envelope(kind.api_version, kind.kind, &raw),
+            );
+        }
+    }
+    json_response(code, obj.json())
 }
 
 fn is_protobuf(headers: &HeaderMap) -> bool {
@@ -348,31 +415,47 @@ async fn collection(
                     filter,
                     &q,
                     principal(&headers, cert.as_deref()),
+                    accepts_proto(&headers) && k != LEASE,
                 )
             } else {
-                list(&store, k, ns.as_deref(), &filter)
+                list(&store, &headers, k, ns.as_deref(), &filter)
             }
         }
         Method::POST => {
             if !json_content(&headers) {
                 return unsupported_media(&headers);
             }
-            let v = match parse_body(&headers, &body) {
-                Ok(v) => v,
+            let payload = match parse_payload(&headers, &body) {
+                Ok(p) => p,
                 Err(e) => return error(e),
             };
-            match store
-                .create_as(
-                    k,
-                    ns.as_deref().unwrap_or(""),
-                    v,
-                    principal(&headers, cert.as_deref()),
-                )
-                .await
-            {
+            let urlns = ns.as_deref().unwrap_or("");
+            let created = match payload {
+                Payload::Proto { raw, .. } if k == POD || k == NODE => {
+                    store.create_proto(k, urlns, &raw).await
+                }
+                Payload::Proto {
+                    api_version,
+                    kind,
+                    raw,
+                } => match crate::proto::decode_object(&api_version, &kind, &raw) {
+                    Ok(v) => {
+                        store
+                            .create_as(k, urlns, v, principal(&headers, cert.as_deref()))
+                            .await
+                    }
+                    Err(e) => Err(ApiError::bad_request(format!("invalid protobuf body: {e}"))),
+                },
+                Payload::Json(v) => {
+                    store
+                        .create_as(k, urlns, v, principal(&headers, cert.as_deref()))
+                        .await
+                }
+            };
+            match created {
                 Ok(obj) => {
                     note_write(&store, k);
-                    json_response(StatusCode::CREATED, obj.json.clone())
+                    respond(&headers, StatusCode::CREATED, k, &obj)
                 }
                 Err(e) => error(e),
             }
@@ -398,7 +481,7 @@ async fn collection(
                     deleted.push(d);
                 }
             }
-            list_response(k, store.current_rv(), &deleted)
+            list_response(&headers, k, store.current_rv(), &deleted)
         }
         _ => error(ApiError {
             code: 405,
@@ -445,16 +528,33 @@ fn note_write(store: &Store, k: usize) {
     };
 }
 
-fn list(store: &Store, k: usize, ns: Option<&str>, filter: &Filter) -> Response<Body> {
+fn list(
+    store: &Store,
+    headers: &HeaderMap,
+    k: usize,
+    ns: Option<&str>,
+    filter: &Filter,
+) -> Response<Body> {
     store.stats.lists.fetch_add(1, Relaxed);
     let (rv, items) = store.list(k, ns, filter);
-    list_response(k, rv, &items)
+    list_response(headers, k, rv, &items)
 }
 
-fn list_response(k: usize, rv: u64, items: &[Arc<Obj>]) -> Response<Body> {
+fn list_response(headers: &HeaderMap, k: usize, rv: u64, items: &[Arc<Obj>]) -> Response<Body> {
     let kind = &KINDS[k];
-    let mut out =
-        BytesMut::with_capacity(128 + items.iter().map(|o| o.json.len() + 1).sum::<usize>());
+    if accepts_proto(headers) && k != LEASE {
+        let raw = crate::proto::list_message(
+            rv,
+            items.iter().filter_map(|o| o.proto().map(|b| b.to_vec())),
+        );
+        return proto_response(
+            StatusCode::OK,
+            crate::proto::CONTENT_TYPE,
+            crate::proto::envelope(kind.api_version, &format!("{}List", kind.kind), &raw),
+        );
+    }
+    let jsons: Vec<Bytes> = items.iter().map(|o| o.json()).collect();
+    let mut out = BytesMut::with_capacity(128 + jsons.iter().map(|j| j.len() + 1).sum::<usize>());
     out.put_slice(
         format!(
             r#"{{"kind":"{}List","apiVersion":"{}","metadata":{{"resourceVersion":"{}"}},"items":["#,
@@ -462,26 +562,58 @@ fn list_response(k: usize, rv: u64, items: &[Arc<Obj>]) -> Response<Body> {
         )
         .as_bytes(),
     );
-    for (i, o) in items.iter().enumerate() {
+    for (i, j) in jsons.iter().enumerate() {
         if i > 0 {
             out.put_u8(b',');
         }
-        out.put_slice(&o.json);
+        out.put_slice(j);
     }
     out.put_slice(b"]}");
     json_response(StatusCode::OK, out.freeze())
 }
 
 fn encode_event(ty: EventType, obj: &Obj) -> Bytes {
-    let mut b = BytesMut::with_capacity(obj.json.len() + 32);
+    let json = obj.json();
+    let mut b = BytesMut::with_capacity(json.len() + 32);
     b.put_slice(b"{\"type\":\"");
     b.put_slice(ty.as_str().as_bytes());
     b.put_slice(b"\",\"object\":");
-    b.put_slice(&obj.json);
+    b.put_slice(&json);
     b.put_slice(b"}\n");
     b.freeze()
 }
 
+/// One watch event in the stream's framing: a protobuf `WatchEvent` frame
+/// around the enveloped arena bytes, or a JSON line.
+fn encode_frame(proto_stream: bool, k: usize, ty: EventType, obj: &Obj) -> Bytes {
+    if proto_stream {
+        if let Some(raw) = obj.proto() {
+            let kind = &KINDS[k];
+            let env = crate::proto::envelope(kind.api_version, kind.kind, &raw);
+            return Bytes::from(crate::proto::watch_frame(ty.as_str(), &env));
+        }
+    }
+    encode_event(ty, obj)
+}
+
+fn error_frame(proto_stream: bool, code: u16, reason: &str, message: &str) -> Bytes {
+    let body = status_body(code, reason, message);
+    if proto_stream {
+        if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+            if let Ok(raw) = crate::proto::encode("v1", "Status", &v) {
+                let env = crate::proto::envelope("v1", "Status", &raw);
+                return Bytes::from(crate::proto::watch_frame("ERROR", &env));
+            }
+        }
+    }
+    let mut b = BytesMut::new();
+    b.put_slice(b"{\"type\":\"ERROR\",\"object\":");
+    b.put_slice(&body);
+    b.put_slice(b"}\n");
+    b.freeze()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn watch(
     store: Arc<Store>,
     k: usize,
@@ -489,6 +621,7 @@ fn watch(
     filter: Filter,
     q: &ListQuery,
     principal: Option<Arc<str>>,
+    proto_stream: bool,
 ) -> Response<Body> {
     store.stats.watches.fetch_add(1, Relaxed);
     let from_rv: u64 = match q.resource_version.as_deref() {
@@ -517,7 +650,11 @@ fn watch(
     tokio::spawn(async move {
         let mut last_rv = from_rv;
         for ev in replay {
-            if tx.send(Ok(encode_event(ev.ty, &ev.obj))).await.is_err() {
+            if tx
+                .send(Ok(encode_frame(proto_stream, k, ev.ty, &ev.obj)))
+                .await
+                .is_err()
+            {
                 return;
             }
             last_rv = last_rv.max(ev.rv);
@@ -546,18 +683,13 @@ fn watch(
                         {
                             continue;
                         }
-                        if tx.send(Ok(encode_event(ev.ty, &ev.obj))).await.is_err() {
+                        if tx.send(Ok(encode_frame(proto_stream, k, ev.ty, &ev.obj))).await.is_err() {
                             break;
                         }
                         store.stats.watch_events.fetch_add(1, Relaxed);
                     }
                     Err(WatchErr::Lagged) => {
-                        let body = status_body(410, "Expired", "watch fell behind; relist");
-                        let mut b = BytesMut::new();
-                        b.put_slice(b"{\"type\":\"ERROR\",\"object\":");
-                        b.put_slice(&body);
-                        b.put_slice(b"}\n");
-                        let _ = tx.send(Ok(b.freeze())).await;
+                        let _ = tx.send(Ok(error_frame(proto_stream, 410, "Expired", "watch fell behind; relist"))).await;
                         break;
                     }
                     Err(WatchErr::Closed) => break,
@@ -565,9 +697,19 @@ fn watch(
             }
         }
     });
+    if proto_stream {
+        PROTOBUF_RESPONSES.fetch_add(1, Relaxed);
+    }
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/json")
+        .header(
+            header::CONTENT_TYPE,
+            if proto_stream {
+                crate::proto::STREAM_CONTENT_TYPE
+            } else {
+                "application/json"
+            },
+        )
         .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from_stream(
             tokio_stream::wrappers::ReceiverStream::new(body_rx),
@@ -660,7 +802,7 @@ async fn item_or_status(
     let kind = &KINDS[k];
     match method {
         Method::GET => match store.get(k, ns, name) {
-            Some(o) => json_response(StatusCode::OK, o.json.clone()),
+            Some(o) => respond(&headers, StatusCode::OK, k, &o),
             None => error(ApiError::not_found(&format!(
                 "{} \"{}\"",
                 kind.plural, name
@@ -677,7 +819,7 @@ async fn item_or_status(
                     return match r {
                         Ok(o) => {
                             note_write(&store, k);
-                            json_response(StatusCode::OK, o.json.clone())
+                            respond(&headers, StatusCode::OK, k, &o)
                         }
                         Err(e) => error(e),
                     };
@@ -700,7 +842,7 @@ async fn item_or_status(
             {
                 Ok(o) => {
                     note_write(&store, k);
-                    json_response(StatusCode::OK, o.json.clone())
+                    respond(&headers, StatusCode::OK, k, &o)
                 }
                 Err(e) => error(e),
             }
@@ -723,7 +865,7 @@ async fn item_or_status(
                             _ => 0,
                         };
                     }
-                    json_response(StatusCode::OK, o.json.clone())
+                    respond(&headers, StatusCode::OK, k, &o)
                 }
                 Err(e) => error(e),
             }
@@ -733,7 +875,7 @@ async fn item_or_status(
                 .delete(k, ns, name, grace_period(&params_query, &headers, &body))
                 .await
             {
-                Ok(o) => json_response(StatusCode::OK, o.json.clone()),
+                Ok(o) => respond(&headers, StatusCode::OK, k, &o),
                 Err(e) => error(e),
             }
         }

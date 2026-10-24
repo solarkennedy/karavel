@@ -23,7 +23,5 @@ rustls-pemfile = "2"
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem", "x509-parser"] }
 x509-parser = "0.17"
 prost-reflect = "0.16"
-base64 = "0.22"
-
-[dev-dependencies]
 prost = { workspace = true }
+base64 = "0.22"
