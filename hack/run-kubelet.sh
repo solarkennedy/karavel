@@ -30,6 +30,7 @@ cgroupDriver: cgroupfs
 cgroupsPerQOS: false
 enforceNodeAllocatable: []
 failSwapOn: false
+failCgroupV1: false
 staticPodPath: $RUN/static-pods
 nodeLeaseDurationSeconds: 40
 healthzPort: 0

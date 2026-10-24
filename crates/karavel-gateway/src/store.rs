@@ -38,6 +38,8 @@ pub const SERVICEACCOUNT: usize = 8;
 pub const RUNTIMECLASS: usize = 9;
 pub const CSIDRIVER: usize = 10;
 pub const CSINODE: usize = 11;
+pub const PODCERTIFICATEREQUEST: usize = 12;
+pub const RESOURCESLICE: usize = 13;
 
 pub const KINDS: &[KindInfo] = &[
     KindInfo {
@@ -124,6 +126,22 @@ pub const KINDS: &[KindInfo] = &[
         plural: "csinodes",
         namespaced: false,
     },
+    // kubelet >= 1.34 lists and watches these at startup (PodCertificate
+    // informer) and deletes its own by `spec.nodeName` (DRA cleanup).
+    KindInfo {
+        prefix: "/apis/certificates.k8s.io/v1",
+        api_version: "certificates.k8s.io/v1",
+        kind: "PodCertificateRequest",
+        plural: "podcertificaterequests",
+        namespaced: true,
+    },
+    KindInfo {
+        prefix: "/apis/resource.k8s.io/v1",
+        api_version: "resource.k8s.io/v1",
+        kind: "ResourceSlice",
+        plural: "resourceslices",
+        namespaced: false,
+    },
 ];
 
 pub fn find_kind(prefix: &str, plural: &str) -> Option<usize> {
@@ -137,7 +155,7 @@ pub struct Meta {
     pub name: String,
     pub namespace: String,
     pub labels: BTreeMap<String, String>,
-    /// `spec.nodeName` for pods, empty otherwise.
+    /// `spec.nodeName` for pods and resource slices, empty otherwise.
     pub node_name: String,
     /// `spec.clusterIP` for services, empty otherwise.
     pub cluster_ip: String,
@@ -390,7 +408,7 @@ impl Store {
                 }
             }
         }
-        let node_name = if kind.kind == "Pod" {
+        let node_name = if kind.kind == "Pod" || kind.kind == "ResourceSlice" {
             v["spec"]["nodeName"].as_str().unwrap_or("").to_string()
         } else {
             String::new()

@@ -753,7 +753,7 @@ but the same request rate.
 ### Phase 0 status
 
 `crates/karavel-gateway` serves the whitelist from an in-process store,
-with no link to core yet. Stock kwok v0.6.0 runs against it unchanged with
+with no link to core yet. Stock kwok v0.8.0 runs against it unchanged with
 zero unhandled routes, over plain HTTP or node mTLS. The kubelet protocol
 is in place and verified with a kubelet-shaped client-go program
 (`hack/kubeletsim`): node mTLS with the certificate CN as principal,
@@ -763,7 +763,7 @@ responses (kubelet accepts protobuf or JSON), and every kind kubelet
 touches at startup. The Lease PUT fast path and holder-only delivery of
 Lease renewals are implemented. The ServiceAccount token subresource is a
 labelled placeholder until the north-door proxy exists. Stock kubelet
-v1.32.4 runs against it on a fake CRI, locally and from another machine
+v1.37.1 runs against it on a fake CRI, locally and from another machine
 over the LAN: registered, Ready, renewing its Lease, pods bound to
 Running and deleted through the graceful flow, with zero unhandled
 routes; the store applies Pod

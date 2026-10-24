@@ -6,6 +6,10 @@
 //! `kwok-group` label), waits for every node to report Ready, measures the
 //! Lease renewal rate, then binds pods to nodes and measures how fast kwok
 //! reports them Running. See `research/k8s-1m kwok simulator reference.md`.
+//!
+//! Each kwok process gets the stock stages vendored in `kwok-stages/`
+//! (`hack/vendor-kwok-stages.sh`): kwok <= v0.6.0 embedded them as its
+//! defaults, kwok >= v0.7.0 exits without stages on the command line.
 
 use crate::sampler::{Sampler, Summary};
 use karavel_gateway::{
@@ -198,7 +202,17 @@ fn spawn_kwok(
     let log = std::fs::File::create(run_dir.join(format!("kwok-{g}.log"))).expect("log file");
     let err = log.try_clone().unwrap();
     let port = 10247 + g;
+    let stages = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kwok-stages");
     let mut cmd = Command::new(&a.kwok_bin);
+    for f in [
+        "node-initialize.yaml",
+        "node-heartbeat-with-lease.yaml",
+        "pod-ready.yaml",
+        "pod-complete.yaml",
+        "pod-delete.yaml",
+    ] {
+        cmd.arg(format!("--config={}", stages.join(f).display()));
+    }
     cmd.arg(format!("--kubeconfig={}", kubeconfig.display()))
         .arg(format!("--manage-nodes-with-label-selector=kwok-group={g}"))
         .arg("--node-ip=127.0.0.1")

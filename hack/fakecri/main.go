@@ -18,6 +18,9 @@ func main() {
 	endpoint := flag.String("endpoint", "unix:///tmp/karavel-fakecri.sock", "CRI endpoint to serve")
 	flag.Parse()
 	rt := fake.NewFakeRemoteRuntime()
+	// kubelet >= 1.37 refuses to start a container whose image reports no
+	// id or size; the upstream fake's size defaults to zero.
+	rt.ImageService.FakeImageSize = 1 << 20
 	if err := rt.Start(*endpoint); err != nil {
 		fmt.Fprintln(os.Stderr, "start:", err)
 		os.Exit(1)

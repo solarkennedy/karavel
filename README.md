@@ -87,11 +87,12 @@ Toolchain is pinned in `rust-toolchain.toml`; `protoc` must be on `PATH`.
 **Phase 0 in progress.** The scheduler exists and runs upstream
 `scheduler_perf` workloads from upstream's own files
 (`cargo run --release -p karavel-bench -- perf --labels performance`). A
-first cut of `karavel-gateway` serves stock kwok v0.6.0 unchanged over
+first cut of `karavel-gateway` serves stock kwok v0.8.0 unchanged over
 plain HTTP or node mTLS (`cargo run --release -p karavel-bench -- kwok
---nodes 10000 --procs 4 --tls --kwok-bin /path/to/kwok`), and stock
-kubelet v1.32.4 runs pods against it on a fake CRI, locally or from
-another machine (`hack/run-kubelet.sh`, `hack/nas-kubelet.sh`;
+--nodes 10000 --procs 4 --tls --kwok-bin target/tools/kwok`), and stock
+kubelet v1.37.1 runs pods against it on a fake CRI, locally or from
+another machine (`hack/fetch-tools.sh` downloads the pinned kubelet and
+kwok; `hack/run-kubelet.sh`, `hack/nas-kubelet.sh`;
 `hack/kubeletsim` drives it the way kubelet's client does without root). The state machine's first
 increment (arena, left-right index, watch ring, single applier) sustains
 100k updates/s of 10 KB pods with flat memory (`cargo run --release -p

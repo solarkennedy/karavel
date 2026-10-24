@@ -100,7 +100,7 @@ func main() {
 			Capacity:    v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("8Gi"), v1.ResourcePods: resource.MustParse("110")},
 			Allocatable: v1.ResourceList{v1.ResourceCPU: resource.MustParse("3900m"), v1.ResourceMemory: resource.MustParse("7Gi"), v1.ResourcePods: resource.MustParse("110")},
 			Conditions:  []v1.NodeCondition{{Type: v1.NodeReady, Status: v1.ConditionFalse, Reason: "KubeletNotReady", LastHeartbeatTime: now, LastTransitionTime: now}},
-			NodeInfo:    v1.NodeSystemInfo{KubeletVersion: "v1.32.4-sim", OperatingSystem: "linux", Architecture: "amd64"},
+			NodeInfo:    v1.NodeSystemInfo{KubeletVersion: "v1.37.1-sim", OperatingSystem: "linux", Architecture: "amd64"},
 			Images:      []v1.ContainerImage{{Names: []string{"busybox:latest"}, SizeBytes: 1234}},
 		},
 	}

@@ -38,8 +38,8 @@ Sources: `ARCHITECTURE.md` (section numbers below) and `docs/phase0/`.
 
 ## 3. Current gaps in the Phase 0 code
 
-These are unfinished, not decided. The gateway serves stock kwok v0.6.0 and
-stock kubelet v1.32.4 with the following known holes (`phase0/kubelet`,
+These are unfinished, not decided. The gateway serves stock kwok v0.8.0 and
+stock kubelet v1.37.1 with the following known holes (`phase0/kubelet`,
 `phase0/kwok`):
 
 - No durability: the gateway store is in memory. The state machine's

@@ -47,6 +47,8 @@ pub struct ListQuery {
     timeout_seconds: Option<u64>,
     allow_watch_bookmarks: Option<String>,
     send_initial_events: Option<String>,
+    /// deletecollection only.
+    grace_period_seconds: Option<i64>,
 }
 
 pub fn router(store: Arc<Store>) -> Router {
@@ -202,7 +204,7 @@ async fn version() -> Response<Body> {
     json_response(
         StatusCode::OK,
         Bytes::from_static(
-            br#"{"major":"1","minor":"32","gitVersion":"v1.32.0-karavel","platform":"linux/amd64"}"#,
+            br#"{"major":"1","minor":"37","gitVersion":"v1.37.1-karavel","platform":"linux/amd64"}"#,
         ),
     )
 }
@@ -373,6 +375,26 @@ async fn collection(
                 Err(e) => error(e),
             }
         }
+        // deletecollection: what kubelet does for its ResourceSlices at
+        // startup (`spec.nodeName` field selector). Deletes every match
+        // and returns them as a list, as upstream.
+        Method::DELETE => {
+            let filter = match parse_filter(&q) {
+                Ok(f) => f,
+                Err(e) => return error(e),
+            };
+            let grace = q
+                .grace_period_seconds
+                .or_else(|| grace_period("", &headers, &body));
+            let (_, items) = store.list(k, ns.as_deref(), &filter);
+            let mut deleted = Vec::with_capacity(items.len());
+            for o in items {
+                if let Ok(d) = store.delete(k, &o.meta.namespace, &o.meta.name, grace) {
+                    deleted.push(d);
+                }
+            }
+            list_response(k, store.current_rv(), &deleted)
+        }
         _ => error(ApiError {
             code: 405,
             reason: "MethodNotAllowed",
@@ -420,8 +442,12 @@ fn note_write(store: &Store, k: usize) {
 
 fn list(store: &Store, k: usize, ns: Option<&str>, filter: &Filter) -> Response<Body> {
     store.stats.lists.fetch_add(1, Relaxed);
-    let kind = &KINDS[k];
     let (rv, items) = store.list(k, ns, filter);
+    list_response(k, rv, &items)
+}
+
+fn list_response(k: usize, rv: u64, items: &[Arc<Obj>]) -> Response<Body> {
+    let kind = &KINDS[k];
     let mut out =
         BytesMut::with_capacity(128 + items.iter().map(|o| o.json.len() + 1).sum::<usize>());
     out.put_slice(

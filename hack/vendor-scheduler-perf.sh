@@ -2,7 +2,7 @@
 # Vendor upstream scheduler_perf workload configs and templates, verbatim,
 # so karavel-bench runs the same workloads from the same files.
 set -euo pipefail
-SHA="${SCHEDULER_PERF_SHA:-006cdf87faef733ececf14369d5760d5a34ab15d}"
+SHA="${SCHEDULER_PERF_SHA:-f78e722310e50bcaca9276be22276d9e91d91308}"   # kubernetes v1.37.1
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/crates/karavel-bench/scheduler_perf"
 BASE="https://raw.githubusercontent.com/kubernetes/kubernetes/$SHA/test/integration/scheduler_perf"
