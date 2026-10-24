@@ -154,6 +154,7 @@ pub fn run(a: StateArgs) {
         },
         ring_capacity: 1 << 24,
         capacity: a.pods,
+        first_index: 1,
     });
     let tpl = template(a.object_bytes, "node-00000");
     eprintln!("template pod: {} bytes", tpl.bytes.len());

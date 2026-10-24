@@ -58,6 +58,19 @@ pub struct Derived {
 pub const SET_NODE: u8 = 1;
 pub const SET_LABEL: u8 = 2;
 
+/// Kind byte of the reverse table's keys: dense id → entry, so a set
+/// member resolves to an object without a name lookup.
+pub const KIND_REV: u8 = 0xFE;
+
+#[inline]
+fn rev_key(id: u32) -> IKey {
+    IKey {
+        kind: KIND_REV,
+        ns: id,
+        name: 0,
+    }
+}
+
 /// One published snapshot of every index, as of a log index.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Snap {
@@ -65,6 +78,8 @@ pub struct Snap {
     pub primary: u64,
     /// Root of the sets table.
     pub sets: u64,
+    /// Root of the reverse (id → entry) table.
+    pub rev: u64,
     /// Published log index this snapshot reflects.
     pub index: u64,
     /// Objects in the primary map.
@@ -88,8 +103,10 @@ impl From<Full> for CapacityExceeded {
 pub struct Writer {
     pub table: Table,
     pub sets: Sets,
+    pub rev: Table,
     primary: u64,
     sets_root: u64,
+    rev_root: u64,
     len: u64,
     derived: Vec<Derived>,
     published: Arc<Published>,
@@ -102,11 +119,14 @@ impl Writer {
     pub fn new(cow: &mut Cow, capacity: usize) -> (Writer, Arc<Published>) {
         let table = Table::new(capacity);
         let sets = Sets::new(capacity);
+        let rev = Table::new(capacity);
         let primary = table.empty(cow);
         let sets_root = sets.empty(cow);
+        let rev_root = rev.empty(cow);
         let published = Arc::new(ArcSwap::from_pointee(Snap {
             primary,
             sets: sets_root,
+            rev: rev_root,
             index: 0,
             len: 0,
         }));
@@ -114,8 +134,10 @@ impl Writer {
             Writer {
                 table,
                 sets,
+                rev,
                 primary,
                 sets_root,
+                rev_root,
                 len: 0,
                 derived: Vec::new(),
                 published: published.clone(),
@@ -196,6 +218,10 @@ impl Writer {
         let t1 = Instant::now();
         let (root, prev) = self.table.insert(cow, self.primary, key, entry)?;
         self.primary = root;
+        let (root, _) = self
+            .rev
+            .insert(cow, self.rev_root, rev_key(entry.id), entry)?;
+        self.rev_root = root;
         if prev.is_none() {
             self.len += 1;
         }
@@ -208,6 +234,8 @@ impl Writer {
         self.unlink(cow, id);
         let (root, prev) = self.table.remove(cow, self.primary, key);
         self.primary = root;
+        let (root, _) = self.rev.remove(cow, self.rev_root, rev_key(id));
+        self.rev_root = root;
         if prev.is_some() {
             self.len -= 1;
         }
@@ -218,6 +246,7 @@ impl Writer {
         let snap = Snap {
             primary: self.primary,
             sets: self.sets_root,
+            rev: self.rev_root,
             index,
             len: self.len,
         };
@@ -233,6 +262,7 @@ pub struct View<'a> {
     pub arena: &'a ArenaShared,
     pub table: Table,
     pub sets: Sets,
+    pub rev: Table,
     pub snap: Snap,
 }
 
@@ -240,6 +270,12 @@ impl View<'_> {
     #[inline]
     pub fn get(&self, key: IKey) -> Option<Entry> {
         self.table.get(self.arena, self.snap.primary, key)
+    }
+
+    /// The entry a dense id (a set member) currently refers to.
+    #[inline]
+    pub fn by_id(&self, id: u32) -> Option<Entry> {
+        self.rev.get(self.arena, self.snap.rev, rev_key(id))
     }
 
     pub fn set_len(&self, kind: u8, set: u32) -> u64 {
@@ -305,14 +341,16 @@ mod tests {
         let s1 = w.publish(1);
         assert_eq!(**p.load(), s1);
         let a = cow.arena.shared.clone();
-        let (table, sets) = (w.table, w.sets);
+        let (table, sets, rev) = (w.table, w.sets, w.rev);
         let v = |snap: Snap| View {
             arena: &a,
             table,
             sets,
+            rev,
             snap,
         };
         assert_eq!(v(s1).set_members(SET_NODE, 3), vec![0]);
+        assert_eq!(v(s1).by_id(0).unwrap().rv, 1);
 
         cow.batch = 2;
         // Move 1 to another node and relabel; add 2 on the old node.
@@ -352,11 +390,15 @@ mod tests {
         assert_eq!(v(s2).set_members(SET_NODE, 4), vec![0]);
         assert_eq!(v(s2).set_members(SET_LABEL, 7), vec![1]);
         assert_eq!(v(s2).set_members(SET_LABEL, 8), vec![0]);
+        assert_eq!(v(s2).by_id(0).unwrap().rv, 2);
+        assert_eq!(v(s2).by_id(1).unwrap().rv, 3);
+        assert_eq!(v(s1).by_id(1), None);
 
         cow.batch = 3;
         w.remove(&mut cow, key(2), 1);
         let s3 = w.publish(4);
         assert_eq!(v(s3).set_len(SET_NODE, 3), 0);
+        assert_eq!(v(s3).by_id(1), None);
         assert_eq!(v(s2).set_len(SET_NODE, 3), 1);
         assert_eq!(s3.len, 1);
         assert_eq!(w.len(), 1);

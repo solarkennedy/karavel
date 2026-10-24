@@ -43,10 +43,17 @@ These are unfinished, not decided. The gateway serves stock kwok v0.8.0 and
 stock kubelet v1.37.1 with the following known holes (`phase0/kubelet`,
 `phase0/kwok`):
 
-- No durability: the gateway store is in memory. The state machine's
-  RocksDB log is the next increment.
-- The gateway is not yet on the state machine; it keeps its own JSON store.
-- Protobuf is accepted but responses are JSON (client-go accepts both).
+- No durability: the state machine is in memory; a restart loses the
+  cluster and kubelet does not re-register a node the server forgot. The
+  RocksDB log follows the protobuf fast path.
+- Protobuf is accepted but responses are JSON (client-go accepts both), and
+  every request is converted JSON ↔ protobuf dynamically at the arena
+  boundary, 10–20× the cost of static types (`phase0/gateway-state`). Next
+  increment.
+- A watch record whose arena slot was recycled before the cursor read it is
+  skipped; the later record for the key carries the current state. Counted
+  as `watch_skipped`; it is the §1 "status reports are coalesced" stance
+  seen from the watch side.
 - CSR bootstrap, `TokenReview`, `SubjectAccessReview`: not served and not
   yet proxied; the node authorizer is not enforced.
 - ServiceAccount token requests return a placeholder token.

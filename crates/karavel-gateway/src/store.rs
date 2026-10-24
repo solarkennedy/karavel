@@ -1,22 +1,35 @@
-//! Phase 0 object store behind the south door: a per-kind table of
-//! already-encoded JSON objects, one global `resourceVersion` counter, and a
-//! per-table event history so watches can resume from a version.
+//! The gateway's store: an adapter over the state machine (ARCHITECTURE.md
+//! §4, §6b). Every object but Leases lives in the arena as protobuf and
+//! changes only through the single applier: a request becomes an [`Op`],
+//! the applier thread batches whatever is queued, applies, publishes, and
+//! answers each request with its log index, which is the object's
+//! `resourceVersion`. Reads go to the published snapshot through
+//! [`Reader`]; watches are cursors over the ring. Leases are soft state
+//! held here (§4 "Heartbeats are soft state"): a renewal never reaches
+//! the log, and only the holder sees it as a watch event.
 //!
-//! This stands in for the arena and the log. The shape is deliberately the
-//! one §6b describes: a watch is a cursor over events filtered by selector,
-//! delivering the stored bytes to the socket without re-serialization. What
-//! is *not* yet here: the shared-memory ring to core, protobuf, and the
-//! Lease short-circuit into the heartbeat batch.
+//! JSON is the edge format (what the API speaks today); protobuf is the
+//! arena's. [`proto::encode`] and [`proto::decode_object`] convert at the
+//! boundary. Phase 0 cost: one dynamic encode or decode per write and
+//! per read, tens of microseconds for a 10 KB pod. Protobuf responses
+//! (§6b "Upward path") remove the read side.
 
-use crate::selector::{FieldSelector, LabelSelector};
+use crate::proto;
+use crate::selector::{Field, FieldSelector, LabelReq, LabelSelector};
 use bytes::Bytes;
+use karavel_core::state::machine::MachineStats;
+use karavel_core::state::{
+    ApplyError, ArenaOpts, Entry, Key, Machine, MachineOpts, Op, Reader, Record, KIND_NODE,
+    KIND_POD, OP_DELETE, OP_PUT,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Instant, SystemTime};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot, watch};
 
+/// A kind the gateway serves.
 pub struct KindInfo {
     /// URL prefix: `/api/v1` or `/apis/<group>/<version>`.
     pub prefix: &'static str,
@@ -163,15 +176,15 @@ pub struct Meta {
     pub ready: bool,
 }
 
+/// An object as the API returns it: the JSON with `resourceVersion` set.
 #[derive(Debug)]
 pub struct Obj {
     pub rv: u64,
     pub meta: Meta,
     pub json: Bytes,
-    /// When the object was first created in this store (for latency).
     pub created: Instant,
-    /// Principal that last wrote the object (bearer token or cert identity),
-    /// used to deliver Lease renewals only to their holder.
+    /// Leases only: the principal that last renewed, so renewals are
+    /// delivered to their holder alone.
     pub writer: Writer,
 }
 
@@ -244,6 +257,13 @@ impl ApiError {
             message: msg,
         }
     }
+    pub fn internal(msg: String) -> Self {
+        Self {
+            code: 500,
+            reason: "InternalError",
+            message: msg,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -260,58 +280,89 @@ impl Filter {
                 .as_ref()
                 .is_none_or(|f| f.matches(&m.name, &m.namespace, &m.node_name, &m.cluster_ip))
     }
+
+    /// One exact term the indexes can serve: `spec.nodeName=X`,
+    /// `metadata.name=X`, or a `key=value` label.
+    fn exact_field(&self, field: Field) -> Option<&str> {
+        self.fields.as_ref().and_then(|fs| {
+            fs.0.iter()
+                .find(|r| r.field == field && !r.negate && !r.value.is_empty())
+                .map(|r| r.value.as_str())
+        })
+    }
+
+    fn exact_label(&self) -> Option<String> {
+        self.labels.as_ref().and_then(|ls| {
+            ls.0.iter().find_map(|r| match r {
+                LabelReq::Eq(k, v) => Some(format!("{k}={v}")),
+                LabelReq::In(k, vs) if vs.len() == 1 => Some(format!("{k}={}", vs[0])),
+                _ => None,
+            })
+        })
+    }
 }
 
-/// Events kept per table for watch resumption. Beyond this a watch from an
-/// older version gets `410 Gone` and the client relists, as upstream.
+/// Kind byte of an API kind in the machine's keys and slot headers.
+pub fn kind_code(k: usize) -> u8 {
+    match k {
+        POD => KIND_POD,
+        NODE => KIND_NODE,
+        _ => 16 + k as u8,
+    }
+}
+
+pub fn kind_index(code: u8) -> Option<usize> {
+    match code {
+        KIND_POD => Some(POD),
+        KIND_NODE => Some(NODE),
+        c if c >= 16 && ((c - 16) as usize) < KINDS.len() => Some((c - 16) as usize),
+        _ => None,
+    }
+}
+
+/// Lease events kept for watch resumption; older versions get `410 Gone`.
 const HISTORY: usize = 1 << 18;
 
-struct Inner {
+struct LeaseInner {
     objs: HashMap<String, Arc<Obj>>,
-    /// `spec.nodeName` → keys, the index every per-node pod list and watch
-    /// uses (§6b). Empty for kinds without a node name.
-    by_node: HashMap<String, std::collections::HashSet<String>>,
     history: VecDeque<Arc<Event>>,
-    /// Highest rv dropped from `history`; watches from below it are Gone.
     compacted_rv: u64,
 }
 
-impl Inner {
-    fn insert(&mut self, key: String, obj: Arc<Obj>) {
-        if let Some(old) = self.objs.get(&key) {
-            if old.meta.node_name != obj.meta.node_name && !old.meta.node_name.is_empty() {
-                if let Some(set) = self.by_node.get_mut(&old.meta.node_name) {
-                    set.remove(&key);
-                }
-            }
-        }
-        if !obj.meta.node_name.is_empty() {
-            self.by_node
-                .entry(obj.meta.node_name.clone())
-                .or_default()
-                .insert(key.clone());
-        }
-        self.objs.insert(key, obj);
-    }
+/// Leases: gateway soft state, never in the log.
+struct Leases {
+    inner: Mutex<LeaseInner>,
+    tx: broadcast::Sender<Arc<Event>>,
+    rv: AtomicU64,
+}
 
-    fn remove(&mut self, key: &str) -> Option<Arc<Obj>> {
-        let old = self.objs.remove(key)?;
-        if !old.meta.node_name.is_empty() {
-            if let Some(set) = self.by_node.get_mut(&old.meta.node_name) {
-                set.remove(key);
-                if set.is_empty() {
-                    self.by_node.remove(&old.meta.node_name);
-                }
-            }
+pub struct StoreOpts {
+    /// Objects the indexes are sized for.
+    pub capacity: usize,
+    pub arena_chunk_bytes: usize,
+    pub arena_chunks: usize,
+    pub hugepages: bool,
+    pub ring_capacity: usize,
+    /// Most operations the applier takes per batch.
+    pub batch: usize,
+}
+
+impl Default for StoreOpts {
+    fn default() -> Self {
+        Self {
+            capacity: 1 << 20,
+            arena_chunk_bytes: 1 << 28,
+            arena_chunks: 256,
+            hugepages: false,
+            ring_capacity: 1 << 22,
+            batch: 4096,
         }
-        Some(old)
     }
 }
 
-pub struct Table {
-    pub kind: &'static KindInfo,
-    inner: Mutex<Inner>,
-    tx: broadcast::Sender<Arc<Event>>,
+struct Pending {
+    op: Op,
+    reply: oneshot::Sender<Result<u64, ApplyError>>,
 }
 
 #[derive(Default)]
@@ -336,13 +387,27 @@ pub struct Stats {
     pub pod_running_latency_us: Mutex<Vec<u32>>,
     /// Microseconds from node creation to `Ready`.
     pub node_ready_latency_us: Mutex<Vec<u32>>,
+    /// Watch records skipped because their slot was recycled before the
+    /// cursor reached them (the later record carries the current state).
+    pub watch_skipped: AtomicU64,
 }
 
 pub struct Store {
-    rv: AtomicU64,
+    reader: Reader,
+    tx: mpsc::Sender<Pending>,
+    applied: watch::Receiver<u64>,
+    leases: Leases,
     uid: AtomicU64,
-    tables: Vec<Table>,
+    /// Objects per kind, maintained by the proposers from apply results.
+    counts: Vec<AtomicU64>,
+    /// Nodes and pods created here and not yet Ready / Running, for the
+    /// latency samples.
+    pending_ready: Mutex<HashMap<String, Instant>>,
+    /// Decoded objects by (offset, seq), shared by watch cursors so a
+    /// record is decoded once however many watchers see it.
+    decoded: Mutex<HashMap<(u64, u64), Arc<Obj>>>,
     pub stats: Stats,
+    pub machine_stats: Arc<MachineStats>,
 }
 
 impl Default for Store {
@@ -351,50 +416,112 @@ impl Default for Store {
     }
 }
 
+/// The applier thread: drains the queue into batches and applies them.
+fn applier(mut m: Machine, rx: mpsc::Receiver<Pending>, applied: watch::Sender<u64>, batch: usize) {
+    let mut ops = Vec::with_capacity(batch);
+    let mut replies = Vec::with_capacity(batch);
+    while let Ok(p) = rx.recv() {
+        ops.push(p.op);
+        replies.push(p.reply);
+        while ops.len() < batch {
+            match rx.try_recv() {
+                Ok(p) => {
+                    ops.push(p.op);
+                    replies.push(p.reply);
+                }
+                Err(_) => break,
+            }
+        }
+        let results = m.apply(&ops);
+        for (r, reply) in results.into_iter().zip(replies.drain(..)) {
+            let _ = reply.send(r);
+        }
+        applied.send_replace(m.applied_index());
+        ops.clear();
+    }
+}
+
 impl Store {
     pub fn new() -> Self {
-        let tables = KINDS
-            .iter()
-            .map(|k| Table {
-                kind: k,
-                inner: Mutex::new(Inner {
+        Self::with_opts(StoreOpts::default())
+    }
+
+    pub fn with_opts(o: StoreOpts) -> Self {
+        // Until the log is durable, start above any version a previous
+        // instance handed out (§4 note in `MachineOpts::first_index`).
+        let first_index = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(1);
+        let (machine, reader) = Machine::new(MachineOpts {
+            arena: ArenaOpts {
+                chunk_size: o.arena_chunk_bytes,
+                max_chunks: o.arena_chunks,
+                hugepages: o.hugepages,
+            },
+            ring_capacity: o.ring_capacity,
+            capacity: o.capacity,
+            first_index,
+        });
+        let machine_stats = reader.stats.clone();
+        let (tx, rx) = mpsc::channel();
+        let (applied_tx, applied) = watch::channel(reader.index());
+        std::thread::Builder::new()
+            .name("applier".into())
+            .spawn(move || applier(machine, rx, applied_tx, o.batch.max(1)))
+            .expect("applier thread");
+        Store {
+            reader,
+            tx,
+            applied,
+            leases: Leases {
+                inner: Mutex::new(LeaseInner {
                     objs: HashMap::new(),
-                    by_node: HashMap::new(),
                     history: VecDeque::new(),
                     compacted_rv: 0,
                 }),
                 tx: broadcast::channel(1 << 16).0,
-            })
-            .collect();
-        Store {
-            // Start above any version a previous in-memory instance handed
-            // out, so a client watching from its last version after a
-            // gateway restart sees new events rather than a silent gap.
-            rv: AtomicU64::new(
-                SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(1),
-            ),
+                rv: AtomicU64::new(first_index),
+            },
             uid: AtomicU64::new(1),
-            tables,
+            counts: KINDS.iter().map(|_| AtomicU64::new(0)).collect(),
+            pending_ready: Mutex::new(HashMap::new()),
+            decoded: Mutex::new(HashMap::new()),
             stats: Stats::default(),
+            machine_stats,
         }
     }
 
-    pub fn table(&self, k: usize) -> &Table {
-        &self.tables[k]
+    pub fn reader(&self) -> &Reader {
+        &self.reader
     }
 
+    /// The published log index: the version a list is consistent with.
     pub fn current_rv(&self) -> u64 {
-        self.rv.load(Relaxed)
+        self.reader.index()
     }
 
-    fn key(kind: &KindInfo, ns: &str, name: &str) -> String {
-        if kind.namespaced {
-            format!("{ns}/{name}")
+    pub fn count(&self, k: usize) -> usize {
+        if k == LEASE {
+            return self.leases.inner.lock().unwrap().objs.len();
+        }
+        self.counts[k].load(Relaxed) as usize
+    }
+
+    fn key(k: usize, ns: &str, name: &str) -> Key {
+        let kind = &KINDS[k];
+        Key {
+            kind: kind_code(k),
+            ns: Arc::from(if kind.namespaced { ns } else { "" }),
+            name: Arc::from(name),
+        }
+    }
+
+    fn skey(k: usize, ns: &str, name: &str) -> String {
+        if KINDS[k].namespaced {
+            format!("{k}/{ns}/{name}")
         } else {
-            name.to_string()
+            format!("{k}/{name}")
         }
     }
 
@@ -436,13 +563,8 @@ impl Store {
         }
     }
 
-    fn encode(
-        kind: &KindInfo,
-        mut v: Value,
-        rv: u64,
-        created: Instant,
-        writer: Writer,
-    ) -> Arc<Obj> {
+    /// The API form of an object: JSON with the version spliced in.
+    fn encode_obj(kind: &KindInfo, mut v: Value, rv: u64, writer: Writer) -> Arc<Obj> {
         v["metadata"]["resourceVersion"] = Value::String(rv.to_string());
         let meta = Self::extract_meta(kind, &v);
         let json = Bytes::from(serde_json::to_vec(&v).expect("json encode"));
@@ -450,58 +572,89 @@ impl Store {
             rv,
             meta,
             json,
-            created,
+            created: Instant::now(),
             writer,
         })
     }
 
-    fn publish(&self, t: &Table, inner: &mut Inner, ty: EventType, obj: Arc<Obj>) {
-        let ev = Arc::new(Event {
-            rv: obj.rv,
-            ty,
-            obj,
-        });
-        if inner.history.len() >= HISTORY {
-            if let Some(old) = inner.history.pop_front() {
-                inner.compacted_rv = old.rv;
-            }
-        }
-        inner.history.push_back(ev.clone());
-        let _ = t.tx.send(ev);
+    fn to_bytes(kind: &KindInfo, v: &Value) -> Result<Bytes, ApiError> {
+        proto::encode(kind.api_version, kind.kind, v)
+            .map(Bytes::from)
+            .map_err(|e| ApiError::bad_request(format!("encode {}: {e}", kind.kind)))
     }
 
-    fn on_replace(&self, k: usize, old: Option<&Arc<Obj>>, new: &Arc<Obj>) {
-        let was_ready = old.is_some_and(|o| o.meta.ready);
-        if !was_ready && new.meta.ready {
-            let us = new.created.elapsed().as_micros().min(u32::MAX as u128) as u32;
-            match k {
-                NODE => {
-                    self.stats.nodes_ready.fetch_add(1, Relaxed);
-                    self.stats.node_ready_latency_us.lock().unwrap().push(us);
-                }
-                POD => {
-                    self.stats.pods_running.fetch_add(1, Relaxed);
-                    self.stats.pod_running_latency_us.lock().unwrap().push(us);
-                }
-                _ => {}
+    fn from_bytes(k: usize, bytes: &[u8], rv: u64) -> Result<Arc<Obj>, ApiError> {
+        let kind = &KINDS[k];
+        let v = proto::decode_object(kind.api_version, kind.kind, bytes)
+            .map_err(|e| ApiError::internal(format!("decode {}: {e}", kind.kind)))?;
+        Ok(Self::encode_obj(kind, v, rv, None))
+    }
+
+    fn api_err(kind: &KindInfo, name: &str, e: ApplyError) -> ApiError {
+        match e {
+            ApplyError::Conflict { .. } => ApiError::conflict(format!(
+                "Operation cannot be fulfilled on {} \"{}\": the object has been modified; please apply your changes to the latest version and try again",
+                kind.plural, name
+            )),
+            ApplyError::NotFound => ApiError::not_found(&format!("{} \"{}\"", kind.plural, name)),
+            ApplyError::AlreadyExists { .. } => {
+                ApiError::already_exists(&format!("{} \"{}\"", kind.plural, name))
             }
+            ApplyError::Decode(e) => ApiError::bad_request(format!("{}: {e}", kind.kind)),
+            ApplyError::CapacityExceeded => ApiError::internal("store capacity exceeded".into()),
         }
     }
 
-    /// Create. `ns` is the URL namespace (ignored for cluster-scoped kinds).
-    pub fn create(&self, k: usize, ns: &str, v: Value) -> Result<Arc<Obj>, ApiError> {
-        self.create_as(k, ns, v, None)
+    async fn submit(&self, op: Op) -> Result<u64, ApplyError> {
+        let (reply, rx) = oneshot::channel();
+        if self.tx.send(Pending { op, reply }).is_err() {
+            return Err(ApplyError::Decode("applier stopped"));
+        }
+        rx.await
+            .unwrap_or(Err(ApplyError::Decode("applier stopped")))
     }
 
-    pub fn create_as(
-        &self,
-        k: usize,
-        ns: &str,
-        mut v: Value,
-        writer: Writer,
-    ) -> Result<Arc<Obj>, ApiError> {
-        let t = &self.tables[k];
-        let kind = t.kind;
+    /// For callers outside the runtime (harnesses writing directly).
+    fn submit_blocking(&self, op: Op) -> Result<u64, ApplyError> {
+        let (reply, rx) = oneshot::channel();
+        if self.tx.send(Pending { op, reply }).is_err() {
+            return Err(ApplyError::Decode("applier stopped"));
+        }
+        rx.blocking_recv()
+            .unwrap_or(Err(ApplyError::Decode("applier stopped")))
+    }
+
+    fn on_write(&self, k: usize, skey: &str, obj: &Obj, created: bool) {
+        if k != NODE && k != POD {
+            return;
+        }
+        if obj.meta.ready {
+            let t0 = self.pending_ready.lock().unwrap().remove(skey);
+            if let Some(t0) = t0 {
+                let us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                match k {
+                    NODE => {
+                        self.stats.nodes_ready.fetch_add(1, Relaxed);
+                        self.stats.node_ready_latency_us.lock().unwrap().push(us);
+                    }
+                    _ => {
+                        self.stats.pods_running.fetch_add(1, Relaxed);
+                        self.stats.pod_running_latency_us.lock().unwrap().push(us);
+                    }
+                }
+            }
+        } else if created {
+            self.pending_ready
+                .lock()
+                .unwrap()
+                .insert(skey.to_string(), Instant::now());
+        }
+    }
+
+    /// Fill in what the apiserver sets on create: type, name from
+    /// `generateName`, namespace from the URL, defaults, uid, timestamp.
+    fn prepare_create(&self, k: usize, ns: &str, mut v: Value) -> Result<(Key, Value), ApiError> {
+        let kind = &KINDS[k];
         v["kind"] = Value::String(kind.kind.to_string());
         v["apiVersion"] = Value::String(kind.api_version.to_string());
         if !v["metadata"].is_object() {
@@ -525,6 +678,8 @@ impl Store {
             }
             let ns = if ns.is_empty() { got } else { ns };
             v["metadata"]["namespace"] = Value::String(ns.to_string());
+        } else {
+            v["metadata"].as_object_mut().unwrap().remove("namespace");
         }
         let ns = v["metadata"]["namespace"]
             .as_str()
@@ -536,77 +691,711 @@ impl Store {
         let uid = self.uid.fetch_add(1, Relaxed);
         v["metadata"]["uid"] = Value::String(format!("00000000-0000-4000-8000-{uid:012x}"));
         v["metadata"]["creationTimestamp"] = Value::String(rfc3339_now());
-        let key = Self::key(kind, &ns, &name);
-        let mut inner = t.inner.lock().unwrap();
-        if inner.objs.contains_key(&key) {
-            return Err(ApiError::already_exists(&format!(
-                "{} \"{}\"",
-                kind.plural, name
-            )));
+        Ok((Self::key(k, &ns, &name), v))
+    }
+
+    fn finish_create(&self, k: usize, key: &Key, v: Value, rv: u64) -> Arc<Obj> {
+        self.counts[k].fetch_add(1, Relaxed);
+        let obj = Self::encode_obj(&KINDS[k], v, rv, None);
+        self.on_write(k, &Self::skey(k, &key.ns, &key.name), &obj, true);
+        obj
+    }
+
+    /// Create. `ns` is the URL namespace (ignored for cluster-scoped kinds).
+    pub async fn create_as(
+        &self,
+        k: usize,
+        ns: &str,
+        v: Value,
+        writer: Writer,
+    ) -> Result<Arc<Obj>, ApiError> {
+        if k == LEASE {
+            return self.lease_create(ns, v, writer);
         }
-        let rv = self.rv.fetch_add(1, Relaxed) + 1;
-        let obj = Self::encode(kind, v, rv, Instant::now(), writer);
-        inner.insert(key, obj.clone());
-        self.on_replace(k, None, &obj);
-        self.publish(t, &mut inner, EventType::Added, obj.clone());
-        Ok(obj)
+        let (key, v) = self.prepare_create(k, ns, v)?;
+        let bytes = Self::to_bytes(&KINDS[k], &v)?;
+        let op = Op::Put {
+            key: key.clone(),
+            expected_rv: Some(0),
+            bytes,
+        };
+        match self.submit(op).await {
+            Ok(rv) => Ok(self.finish_create(k, &key, v, rv)),
+            Err(e) => Err(Self::api_err(&KINDS[k], &key.name, e)),
+        }
+    }
+
+    /// Blocking create for harnesses outside the runtime.
+    pub fn create(&self, k: usize, ns: &str, v: Value) -> Result<Arc<Obj>, ApiError> {
+        if k == LEASE {
+            return self.lease_create(ns, v, None);
+        }
+        let (key, v) = self.prepare_create(k, ns, v)?;
+        let bytes = Self::to_bytes(&KINDS[k], &v)?;
+        let op = Op::Put {
+            key: key.clone(),
+            expected_rv: Some(0),
+            bytes,
+        };
+        match self.submit_blocking(op) {
+            Ok(rv) => Ok(self.finish_create(k, &key, v, rv)),
+            Err(e) => Err(Self::api_err(&KINDS[k], &key.name, e)),
+        }
+    }
+
+    /// Blocking bulk create: every item is queued before the first reply
+    /// is awaited, so the applier takes them in a few batches.
+    pub fn create_many(
+        &self,
+        k: usize,
+        ns: &str,
+        items: Vec<Value>,
+    ) -> Vec<Result<Arc<Obj>, ApiError>> {
+        assert!(k != LEASE, "bulk lease create");
+        enum Q {
+            Sent(Key, Value, oneshot::Receiver<Result<u64, ApplyError>>),
+            Failed(ApiError),
+        }
+        // Encode everything first, then queue everything: the applier
+        // drains what is queued when it wakes, so sending as each item is
+        // encoded would hand it one op at a time.
+        let prepared: Vec<Result<(Key, Value, Bytes), ApiError>> = items
+            .into_iter()
+            .map(|v| {
+                let (key, v) = self.prepare_create(k, ns, v)?;
+                let bytes = Self::to_bytes(&KINDS[k], &v)?;
+                Ok((key, v, bytes))
+            })
+            .collect();
+        let mut queued = Vec::with_capacity(prepared.len());
+        for p in prepared {
+            let q = match p {
+                Err(e) => Q::Failed(e),
+                Ok((key, v, bytes)) => {
+                    let (reply, rx) = oneshot::channel();
+                    let op = Op::Put {
+                        key: key.clone(),
+                        expected_rv: Some(0),
+                        bytes,
+                    };
+                    if self.tx.send(Pending { op, reply }).is_err() {
+                        Q::Failed(ApiError::internal("applier stopped".into()))
+                    } else {
+                        Q::Sent(key, v, rx)
+                    }
+                }
+            };
+            queued.push(q);
+        }
+        queued
+            .into_iter()
+            .map(|q| match q {
+                Q::Failed(e) => Err(e),
+                Q::Sent(key, v, rx) => match rx
+                    .blocking_recv()
+                    .unwrap_or(Err(ApplyError::Decode("applier stopped")))
+                {
+                    Ok(rv) => Ok(self.finish_create(k, &key, v, rv)),
+                    Err(e) => Err(Self::api_err(&KINDS[k], &key.name, e)),
+                },
+            })
+            .collect()
     }
 
     pub fn get(&self, k: usize, ns: &str, name: &str) -> Option<Arc<Obj>> {
-        let t = &self.tables[k];
-        let key = Self::key(t.kind, ns, name);
-        t.inner.lock().unwrap().objs.get(&key).cloned()
+        if k == LEASE {
+            return self.lease_get(ns, name);
+        }
+        let key = Self::key(k, ns, name);
+        let (bytes, rv) = {
+            let _g = self.reader.pin();
+            let e = self.reader.entry(&key)?;
+            (self.reader.copy(&e)?, e.rv)
+        };
+        Self::from_bytes(k, &bytes, rv).ok()
     }
 
-    /// List. Returns the store version the list is consistent with.
+    /// List. Returns the version the list is consistent with. Exact
+    /// terms go through the indexes: `spec.nodeName=X` (node set),
+    /// `key=value` (label set), `metadata.name=X` (one lookup).
     pub fn list(&self, k: usize, ns: Option<&str>, f: &Filter) -> (u64, Vec<Arc<Obj>>) {
-        use crate::selector::Field;
-        let t = &self.tables[k];
-        let inner = t.inner.lock().unwrap();
-        let rv = self.current_rv();
-        let keep = |o: &&Arc<Obj>| ns.is_none_or(|n| o.meta.namespace == n) && f.matches(&o.meta);
-        // Exact field terms narrow the scan: `spec.nodeName=X` through the
-        // node index, `metadata.name=X` to one key when the namespace is known.
-        let exact = |field: Field| {
-            f.fields.as_ref().and_then(|fs| {
-                fs.0.iter()
-                    .find(|r| r.field == field && !r.negate && !r.value.is_empty())
-                    .map(|r| r.value.as_str())
-            })
-        };
-        let items: Vec<Arc<Obj>> = if let Some(node) = exact(Field::NodeName) {
-            inner
-                .by_node
-                .get(node)
-                .map(|keys| {
-                    keys.iter()
-                        .filter_map(|k| inner.objs.get(k))
-                        .filter(keep)
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else if let Some(name) = exact(Field::Name).filter(|_| !t.kind.namespaced || ns.is_some())
-        {
-            inner
-                .objs
-                .get(&Self::key(t.kind, ns.unwrap_or(""), name))
-                .filter(keep)
-                .cloned()
+        if k == LEASE {
+            return self.lease_list(ns, f);
+        }
+        let kind = &KINDS[k];
+        let code = kind_code(k);
+        let by_name = f
+            .exact_field(Field::Name)
+            .filter(|_| !kind.namespaced || ns.is_some());
+        let (rv, raw) = {
+            let _g = self.reader.pin();
+            let rv = self.reader.index();
+            let mut entries: Vec<Entry> = Vec::new();
+            if let Some(node) = f.exact_field(Field::NodeName) {
+                for id in self.reader.pods_on_node(node) {
+                    entries.extend(self.reader.by_id(id));
+                }
+            } else if let Some(name) = by_name {
+                entries.extend(self.reader.entry(&Self::key(k, ns.unwrap_or(""), name)));
+            } else if let Some(kv) = f.exact_label() {
+                for id in self.reader.ids_with_label(&kv) {
+                    entries.extend(self.reader.by_id(id));
+                }
+            } else {
+                self.reader.scan_entries(|ik, e| {
+                    if ik.kind == code {
+                        entries.push(e);
+                    }
+                });
+            }
+            let raw: Vec<(Bytes, u64)> = entries
                 .into_iter()
-                .collect()
-        } else {
-            inner.objs.values().filter(keep).cloned().collect()
+                .filter(|e| self.reader.kind_of(e) == code)
+                .filter_map(|e| self.reader.copy(&e).map(|b| (b, e.rv)))
+                .collect();
+            (rv, raw)
         };
+        let items = raw
+            .into_iter()
+            .filter_map(|(b, rv)| Self::from_bytes(k, &b, rv).ok())
+            .filter(|o| ns.is_none_or(|n| o.meta.namespace == n) && f.matches(&o.meta))
+            .collect();
         (rv, items)
     }
 
-    pub fn count(&self, k: usize) -> usize {
-        self.tables[k].inner.lock().unwrap().objs.len()
+    /// Read-modify-write with the applier's version check. `sent_rv` is a
+    /// version the client pinned (a PUT or patch carrying
+    /// `resourceVersion`): a mismatch is the client's conflict. Without
+    /// one, a race with another writer is retried on the new state, as
+    /// the apiserver retries patches.
+    async fn modify(
+        &self,
+        k: usize,
+        ns: &str,
+        name: &str,
+        sent_rv: Option<u64>,
+        f: impl Fn(Value) -> Result<Value, ApiError>,
+    ) -> Result<Arc<Obj>, ApiError> {
+        let kind = &KINDS[k];
+        let key = Self::key(k, ns, name);
+        let skey = Self::skey(k, ns, name);
+        let mut attempt = 0;
+        loop {
+            let old = self
+                .get(k, ns, name)
+                .ok_or_else(|| ApiError::not_found(&format!("{} \"{}\"", kind.plural, name)))?;
+            if let Some(rv) = sent_rv {
+                if rv != old.rv {
+                    self.stats.conflicts.fetch_add(1, Relaxed);
+                    return Err(Self::api_err(
+                        kind,
+                        name,
+                        ApplyError::Conflict { current: old.rv },
+                    ));
+                }
+            }
+            let current: Value = serde_json::from_slice(&old.json).expect("stored json");
+            let next = f(current)?;
+            let bytes = Self::to_bytes(kind, &next)?;
+            let op = Op::Put {
+                key: key.clone(),
+                expected_rv: Some(old.rv),
+                bytes,
+            };
+            match self.submit(op).await {
+                Ok(rv) => {
+                    let obj = Self::encode_obj(kind, next, rv, None);
+                    self.on_write(k, &skey, &obj, false);
+                    return Ok(obj);
+                }
+                Err(ApplyError::Conflict { .. }) if sent_rv.is_none() && attempt < 8 => {
+                    attempt += 1;
+                    self.stats.conflicts.fetch_add(1, Relaxed);
+                }
+                Err(e) => return Err(Self::api_err(kind, name, e)),
+            }
+        }
     }
 
-    fn decode(obj: &Obj) -> Value {
-        serde_json::from_slice(&obj.json).expect("stored json decodes")
+    fn sent_rv(v: &Value) -> Result<Option<u64>, ApiError> {
+        match v["metadata"]["resourceVersion"].as_str() {
+            None | Some("") => Ok(None),
+            Some(s) => s
+                .parse()
+                .map(Some)
+                .map_err(|_| ApiError::bad_request(format!("invalid resourceVersion {s:?}"))),
+        }
+    }
+
+    /// What a replace keeps from the stored object: `status` (unless this
+    /// is the status subresource, which replaces only that), uid and
+    /// creation timestamp, as the apiserver's update strategies do.
+    fn merge_update(kind: &KindInfo, mut current: Value, body: &Value, status_only: bool) -> Value {
+        if status_only {
+            current["status"] = body["status"].clone();
+            return current;
+        }
+        let status = current["status"].take();
+        let uid = current["metadata"]["uid"].take();
+        let ts = current["metadata"]["creationTimestamp"].take();
+        let mut next = body.clone();
+        next["kind"] = Value::String(kind.kind.to_string());
+        next["apiVersion"] = Value::String(kind.api_version.to_string());
+        if !status.is_null() {
+            next["status"] = status;
+        }
+        next["metadata"]["uid"] = uid;
+        next["metadata"]["creationTimestamp"] = ts;
+        next
+    }
+
+    /// Replace (PUT).
+    pub async fn update_as(
+        &self,
+        k: usize,
+        ns: &str,
+        name: &str,
+        body: Value,
+        status_only: bool,
+        writer: Writer,
+    ) -> Result<Arc<Obj>, ApiError> {
+        if k == LEASE {
+            return self.lease_update(ns, name, body, status_only, writer);
+        }
+        let kind = &KINDS[k];
+        let sent = Self::sent_rv(&body)?;
+        self.modify(k, ns, name, sent, |cur| {
+            Ok(Self::merge_update(kind, cur, &body, status_only))
+        })
+        .await
+    }
+
+    /// Blocking replace for harnesses outside the runtime. Leases only:
+    /// the one kind a harness writes directly (`karavel-bench leaseflood`).
+    pub fn update(
+        &self,
+        k: usize,
+        ns: &str,
+        name: &str,
+        body: Value,
+        status_only: bool,
+    ) -> Result<Arc<Obj>, ApiError> {
+        assert_eq!(k, LEASE, "blocking update is for leases");
+        self.lease_update(ns, name, body, status_only, None)
+    }
+
+    /// Patch. `content_type` selects JSON merge patch (RFC 7386), JSON
+    /// patch (RFC 6902), or strategic merge patch (`smp.rs`, what kubelet
+    /// sends).
+    pub async fn patch(
+        &self,
+        k: usize,
+        ns: &str,
+        name: &str,
+        content_type: &str,
+        patch: &[u8],
+        status_only: bool,
+    ) -> Result<Arc<Obj>, ApiError> {
+        let kind = &KINDS[k];
+        let patch: Value = serde_json::from_slice(patch)
+            .map_err(|e| ApiError::bad_request(format!("invalid patch: {e}")))?;
+        let json_patch = content_type == "application/json-patch+json";
+        let sent = if json_patch {
+            None
+        } else {
+            Self::sent_rv(&patch)?
+        };
+        if k == LEASE {
+            return self.lease_patch(ns, name, content_type, &patch, status_only, sent);
+        }
+        self.modify(k, ns, name, sent, |cur| {
+            Self::apply_patch(kind, cur, content_type, &patch, status_only)
+        })
+        .await
+    }
+
+    fn apply_patch(
+        kind: &KindInfo,
+        original: Value,
+        content_type: &str,
+        patch: &Value,
+        status_only: bool,
+    ) -> Result<Value, ApiError> {
+        let mut current = original.clone();
+        let saved_status = current["status"].clone();
+        let saved_meta = (
+            current["metadata"]["uid"].clone(),
+            current["metadata"]["creationTimestamp"].clone(),
+        );
+        match content_type {
+            "application/json-patch+json" => {
+                let p: json_patch::Patch = serde_json::from_value(patch.clone())
+                    .map_err(|e| ApiError::bad_request(format!("invalid json patch: {e}")))?;
+                json_patch::patch(&mut current, &p)
+                    .map_err(|e| ApiError::bad_request(format!("json patch failed: {e}")))?;
+            }
+            ct if ct.starts_with("application/strategic-merge-patch+json") => {
+                crate::smp::apply(kind.kind, &mut current, patch)
+                    .map_err(|e| ApiError::bad_request(format!("strategic merge patch: {e}")))?;
+            }
+            _ => json_patch::merge(&mut current, patch),
+        }
+        if status_only {
+            let new_status = current["status"].take();
+            current = original;
+            current["status"] = new_status;
+        } else if !saved_status.is_null() {
+            current["status"] = saved_status;
+        }
+        current["metadata"]["uid"] = saved_meta.0;
+        current["metadata"]["creationTimestamp"] = saved_meta.1;
+        current["kind"] = Value::String(kind.kind.to_string());
+        current["apiVersion"] = Value::String(kind.api_version.to_string());
+        Ok(current)
+    }
+
+    /// Delete. A pod bound to a node with a grace period is deleted the
+    /// way the apiserver does it: `deletionTimestamp` and
+    /// `deletionGracePeriodSeconds` are set and a MODIFIED event goes
+    /// out; the kubelet stops the containers and deletes again with grace
+    /// 0, which removes it. `grace` is the request's `gracePeriodSeconds`
+    /// (None = the pod's `terminationGracePeriodSeconds`).
+    pub async fn delete(
+        &self,
+        k: usize,
+        ns: &str,
+        name: &str,
+        grace: Option<i64>,
+    ) -> Result<Arc<Obj>, ApiError> {
+        if k == LEASE {
+            return self.lease_delete(ns, name);
+        }
+        let kind = &KINDS[k];
+        if k == POD && grace != Some(0) {
+            let old = self
+                .get(k, ns, name)
+                .ok_or_else(|| ApiError::not_found(&format!("pods \"{name}\"")))?;
+            if !old.meta.node_name.is_empty() {
+                return self
+                    .modify(k, ns, name, None, |mut v| {
+                        let period = grace
+                            .or_else(|| v["spec"]["terminationGracePeriodSeconds"].as_i64())
+                            .unwrap_or(30);
+                        if v["metadata"]["deletionTimestamp"].is_null() {
+                            let now = SystemTime::now()
+                                .duration_since(SystemTime::UNIX_EPOCH)
+                                .map(|d| d.as_secs() as i64)
+                                .unwrap_or(0);
+                            v["metadata"]["deletionTimestamp"] =
+                                Value::String(proto::rfc3339(now + period, 0, 0));
+                        }
+                        v["metadata"]["deletionGracePeriodSeconds"] = Value::from(period);
+                        Ok(v)
+                    })
+                    .await;
+            }
+        }
+        let key = Self::key(k, ns, name);
+        let mut attempt = 0;
+        loop {
+            let old = self
+                .get(k, ns, name)
+                .ok_or_else(|| ApiError::not_found(&format!("{} \"{}\"", kind.plural, name)))?;
+            let op = Op::Delete {
+                key: key.clone(),
+                expected_rv: Some(old.rv),
+            };
+            match self.submit(op).await {
+                Ok(rv) => {
+                    self.counts[k].fetch_sub(1, Relaxed);
+                    self.pending_ready
+                        .lock()
+                        .unwrap()
+                        .remove(&Self::skey(k, ns, name));
+                    return Ok(Arc::new(Obj {
+                        rv,
+                        meta: old.meta.clone(),
+                        json: old.json.clone(),
+                        created: old.created,
+                        writer: None,
+                    }));
+                }
+                Err(ApplyError::Conflict { .. }) if attempt < 8 => attempt += 1,
+                Err(e) => return Err(Self::api_err(kind, name, e)),
+            }
+        }
+    }
+
+    /// Subscribe. `from_rv == 0` means "from now, after synthesizing
+    /// ADDED for everything that exists", the apiserver behaviour for an
+    /// unversioned watch; the list and the cursor start share one
+    /// snapshot index so no event is missed or duplicated. Otherwise the
+    /// cursor starts after `from_rv`, or `410 Gone` if the ring no longer
+    /// holds it.
+    pub fn watch(
+        self: &Arc<Self>,
+        k: usize,
+        ns: Option<&str>,
+        f: &Filter,
+        from_rv: u64,
+    ) -> Result<(Vec<Arc<Event>>, WatchRx), ApiError> {
+        if k == LEASE {
+            let (replay, rx) = self.lease_watch(ns, f, from_rv)?;
+            return Ok((replay, WatchRx::Lease(rx)));
+        }
+        let (replay, after) = if from_rv == 0 {
+            let (rv, items) = self.list(k, ns, f);
+            let replay = items
+                .into_iter()
+                .map(|o| {
+                    Arc::new(Event {
+                        rv: o.rv,
+                        ty: EventType::Added,
+                        obj: o,
+                    })
+                })
+                .collect();
+            (replay, rv)
+        } else {
+            let mut none = Vec::new();
+            if let Err(oldest) = self.reader.records_after(from_rv, 0, &mut none) {
+                return Err(ApiError::gone(format!(
+                    "too old resource version: {from_rv} ({oldest})"
+                )));
+            }
+            (Vec::new(), from_rv)
+        };
+        Ok((
+            replay,
+            WatchRx::Ring(Cursor {
+                store: self.clone(),
+                k,
+                code: kind_code(k),
+                ns: ns.map(String::from),
+                filter: f.clone(),
+                after,
+                buf: VecDeque::new(),
+                recs: Vec::new(),
+                applied: self.applied.clone(),
+            }),
+        ))
+    }
+
+    /// The event a ring record describes, decoded once per (offset, seq)
+    /// for every cursor. `None` when the slot was recycled before this
+    /// cursor got to it: a later record for the key holds the current
+    /// state (ARCHITECTURE.md §4 "Watch ring").
+    fn event_for(&self, k: usize, rec: &Record) -> Option<Arc<Event>> {
+        match rec.op {
+            OP_PUT => {
+                let ty = if rec.prev_rv == 0 {
+                    EventType::Added
+                } else {
+                    EventType::Modified
+                };
+                let cached = self
+                    .decoded
+                    .lock()
+                    .unwrap()
+                    .get(&(rec.offset, rec.seq))
+                    .cloned();
+                let obj = match cached {
+                    Some(o) => o,
+                    None => {
+                        let bytes = self.reader.arena.copy_checked(rec.offset, rec.seq)?;
+                        let o = Self::from_bytes(k, &bytes, rec.index).ok()?;
+                        let mut c = self.decoded.lock().unwrap();
+                        if c.len() >= 1 << 16 {
+                            c.clear();
+                        }
+                        c.insert((rec.offset, rec.seq), o.clone());
+                        o
+                    }
+                };
+                Some(Arc::new(Event {
+                    rv: rec.index,
+                    ty,
+                    obj,
+                }))
+            }
+            OP_DELETE => {
+                let kind = &KINDS[k];
+                let obj = match self.reader.arena.copy_checked(rec.offset, rec.seq) {
+                    Some(b) => Self::from_bytes(k, &b, rec.index).ok()?,
+                    None => {
+                        // Last state gone; the key alone is what a client
+                        // needs to drop the object.
+                        let name = self.reader.interner.resolve(rec.name_id)?;
+                        let ns = self
+                            .reader
+                            .interner
+                            .resolve(rec.ns_id)
+                            .unwrap_or_else(|| Arc::from(""));
+                        let mut v = json!({"metadata": {"name": &*name}});
+                        if kind.namespaced {
+                            v["metadata"]["namespace"] = Value::String(ns.to_string());
+                        }
+                        v["kind"] = Value::String(kind.kind.to_string());
+                        v["apiVersion"] = Value::String(kind.api_version.to_string());
+                        Self::encode_obj(kind, v, rec.index, None)
+                    }
+                };
+                Some(Arc::new(Event {
+                    rv: rec.index,
+                    ty: EventType::Deleted,
+                    obj,
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    // ---- Leases: soft state ------------------------------------------
+
+    fn lease_key(ns: &str, name: &str) -> String {
+        format!("{ns}/{name}")
+    }
+
+    fn lease_publish(&self, inner: &mut LeaseInner, ty: EventType, obj: Arc<Obj>) {
+        let ev = Arc::new(Event {
+            rv: obj.rv,
+            ty,
+            obj,
+        });
+        if inner.history.len() >= HISTORY {
+            if let Some(old) = inner.history.pop_front() {
+                inner.compacted_rv = old.rv;
+            }
+        }
+        inner.history.push_back(ev.clone());
+        let _ = self.leases.tx.send(ev);
+    }
+
+    fn lease_create(&self, ns: &str, v: Value, writer: Writer) -> Result<Arc<Obj>, ApiError> {
+        let kind = &KINDS[LEASE];
+        let (key, v) = self.prepare_create(LEASE, ns, v)?;
+        let skey = Self::lease_key(&key.ns, &key.name);
+        let mut inner = self.leases.inner.lock().unwrap();
+        if inner.objs.contains_key(&skey) {
+            return Err(ApiError::already_exists(&format!(
+                "{} \"{}\"",
+                kind.plural, key.name
+            )));
+        }
+        let rv = self.leases.rv.fetch_add(1, Relaxed) + 1;
+        let obj = Self::encode_obj(kind, v, rv, writer);
+        inner.objs.insert(skey, obj.clone());
+        self.lease_publish(&mut inner, EventType::Added, obj.clone());
+        Ok(obj)
+    }
+
+    fn lease_get(&self, ns: &str, name: &str) -> Option<Arc<Obj>> {
+        self.leases
+            .inner
+            .lock()
+            .unwrap()
+            .objs
+            .get(&Self::lease_key(ns, name))
+            .cloned()
+    }
+
+    fn lease_list(&self, ns: Option<&str>, f: &Filter) -> (u64, Vec<Arc<Obj>>) {
+        let inner = self.leases.inner.lock().unwrap();
+        let rv = self.leases.rv.load(Relaxed);
+        let items = inner
+            .objs
+            .values()
+            .filter(|o| ns.is_none_or(|n| o.meta.namespace == n) && f.matches(&o.meta))
+            .cloned()
+            .collect();
+        (rv, items)
+    }
+
+    fn lease_update(
+        &self,
+        ns: &str,
+        name: &str,
+        body: Value,
+        status_only: bool,
+        writer: Writer,
+    ) -> Result<Arc<Obj>, ApiError> {
+        let kind = &KINDS[LEASE];
+        let sent = Self::sent_rv(&body)?;
+        let skey = Self::lease_key(ns, name);
+        let mut inner = self.leases.inner.lock().unwrap();
+        let old = inner
+            .objs
+            .get(&skey)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(&format!("{} \"{}\"", kind.plural, name)))?;
+        if sent.is_some_and(|rv| rv != old.rv) {
+            self.stats.conflicts.fetch_add(1, Relaxed);
+            return Err(Self::api_err(
+                kind,
+                name,
+                ApplyError::Conflict { current: old.rv },
+            ));
+        }
+        let current: Value = serde_json::from_slice(&old.json).expect("stored json");
+        let next = Self::merge_update(kind, current, &body, status_only);
+        let rv = self.leases.rv.fetch_add(1, Relaxed) + 1;
+        let obj = Self::encode_obj(kind, next, rv, writer);
+        inner.objs.insert(skey, obj.clone());
+        self.lease_publish(&mut inner, EventType::Modified, obj.clone());
+        Ok(obj)
+    }
+
+    fn lease_patch(
+        &self,
+        ns: &str,
+        name: &str,
+        content_type: &str,
+        patch: &Value,
+        status_only: bool,
+        sent: Option<u64>,
+    ) -> Result<Arc<Obj>, ApiError> {
+        let kind = &KINDS[LEASE];
+        let skey = Self::lease_key(ns, name);
+        let mut inner = self.leases.inner.lock().unwrap();
+        let old = inner
+            .objs
+            .get(&skey)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(&format!("{} \"{}\"", kind.plural, name)))?;
+        if sent.is_some_and(|rv| rv != old.rv) {
+            self.stats.conflicts.fetch_add(1, Relaxed);
+            return Err(Self::api_err(
+                kind,
+                name,
+                ApplyError::Conflict { current: old.rv },
+            ));
+        }
+        let current: Value = serde_json::from_slice(&old.json).expect("stored json");
+        let next = Self::apply_patch(kind, current, content_type, patch, status_only)?;
+        let rv = self.leases.rv.fetch_add(1, Relaxed) + 1;
+        let obj = Self::encode_obj(kind, next, rv, old.writer.clone());
+        inner.objs.insert(skey, obj.clone());
+        self.lease_publish(&mut inner, EventType::Modified, obj.clone());
+        Ok(obj)
+    }
+
+    fn lease_delete(&self, ns: &str, name: &str) -> Result<Arc<Obj>, ApiError> {
+        let kind = &KINDS[LEASE];
+        let mut inner = self.leases.inner.lock().unwrap();
+        let old = inner
+            .objs
+            .remove(&Self::lease_key(ns, name))
+            .ok_or_else(|| ApiError::not_found(&format!("{} \"{}\"", kind.plural, name)))?;
+        let rv = self.leases.rv.fetch_add(1, Relaxed) + 1;
+        let obj = Arc::new(Obj {
+            rv,
+            meta: old.meta.clone(),
+            json: old.json.clone(),
+            created: old.created,
+            writer: old.writer.clone(),
+        });
+        self.lease_publish(&mut inner, EventType::Deleted, obj.clone());
+        Ok(obj)
     }
 
     /// Lease renewal short-circuit (§6b "Upward path"): a Lease PUT is a
@@ -635,10 +1424,9 @@ impl Store {
         let p = body.windows(KEY.len()).position(|w| w == KEY)? + KEY.len();
         let end = body[p..].iter().position(|&c| c == b'"')? + p;
         let sent: u64 = std::str::from_utf8(&body[p..end]).ok()?.parse().ok()?;
-        let t = &self.tables[LEASE];
-        let key = Self::key(t.kind, ns, name);
-        let mut inner = t.inner.lock().unwrap();
-        let Some(old) = inner.objs.get(&key).cloned() else {
+        let skey = Self::lease_key(ns, name);
+        let mut inner = self.leases.inner.lock().unwrap();
+        let Some(old) = inner.objs.get(&skey).cloned() else {
             return Some(Err(ApiError::not_found(&format!("leases \"{name}\""))));
         };
         if sent != old.rv {
@@ -647,7 +1435,7 @@ impl Store {
                 "Operation cannot be fulfilled on leases \"{name}\": the object has been modified; please apply your changes to the latest version and try again"
             ))));
         }
-        let rv = self.rv.fetch_add(1, Relaxed) + 1;
+        let rv = self.leases.rv.fetch_add(1, Relaxed) + 1;
         let rv_s = rv.to_string();
         let mut out = Vec::with_capacity(body.len() + 8);
         out.extend_from_slice(&body[..p]);
@@ -660,224 +1448,19 @@ impl Store {
             created: old.created,
             writer,
         });
-        inner.insert(key, obj.clone());
-        self.publish(t, &mut inner, EventType::Modified, obj.clone());
+        inner.objs.insert(skey, obj.clone());
+        self.lease_publish(&mut inner, EventType::Modified, obj.clone());
         Some(Ok(obj))
     }
 
-    /// Replace (PUT). With `status_only`, only `status` is taken from the
-    /// body; otherwise the body replaces everything but `status`, `uid` and
-    /// `creationTimestamp`, as the apiserver's update strategies do.
-    pub fn update(
+    fn lease_watch(
         &self,
-        k: usize,
-        ns: &str,
-        name: &str,
-        body: Value,
-        status_only: bool,
-    ) -> Result<Arc<Obj>, ApiError> {
-        self.update_as(k, ns, name, body, status_only, None)
-    }
-
-    pub fn update_as(
-        &self,
-        k: usize,
-        ns: &str,
-        name: &str,
-        body: Value,
-        status_only: bool,
-        writer: Writer,
-    ) -> Result<Arc<Obj>, ApiError> {
-        let t = &self.tables[k];
-        let kind = t.kind;
-        let key = Self::key(kind, ns, name);
-        let mut inner = t.inner.lock().unwrap();
-        let old = inner
-            .objs
-            .get(&key)
-            .cloned()
-            .ok_or_else(|| ApiError::not_found(&format!("{} \"{}\"", kind.plural, name)))?;
-        if let Some(rv) = body["metadata"]["resourceVersion"].as_str() {
-            if !rv.is_empty() && rv != old.rv.to_string() {
-                self.stats.conflicts.fetch_add(1, Relaxed);
-                return Err(ApiError::conflict(format!(
-                    "Operation cannot be fulfilled on {} \"{}\": the object has been modified; please apply your changes to the latest version and try again",
-                    kind.plural, name
-                )));
-            }
-        }
-        let mut current = Self::decode(&old);
-        let mut body = body;
-        if status_only {
-            current["status"] = body["status"].take();
-        } else {
-            let status = current["status"].take();
-            let uid = current["metadata"]["uid"].take();
-            let ts = current["metadata"]["creationTimestamp"].take();
-            current = body;
-            current["kind"] = Value::String(kind.kind.to_string());
-            current["apiVersion"] = Value::String(kind.api_version.to_string());
-            if !status.is_null() {
-                current["status"] = status;
-            }
-            current["metadata"]["uid"] = uid;
-            current["metadata"]["creationTimestamp"] = ts;
-        }
-        let rv = self.rv.fetch_add(1, Relaxed) + 1;
-        let obj = Self::encode(kind, current, rv, old.created, writer);
-        inner.insert(key, obj.clone());
-        self.on_replace(k, Some(&old), &obj);
-        self.publish(t, &mut inner, EventType::Modified, obj.clone());
-        Ok(obj)
-    }
-
-    /// Patch. `content_type` selects JSON merge patch (RFC 7386), JSON patch
-    /// (RFC 6902), or strategic merge patch (`smp.rs`, what kubelet sends).
-    pub fn patch(
-        &self,
-        k: usize,
-        ns: &str,
-        name: &str,
-        content_type: &str,
-        patch: &[u8],
-        status_only: bool,
-    ) -> Result<Arc<Obj>, ApiError> {
-        let t = &self.tables[k];
-        let kind = t.kind;
-        let key = Self::key(kind, ns, name);
-        let patch: Value = serde_json::from_slice(patch)
-            .map_err(|e| ApiError::bad_request(format!("invalid patch: {e}")))?;
-        let mut inner = t.inner.lock().unwrap();
-        let old = inner
-            .objs
-            .get(&key)
-            .cloned()
-            .ok_or_else(|| ApiError::not_found(&format!("{} \"{}\"", kind.plural, name)))?;
-        let mut current = Self::decode(&old);
-        let saved_status = current["status"].clone();
-        let saved_meta = (
-            current["metadata"]["uid"].clone(),
-            current["metadata"]["creationTimestamp"].clone(),
-        );
-        match content_type {
-            "application/json-patch+json" => {
-                let p: json_patch::Patch = serde_json::from_value(patch)
-                    .map_err(|e| ApiError::bad_request(format!("invalid json patch: {e}")))?;
-                json_patch::patch(&mut current, &p)
-                    .map_err(|e| ApiError::bad_request(format!("json patch failed: {e}")))?;
-            }
-            _ => {
-                if let Some(rv) = patch["metadata"]["resourceVersion"].as_str() {
-                    if !rv.is_empty() && rv != old.rv.to_string() {
-                        self.stats.conflicts.fetch_add(1, Relaxed);
-                        return Err(ApiError::conflict(format!(
-                            "Operation cannot be fulfilled on {} \"{}\": the object has been modified",
-                            kind.plural, name
-                        )));
-                    }
-                }
-                if content_type.starts_with("application/strategic-merge-patch+json") {
-                    crate::smp::apply(kind.kind, &mut current, &patch).map_err(|e| {
-                        ApiError::bad_request(format!("strategic merge patch: {e}"))
-                    })?;
-                } else {
-                    json_patch::merge(&mut current, &patch);
-                }
-            }
-        }
-        if status_only {
-            let new_status = current["status"].take();
-            current = Self::decode(&old);
-            current["status"] = new_status;
-        } else if !saved_status.is_null() {
-            current["status"] = saved_status;
-        }
-        current["metadata"]["uid"] = saved_meta.0;
-        current["metadata"]["creationTimestamp"] = saved_meta.1;
-        current["kind"] = Value::String(kind.kind.to_string());
-        current["apiVersion"] = Value::String(kind.api_version.to_string());
-        let rv = self.rv.fetch_add(1, Relaxed) + 1;
-        let obj = Self::encode(kind, current, rv, old.created, old.writer.clone());
-        inner.insert(key, obj.clone());
-        self.on_replace(k, Some(&old), &obj);
-        self.publish(t, &mut inner, EventType::Modified, obj.clone());
-        Ok(obj)
-    }
-
-    /// Delete. A pod bound to a node with a grace period is deleted the
-    /// way the apiserver does it: `deletionTimestamp` and
-    /// `deletionGracePeriodSeconds` are set and a MODIFIED event goes out;
-    /// the kubelet stops the containers and deletes again with grace 0,
-    /// which removes it. `grace` is the request's `gracePeriodSeconds`
-    /// (None = the pod's `terminationGracePeriodSeconds`).
-    pub fn delete(
-        &self,
-        k: usize,
-        ns: &str,
-        name: &str,
-        grace: Option<i64>,
-    ) -> Result<Arc<Obj>, ApiError> {
-        let t = &self.tables[k];
-        let kind = t.kind;
-        let key = Self::key(kind, ns, name);
-        let mut inner = t.inner.lock().unwrap();
-        if k == POD && grace != Some(0) {
-            let Some(old) = inner.objs.get(&key).cloned() else {
-                return Err(ApiError::not_found(&format!("pods \"{name}\"")));
-            };
-            if !old.meta.node_name.is_empty() {
-                let mut v = Self::decode(&old);
-                let period = grace
-                    .or_else(|| v["spec"]["terminationGracePeriodSeconds"].as_i64())
-                    .unwrap_or(30);
-                if v["metadata"]["deletionTimestamp"].is_null() {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    v["metadata"]["deletionTimestamp"] =
-                        Value::String(crate::proto::rfc3339(now + period, 0, 0));
-                }
-                v["metadata"]["deletionGracePeriodSeconds"] = Value::from(period);
-                let rv = self.rv.fetch_add(1, Relaxed) + 1;
-                let obj = Self::encode(kind, v, rv, old.created, old.writer.clone());
-                inner.insert(key, obj.clone());
-                self.publish(t, &mut inner, EventType::Modified, obj.clone());
-                return Ok(obj);
-            }
-        }
-        let old = inner
-            .remove(&key)
-            .ok_or_else(|| ApiError::not_found(&format!("{} \"{}\"", kind.plural, name)))?;
-        let rv = self.rv.fetch_add(1, Relaxed) + 1;
-        // Deleted events carry the last state with the deletion's version.
-        let obj = Arc::new(Obj {
-            rv,
-            meta: old.meta.clone(),
-            json: old.json.clone(),
-            created: old.created,
-            writer: old.writer.clone(),
-        });
-        self.publish(t, &mut inner, EventType::Deleted, obj.clone());
-        Ok(obj)
-    }
-
-    /// Subscribe to a table's events. `from_rv == 0` means "from now, after
-    /// synthesizing ADDED for everything that exists", which is the apiserver
-    /// behaviour for an unversioned watch. Otherwise events after `from_rv`
-    /// are replayed from history, or `410 Gone` if compacted. Subscription
-    /// and replay happen under the table lock so no event is missed or
-    /// duplicated.
-    pub fn watch(
-        &self,
-        k: usize,
         ns: Option<&str>,
         f: &Filter,
         from_rv: u64,
     ) -> Result<(Vec<Arc<Event>>, broadcast::Receiver<Arc<Event>>), ApiError> {
-        let t = &self.tables[k];
-        let inner = t.inner.lock().unwrap();
-        let rx = t.tx.subscribe();
+        let inner = self.leases.inner.lock().unwrap();
+        let rx = self.leases.tx.subscribe();
         let matches = |o: &Obj| ns.is_none_or(|n| o.meta.namespace == n) && f.matches(&o.meta);
         let replay = if from_rv == 0 {
             inner
@@ -910,42 +1493,106 @@ impl Store {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchErr {
+    /// The ring (or the lease history) no longer holds what the cursor
+    /// needs; the client relists.
+    Lagged,
+    Closed,
+}
+
+/// A watch cursor over the ring: records after `after`, of one kind,
+/// resolved to events and filtered. Wakes on the applier's publish.
+pub struct Cursor {
+    store: Arc<Store>,
+    k: usize,
+    code: u8,
+    ns: Option<String>,
+    filter: Filter,
+    after: u64,
+    buf: VecDeque<Record>,
+    recs: Vec<Record>,
+    applied: watch::Receiver<u64>,
+}
+
+impl Cursor {
+    async fn recv(&mut self) -> Result<Arc<Event>, WatchErr> {
+        loop {
+            while let Some(rec) = self.buf.pop_front() {
+                if rec.kind != self.code {
+                    continue;
+                }
+                let Some(ev) = self.store.event_for(self.k, &rec) else {
+                    self.store.stats.watch_skipped.fetch_add(1, Relaxed);
+                    continue;
+                };
+                let m = &ev.obj.meta;
+                if self.ns.as_deref().is_none_or(|n| m.namespace == n) && self.filter.matches(m) {
+                    return Ok(ev);
+                }
+            }
+            // Mark the current publish seen before reading, so a publish
+            // between the read and the wait is not lost.
+            self.applied.borrow_and_update();
+            self.recs.clear();
+            match self
+                .store
+                .reader
+                .records_after(self.after, 512, &mut self.recs)
+            {
+                Ok(last) => {
+                    if self.recs.is_empty() {
+                        self.applied.changed().await.map_err(|_| WatchErr::Closed)?;
+                    } else {
+                        self.after = last;
+                        self.buf.extend(self.recs.drain(..));
+                    }
+                }
+                Err(_) => return Err(WatchErr::Lagged),
+            }
+        }
+    }
+}
+
+pub enum WatchRx {
+    Lease(broadcast::Receiver<Arc<Event>>),
+    Ring(Cursor),
+}
+
+impl WatchRx {
+    pub async fn recv(&mut self) -> Result<Arc<Event>, WatchErr> {
+        match self {
+            WatchRx::Lease(rx) => rx.recv().await.map_err(|e| match e {
+                broadcast::error::RecvError::Lagged(_) => WatchErr::Lagged,
+                broadcast::error::RecvError::Closed => WatchErr::Closed,
+            }),
+            WatchRx::Ring(c) => c.recv().await,
+        }
+    }
+}
+
 pub fn rfc3339_now() -> String {
     let secs = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    // Civil-from-days (Howard Hinnant), good for any date in range.
-    let days = (secs / 86400) as i64;
-    let rem = secs % 86400;
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z.rem_euclid(146097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        y,
-        m,
-        d,
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
+    proto::rfc3339(secs, 0, 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
     #[test]
     fn create_patch_watch() {
-        let s = Store::new();
+        let s = Arc::new(Store::new());
         let n = s
             .create(
                 NODE,
@@ -954,6 +1601,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n.meta.name, "n1");
+        assert_eq!(s.get(NODE, "", "n1").unwrap().rv, n.rv);
         let (rv, items) = s.list(
             NODE,
             None,
@@ -963,26 +1611,43 @@ mod tests {
             },
         );
         assert_eq!(items.len(), 1);
+        assert_eq!(s.list(NODE, None, &Filter::default()).1.len(), 1);
         let (replay, mut rx) = s.watch(NODE, None, &Filter::default(), rv).unwrap();
         assert!(replay.is_empty());
         let p = br#"{"status":{"conditions":[{"type":"Ready","status":"True"}]}}"#;
-        let n2 = s
-            .patch(NODE, "", "n1", "application/merge-patch+json", p, true)
+        let n2 = rt()
+            .block_on(s.patch(NODE, "", "n1", "application/merge-patch+json", p, true))
             .unwrap();
         assert!(n2.meta.ready);
         assert_eq!(s.stats.nodes_ready.load(Relaxed), 1);
-        let ev = rx.try_recv().unwrap();
+        let ev = rt().block_on(rx.recv()).unwrap();
         assert_eq!(ev.ty, EventType::Modified);
         assert_eq!(ev.rv, n2.rv);
+        assert_eq!(ev.obj.meta.name, "n1");
         // Stale update conflicts.
         let stale = json!({"metadata": {"name": "n1", "resourceVersion": n.rv.to_string()}});
         assert_eq!(
-            s.update(NODE, "", "n1", stale, false).unwrap_err().code,
+            rt().block_on(s.update_as(NODE, "", "n1", stale, false, None))
+                .unwrap_err()
+                .code,
             409
         );
-        // Replay from an older version.
-        let (replay, _) = s.watch(NODE, None, &Filter::default(), n.rv).unwrap();
+        // A watch from an older version streams what followed.
+        let (replay, mut rx) = s.watch(NODE, None, &Filter::default(), n.rv).unwrap();
+        assert!(replay.is_empty());
+        let ev = rt().block_on(rx.recv()).unwrap();
+        assert_eq!(ev.rv, n2.rv);
+        // An unversioned watch synthesizes ADDED.
+        let (replay, _) = s.watch(NODE, None, &Filter::default(), 0).unwrap();
         assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].ty, EventType::Added);
+        // Delete: counted, and the watch sees it.
+        let d = rt().block_on(s.delete(NODE, "", "n1", None)).unwrap();
+        assert!(d.rv > n2.rv);
+        assert_eq!(s.count(NODE), 0);
+        let ev = rt().block_on(rx.recv()).unwrap();
+        assert_eq!(ev.ty, EventType::Deleted);
+        assert_eq!(ev.obj.meta.name, "n1");
         assert_eq!(rfc3339_now().len(), 20);
     }
 
@@ -993,12 +1658,12 @@ mod tests {
             .create(
                 LEASE,
                 "kube-node-lease",
-                json!({"metadata": {"name": "n1"}, "spec": {"renewTime": "t0"}}),
+                json!({"metadata": {"name": "n1"}, "spec": {"renewTime": "2026-10-24T00:00:00Z"}}),
             )
             .unwrap();
         let body = String::from_utf8(l.json.to_vec())
             .unwrap()
-            .replace("t0", "t1");
+            .replace("00:00:00Z", "00:00:10Z");
         let l2 = s
             .renew_lease("kube-node-lease", "n1", body.as_bytes())
             .unwrap()
@@ -1006,8 +1671,7 @@ mod tests {
         assert!(l2.rv > l.rv);
         let v: Value = serde_json::from_slice(&l2.json).unwrap();
         assert_eq!(v["metadata"]["resourceVersion"], l2.rv.to_string());
-        assert_eq!(v["spec"]["renewTime"], "t1");
-        // Stale version conflicts; missing version falls back.
+        assert_eq!(v["spec"]["renewTime"], "2026-10-24T00:00:10Z");
         assert_eq!(
             s.renew_lease("kube-node-lease", "n1", body.as_bytes())
                 .unwrap()
@@ -1018,15 +1682,16 @@ mod tests {
         assert!(s
             .renew_lease("kube-node-lease", "n1", br#"{"spec":{}}"#)
             .is_none());
+        assert_eq!(s.count(LEASE), 1);
     }
 
     #[test]
-    fn pod_running_latency() {
+    fn pod_running_latency_and_lists() {
         let s = Store::new();
         s.create(
             POD,
             "default",
-            json!({"metadata": {"name": "p"}, "spec": {"nodeName": "n1"}}),
+            json!({"metadata": {"name": "p"}, "spec": {"nodeName": "n1", "containers": [{"name": "c", "image": "busybox"}]}}),
         )
         .unwrap();
         let f = Filter {
@@ -1045,23 +1710,42 @@ mod tests {
         };
         assert_eq!(s.list(POD, Some("default"), &by_name).1.len(), 1);
         assert_eq!(s.list(POD, None, &by_name).1.len(), 1);
-        s.patch(
-            POD,
-            "default",
-            "p",
-            "application/merge-patch+json",
-            br#"{"status":{"phase":"Running","podIP":"10.0.0.1"}}"#,
-            true,
-        )
-        .unwrap();
+        assert_eq!(s.list(POD, Some("other"), &Filter::default()).1.len(), 0);
+        let p = rt()
+            .block_on(s.patch(
+                POD,
+                "default",
+                "p",
+                "application/merge-patch+json",
+                br#"{"status":{"phase":"Running","podIP":"10.0.0.1"}}"#,
+                true,
+            ))
+            .unwrap();
+        assert!(p.meta.ready);
+        let v: Value = serde_json::from_slice(&p.json).unwrap();
+        assert_eq!(v["spec"]["containers"][0]["image"], "busybox");
+        assert_eq!(v["spec"]["restartPolicy"], "Always");
         assert_eq!(s.stats.pods_running.load(Relaxed), 1);
         assert_eq!(s.stats.pod_running_latency_us.lock().unwrap().len(), 1);
-        let graceful = s.delete(POD, "default", "p", Some(5)).unwrap();
+        let graceful = rt()
+            .block_on(s.delete(POD, "default", "p", Some(5)))
+            .unwrap();
         assert_eq!(s.count(POD), 1);
         let v: Value = serde_json::from_slice(&graceful.json).unwrap();
         assert_eq!(v["metadata"]["deletionGracePeriodSeconds"], 5);
         assert!(v["metadata"]["deletionTimestamp"].is_string());
-        s.delete(POD, "default", "p", Some(0)).unwrap();
+        rt().block_on(s.delete(POD, "default", "p", Some(0)))
+            .unwrap();
         assert_eq!(s.count(POD), 0);
+        assert!(s.get(POD, "default", "p").is_none());
+        // Bulk create lands in few batches.
+        let items: Vec<Value> = (0..500)
+            .map(|i| json!({"metadata": {"name": format!("b{i}")}, "spec": {"nodeName": "n1", "containers": [{"name": "c", "image": "x:1"}]}}))
+            .collect();
+        let r = s.create_many(POD, "default", items);
+        assert!(r.iter().all(|x| x.is_ok()));
+        assert_eq!(s.count(POD), 500);
+        assert_eq!(s.list(POD, None, &f).1.len(), 500);
+        assert!(s.machine_stats.batches.load(Relaxed) < 50);
     }
 }

@@ -93,11 +93,13 @@ plain HTTP or node mTLS (`cargo run --release -p karavel-bench -- kwok
 kubelet v1.37.1 runs pods against it on a fake CRI, locally or from
 another machine (`hack/fetch-tools.sh` downloads the pinned kubelet and
 kwok; `hack/run-kubelet.sh`, `hack/nas-kubelet.sh`;
-`hack/kubeletsim` drives it the way kubelet's client does without root). The state machine's first
-increment (arena, left-right index, watch ring, single applier) sustains
-100k updates/s of 10 KB pods with flat memory (`cargo run --release -p
+`hack/kubeletsim` drives it the way kubelet's client does without root).
+The gateway serves all of that from the state machine (arena, copy-on-write
+index, watch ring, single applier), which on its own sustains 100k
+updates/s of 10 KB pods with flat memory (`cargo run --release -p
 karavel-bench -- state`). See [`docs/phase0/`](docs/phase0/) for results.
-Nothing else is implemented.
+No durability, no replication, and the scheduler is not yet attached to
+the state machine.
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the design, its open
   questions, and the alternatives that were rejected and why

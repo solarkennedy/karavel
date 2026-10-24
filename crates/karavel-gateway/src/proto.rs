@@ -7,6 +7,7 @@
 //! their JSON, int64 stays a number, bytes are base64.
 
 use base64::Engine;
+use prost_reflect::prost::Message as _;
 use prost_reflect::{
     DescriptorPool, DynamicMessage, Kind, MessageDescriptor, ReflectMessage, Value as PV,
 };
@@ -83,12 +84,83 @@ pub fn decode(body: &[u8]) -> Result<Value, String> {
     Ok(v)
 }
 
+/// Fields Go embeds anonymously with an empty JSON tag, so their JSON is
+/// inlined into the parent while the proto nests them (`k8s.io/api`
+/// `types.go`, every `json:""` embed in the vendored packages).
+const INLINE: &[(&str, &str)] = &[
+    ("k8s.io.api.core.v1.Volume", "volumeSource"),
+    (
+        "k8s.io.api.core.v1.PersistentVolumeSpec",
+        "persistentVolumeSource",
+    ),
+    (
+        "k8s.io.api.core.v1.SecretProjection",
+        "localObjectReference",
+    ),
+    (
+        "k8s.io.api.core.v1.ConfigMapVolumeSource",
+        "localObjectReference",
+    ),
+    (
+        "k8s.io.api.core.v1.ConfigMapProjection",
+        "localObjectReference",
+    ),
+    (
+        "k8s.io.api.core.v1.ConfigMapKeySelector",
+        "localObjectReference",
+    ),
+    (
+        "k8s.io.api.core.v1.SecretKeySelector",
+        "localObjectReference",
+    ),
+    (
+        "k8s.io.api.core.v1.ConfigMapEnvSource",
+        "localObjectReference",
+    ),
+    ("k8s.io.api.core.v1.SecretEnvSource", "localObjectReference"),
+    ("k8s.io.api.core.v1.Probe", "handler"),
+    (
+        "k8s.io.api.core.v1.EphemeralContainer",
+        "ephemeralContainerCommon",
+    ),
+    (
+        "k8s.io.api.resource.v1.DeviceClaimConfiguration",
+        "deviceConfiguration",
+    ),
+    (
+        "k8s.io.api.resource.v1.DeviceAllocationConfiguration",
+        "deviceConfiguration",
+    ),
+    (
+        "k8s.io.api.resource.v1.DeviceClassConfiguration",
+        "deviceConfiguration",
+    ),
+];
+
+fn inline_fields(desc: &MessageDescriptor) -> Vec<&'static str> {
+    let n = desc.full_name();
+    INLINE
+        .iter()
+        .filter(|(m, _)| *m == n)
+        .map(|(_, f)| *f)
+        .collect()
+}
+
 fn to_json(msg: &DynamicMessage) -> Value {
     match special(msg) {
         Some(v) => v,
         None => {
+            let inline = inline_fields(&msg.descriptor());
             let mut out = Map::new();
             for (fd, val) in msg.fields() {
+                if inline.contains(&fd.name()) {
+                    if let Some(Value::Object(child)) = val.as_message().map(to_json) {
+                        for (k, v) in child {
+                            out.entry(k).or_insert(v);
+                        }
+                    }
+                    continue;
+                }
                 let name = fd.json_name().to_string();
                 if let Some(j) = value_to_json(&fd.kind(), val) {
                     out.insert(name, j);
@@ -188,6 +260,277 @@ fn special(msg: &DynamicMessage) -> Option<Value> {
     }
 }
 
+/// Encode an object's JSON as the protobuf message for `api_version` and
+/// `kind`: the inverse of [`decode`], without the `Unknown` envelope, which
+/// is how the arena holds objects (ARCHITECTURE.md §5). `kind`, `apiVersion`
+/// and `metadata.resourceVersion` are not encoded: the first two are the
+/// envelope's, the version is the log's and is set on read. Unknown JSON
+/// keys are dropped, as the apiserver's decoder drops them.
+pub fn encode(api_version: &str, kind: &str, v: &Value) -> Result<Vec<u8>, String> {
+    let desc = message_for(api_version, kind)
+        .ok_or_else(|| format!("no descriptor for {api_version} {kind}"))?;
+    let mut msg = from_json(&desc, v)?;
+    if let Some(meta) = msg
+        .get_field_by_name_mut("metadata")
+        .and_then(|m| m.as_message_mut())
+    {
+        meta.clear_field_by_name("resourceVersion");
+    }
+    Ok(msg.encode_to_vec())
+}
+
+/// Decode a bare message (no envelope), as stored, back to JSON with the
+/// type and version fields set.
+pub fn decode_object(api_version: &str, kind: &str, bytes: &[u8]) -> Result<Value, String> {
+    let desc = message_for(api_version, kind)
+        .ok_or_else(|| format!("no descriptor for {api_version} {kind}"))?;
+    let msg = DynamicMessage::decode(desc, bytes).map_err(|e| format!("{kind}: {e}"))?;
+    let mut v = to_json(&msg);
+    v["apiVersion"] = Value::String(api_version.to_string());
+    v["kind"] = Value::String(kind.to_string());
+    Ok(v)
+}
+
+fn from_json(desc: &MessageDescriptor, v: &Value) -> Result<DynamicMessage, String> {
+    let mut msg = DynamicMessage::new(desc.clone());
+    if let Some(sp) = special_from_json(desc, v)? {
+        return Ok(sp);
+    }
+    let Some(obj) = v.as_object() else {
+        return Err(format!("{}: expected object", desc.name()));
+    };
+    let field = |d: &MessageDescriptor, k: &str| {
+        d.get_field_by_json_name(k)
+            .or_else(|| d.get_field_by_name(k))
+    };
+    // Keys the parent does not have may belong to an inlined embed.
+    for f in inline_fields(desc) {
+        let Some(fd) = desc.get_field_by_name(f) else {
+            continue;
+        };
+        let Kind::Message(child) = fd.kind() else {
+            continue;
+        };
+        let mut sub = Map::new();
+        for (k, jv) in obj {
+            if !jv.is_null() && field(desc, k).is_none() && field(&child, k).is_some() {
+                sub.insert(k.clone(), jv.clone());
+            }
+        }
+        if !sub.is_empty() {
+            msg.set_field(&fd, PV::Message(from_json(&child, &Value::Object(sub))?));
+        }
+    }
+    for (k, jv) in obj {
+        if jv.is_null() {
+            continue;
+        }
+        let Some(fd) = field(desc, k) else {
+            continue;
+        };
+        let pv = if fd.is_map() {
+            let Kind::Message(entry) = fd.kind() else {
+                continue;
+            };
+            let vfd = entry.map_entry_value_field();
+            let Some(m) = jv.as_object() else {
+                return Err(format!("{}.{k}: expected map", desc.name()));
+            };
+            let mut out = std::collections::HashMap::with_capacity(m.len());
+            for (mk, mv) in m {
+                if mv.is_null() {
+                    continue;
+                }
+                out.insert(
+                    prost_reflect::MapKey::String(mk.clone()),
+                    scalar_from_json(&vfd.kind(), mv, &format!("{k}[{mk}]"))?,
+                );
+            }
+            PV::Map(out)
+        } else if fd.is_list() {
+            let Some(items) = jv.as_array() else {
+                return Err(format!("{}.{k}: expected array", desc.name()));
+            };
+            let mut out = Vec::with_capacity(items.len());
+            for it in items {
+                out.push(scalar_from_json(&fd.kind(), it, k)?);
+            }
+            PV::List(out)
+        } else {
+            scalar_from_json(&fd.kind(), jv, k)?
+        };
+        msg.set_field(&fd, pv);
+    }
+    Ok(msg)
+}
+
+fn scalar_from_json(kind: &Kind, v: &Value, at: &str) -> Result<PV, String> {
+    let num_i64 = |v: &Value| -> Option<i64> {
+        v.as_i64()
+            .or_else(|| v.as_f64().map(|f| f as i64))
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    };
+    Ok(match kind {
+        Kind::Message(md) => PV::Message(from_json(md, v)?),
+        Kind::String => match v {
+            Value::String(s) => PV::String(s.clone()),
+            other => PV::String(other.to_string()),
+        },
+        Kind::Bool => PV::Bool(v.as_bool().ok_or_else(|| format!("{at}: expected bool"))?),
+        Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => {
+            PV::I32(num_i64(v).ok_or_else(|| format!("{at}: expected int"))? as i32)
+        }
+        Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 => {
+            PV::I64(num_i64(v).ok_or_else(|| format!("{at}: expected int"))?)
+        }
+        Kind::Uint32 | Kind::Fixed32 => {
+            PV::U32(num_i64(v).ok_or_else(|| format!("{at}: expected int"))? as u32)
+        }
+        Kind::Uint64 | Kind::Fixed64 => {
+            PV::U64(num_i64(v).ok_or_else(|| format!("{at}: expected int"))? as u64)
+        }
+        Kind::Float => PV::F32(v.as_f64().ok_or_else(|| format!("{at}: expected number"))? as f32),
+        Kind::Double => PV::F64(v.as_f64().ok_or_else(|| format!("{at}: expected number"))?),
+        Kind::Bytes => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| format!("{at}: expected base64 string"))?;
+            PV::Bytes(
+                base64::engine::general_purpose::STANDARD
+                    .decode(s)
+                    .map_err(|e| format!("{at}: {e}"))?
+                    .into(),
+            )
+        }
+        Kind::Enum(ed) => match v {
+            Value::Number(n) => PV::EnumNumber(n.as_i64().unwrap_or(0) as i32),
+            Value::String(s) => PV::EnumNumber(
+                ed.get_value_by_name(s)
+                    .map(|x| x.number())
+                    .ok_or_else(|| format!("{at}: unknown enum value {s}"))?,
+            ),
+            _ => return Err(format!("{at}: expected enum")),
+        },
+    })
+}
+
+/// The inverse of [`special`]: Kubernetes types whose JSON form is not
+/// their proto structure.
+fn special_from_json(
+    desc: &MessageDescriptor,
+    v: &Value,
+) -> Result<Option<DynamicMessage>, String> {
+    let name = desc.full_name();
+    let mut msg = DynamicMessage::new(desc.clone());
+    let set_str = |msg: &mut DynamicMessage, f: &str, s: String| {
+        if let Some(fd) = desc.get_field_by_name(f) {
+            msg.set_field(&fd, PV::String(s));
+        }
+    };
+    match name {
+        "k8s.io.apimachinery.pkg.api.resource.Quantity" => {
+            let s = match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => return Err("Quantity: expected string".into()),
+            };
+            set_str(&mut msg, "string", s);
+            Ok(Some(msg))
+        }
+        "k8s.io.apimachinery.pkg.apis.meta.v1.Time"
+        | "k8s.io.apimachinery.pkg.apis.meta.v1.MicroTime" => {
+            let s = v.as_str().ok_or("Time: expected string")?;
+            let (secs, nanos) = parse_rfc3339(s).ok_or_else(|| format!("bad time {s:?}"))?;
+            if let Some(fd) = desc.get_field_by_name("seconds") {
+                msg.set_field(&fd, PV::I64(secs));
+            }
+            if let Some(fd) = desc.get_field_by_name("nanos") {
+                msg.set_field(&fd, PV::I32(nanos));
+            }
+            Ok(Some(msg))
+        }
+        "k8s.io.apimachinery.pkg.util.intstr.IntOrString" => {
+            let (ty, iv, sv) = match v {
+                Value::Number(n) => (0, n.as_i64().unwrap_or(0) as i32, String::new()),
+                Value::String(s) => (1, 0, s.clone()),
+                _ => return Err("IntOrString: expected number or string".into()),
+            };
+            if let Some(fd) = desc.get_field_by_name("type") {
+                msg.set_field(&fd, PV::I64(ty));
+            }
+            if let Some(fd) = desc.get_field_by_name("intVal") {
+                msg.set_field(&fd, PV::I32(iv));
+            }
+            set_str(&mut msg, "strVal", sv);
+            Ok(Some(msg))
+        }
+        "k8s.io.apimachinery.pkg.runtime.RawExtension"
+        | "k8s.io.apimachinery.pkg.apis.meta.v1.FieldsV1" => {
+            let raw = serde_json::to_vec(v).map_err(|e| e.to_string())?;
+            if let Some(fd) = desc
+                .get_field_by_name("raw")
+                .or_else(|| desc.get_field_by_name("Raw"))
+            {
+                msg.set_field(&fd, PV::Bytes(raw.into()));
+            }
+            Ok(Some(msg))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// `YYYY-MM-DDTHH:MM:SS[.frac]Z` (what Kubernetes writes) to Unix seconds
+/// and nanoseconds. Offsets other than `Z` are accepted as `±HH:MM`.
+pub fn parse_rfc3339(s: &str) -> Option<(i64, i32)> {
+    let b = s.as_bytes();
+    if b.len() < 20 {
+        return None;
+    }
+    let num = |a: usize, n: usize| -> Option<i64> { s.get(a..a + n)?.parse().ok() };
+    let (y, m, d) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (hh, mm, ss) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    let mut i = 19;
+    let mut nanos: i32 = 0;
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        let frac = &s[start..i];
+        let mut n: i64 = frac.parse().ok()?;
+        for _ in frac.len()..9 {
+            n *= 10;
+        }
+        for _ in 9..frac.len() {
+            n /= 10;
+        }
+        nanos = n as i32;
+    }
+    let offset = match b.get(i) {
+        Some(b'Z') | Some(b'z') => 0,
+        Some(sign @ (b'+' | b'-')) => {
+            let oh = num(i + 1, 2)?;
+            let om = num(i + 4, 2)?;
+            let o = oh * 3600 + om * 60;
+            if *sign == b'+' {
+                o
+            } else {
+                -o
+            }
+        }
+        _ => return None,
+    };
+    // Days from civil (Howard Hinnant).
+    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * m + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some((days * 86400 + hh * 3600 + mm * 60 + ss - offset, nanos))
+}
+
 /// RFC 3339 UTC with `frac` fractional digits (0 or 6, as Kubernetes
 /// serializes Time and MicroTime).
 pub fn rfc3339(secs: i64, nanos: i32, frac: usize) -> String {
@@ -278,5 +621,86 @@ mod tests {
         assert_eq!(v["status"]["capacity"]["cpu"], "4");
         assert_eq!(v["status"]["conditions"][0]["type"], "Ready");
         assert!(v["spec"].is_null());
+    }
+
+    #[test]
+    fn json_to_proto_round_trip() {
+        let v = serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {
+                "name": "p1", "namespace": "default", "resourceVersion": "77",
+                "uid": "u-1", "labels": {"app": "web"},
+                "creationTimestamp": "2026-10-24T16:49:12Z",
+                "deletionGracePeriodSeconds": 5,
+                "ownerReferences": [{"apiVersion": "v1", "kind": "Pod", "name": "p0", "uid": "u-0"}]
+            },
+            "spec": {
+                "nodeName": "n7", "terminationGracePeriodSeconds": 30, "enableServiceLinks": true,
+                "containers": [{"name": "c", "image": "busybox",
+                    "resources": {"requests": {"cpu": "100m", "memory": "64Mi"}},
+                    "ports": [{"containerPort": 80, "protocol": "TCP"}],
+                    "livenessProbe": {"httpGet": {"port": "http"}}}],
+                "tolerations": [{"key": "k", "operator": "Exists", "effect": "NoSchedule"}],
+                "volumes": [{"name": "v", "emptyDir": {}}, {"name": "cm", "configMap": {"name": "c1", "optional": true}}]
+            },
+            "status": {"phase": "Running", "podIP": "10.0.0.1",
+                "conditions": [{"type": "Ready", "status": "True", "lastTransitionTime": "2026-10-24T16:49:12.123456Z"}]}
+        });
+        let bytes = encode("v1", "Pod", &v).unwrap();
+        let back = decode_object("v1", "Pod", &bytes).unwrap();
+        assert_eq!(back["metadata"]["name"], "p1");
+        assert!(back["metadata"]["resourceVersion"].is_null());
+        assert_eq!(back["metadata"]["labels"]["app"], "web");
+        assert_eq!(
+            back["metadata"]["creationTimestamp"],
+            "2026-10-24T16:49:12Z"
+        );
+        assert_eq!(back["metadata"]["deletionGracePeriodSeconds"], 5);
+        assert_eq!(back["metadata"]["ownerReferences"][0]["uid"], "u-0");
+        assert_eq!(back["spec"]["nodeName"], "n7");
+        assert_eq!(back["spec"]["enableServiceLinks"], true);
+        assert_eq!(
+            back["spec"]["containers"][0]["resources"]["requests"]["cpu"],
+            "100m"
+        );
+        assert_eq!(
+            back["spec"]["containers"][0]["ports"][0]["containerPort"],
+            80
+        );
+        assert_eq!(
+            back["spec"]["containers"][0]["livenessProbe"]["httpGet"]["port"],
+            "http"
+        );
+        assert_eq!(back["spec"]["tolerations"][0]["operator"], "Exists");
+        assert!(back["spec"]["volumes"][0]["emptyDir"].is_object());
+        assert!(back["spec"]["volumes"][0]["volumeSource"].is_null());
+        assert_eq!(back["spec"]["volumes"][1]["configMap"]["name"], "c1");
+        assert_eq!(back["spec"]["volumes"][1]["configMap"]["optional"], true);
+        assert_eq!(back["status"]["phase"], "Running");
+        assert_eq!(
+            back["status"]["conditions"][0]["lastTransitionTime"],
+            "2026-10-24T16:49:12Z"
+        );
+        // The applier's partial decode reads the same bytes.
+        let p =
+            karavel_core::state::partial::decode(karavel_core::state::partial::Layout::Pod, &bytes)
+                .unwrap();
+        assert_eq!(p.name, "p1");
+        assert_eq!(p.node_name, "n7");
+        assert_eq!(p.labels, vec![("app", "web")]);
+        assert!(!p.deletion_timestamp);
+        assert_eq!(
+            parse_rfc3339("2023-11-14T22:13:20Z"),
+            Some((1_700_000_000, 0))
+        );
+        assert_eq!(
+            parse_rfc3339("2023-11-14T22:13:20.5Z"),
+            Some((1_700_000_000, 500_000_000))
+        );
+        assert_eq!(
+            parse_rfc3339("2023-11-14T23:13:20+01:00"),
+            Some((1_700_000_000, 0))
+        );
+        assert_eq!(rfc3339(1_700_000_000, 0, 0), "2023-11-14T22:13:20Z");
     }
 }

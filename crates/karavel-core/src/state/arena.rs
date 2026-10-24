@@ -162,6 +162,51 @@ impl ArenaShared {
         }
     }
 
+    /// Kind byte recorded in the slot header at `offset`.
+    pub fn kind_of(&self, offset: u64) -> u8 {
+        if offset & LARGE_BIT != 0 {
+            let map = self.large.read().unwrap();
+            return map
+                .get(&offset)
+                .map(|c| unsafe {
+                    ((*(c.ptr as *const SlotHeader)).class.load(Relaxed) >> 8) as u8
+                })
+                .unwrap_or(0);
+        }
+        (self.header(offset).class.load(Relaxed) >> 8) as u8
+    }
+
+    /// Copy of the object at `offset` if its slot still holds the version
+    /// with sequence `seq`; `None` once the slot was recycled. For readers
+    /// holding no epoch pin (watch cursors resolving ring records): the
+    /// seqlock protocol in [`ArenaWriter::put`] makes the copy consistent
+    /// when the sequence matches before and after.
+    pub fn copy_checked(&self, offset: u64, seq: u64) -> Option<Vec<u8>> {
+        if offset & LARGE_BIT != 0 {
+            let map = self.large.read().unwrap();
+            let c = map.get(&offset)?;
+            let h = unsafe { &*(c.ptr as *const SlotHeader) };
+            if h.seq.load(Acquire) != seq {
+                return None;
+            }
+            let len = h.len.load(Acquire) as usize;
+            return Some(unsafe { std::slice::from_raw_parts(c.ptr.add(HEADER), len) }.to_vec());
+        }
+        let h = self.header(offset);
+        if h.seq.load(Acquire) != seq {
+            return None;
+        }
+        let len = h.len.load(Acquire) as usize;
+        let mut out = vec![0u8; len];
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.locate(offset).add(HEADER), out.as_mut_ptr(), len);
+        }
+        if h.seq.load(Acquire) != seq {
+            return None;
+        }
+        Some(out)
+    }
+
     pub fn free_large(&self, id: u64) {
         if let Some(c) = self.large.write().unwrap().remove(&id) {
             self.stats.large_bytes.fetch_sub(c.len as u64, Relaxed);

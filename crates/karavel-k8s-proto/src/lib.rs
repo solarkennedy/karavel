@@ -79,6 +79,11 @@ pub mod k8s {
                     include!(concat!(env!("OUT_DIR"), "/k8s.io.api.certificates.v1.rs"));
                 }
             }
+            pub mod resource {
+                pub mod v1 {
+                    include!(concat!(env!("OUT_DIR"), "/k8s.io.api.resource.v1.rs"));
+                }
+            }
             pub mod scheduling {
                 pub mod v1alpha3 {
                     include!(concat!(

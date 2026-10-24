@@ -22,6 +22,7 @@ API_PKGS=(
   authentication/v1
   certificates/v1
   scheduling/v1alpha3
+  resource/v1
 )
 APIMACHINERY_PKGS=(
   pkg/apis/meta/v1

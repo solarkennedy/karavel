@@ -5,7 +5,7 @@
 
 use crate::selector::{FieldSelector, LabelSelector};
 use crate::store::{
-    ApiError, Event, EventType, Filter, Obj, Store, EVENT, KINDS, LEASE, NODE, POD,
+    ApiError, Event, EventType, Filter, Obj, Store, WatchErr, EVENT, KINDS, LEASE, NODE, POD,
 };
 use axum::body::Body;
 use axum::extract::{Extension, Path, Query, State};
@@ -19,7 +19,6 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::broadcast::error::RecvError;
 
 #[derive(Clone, Copy)]
 struct KindIdx(usize);
@@ -362,12 +361,15 @@ async fn collection(
                 Ok(v) => v,
                 Err(e) => return error(e),
             };
-            match store.create_as(
-                k,
-                ns.as_deref().unwrap_or(""),
-                v,
-                principal(&headers, cert.as_deref()),
-            ) {
+            match store
+                .create_as(
+                    k,
+                    ns.as_deref().unwrap_or(""),
+                    v,
+                    principal(&headers, cert.as_deref()),
+                )
+                .await
+            {
                 Ok(obj) => {
                     note_write(&store, k);
                     json_response(StatusCode::CREATED, obj.json.clone())
@@ -389,7 +391,10 @@ async fn collection(
             let (_, items) = store.list(k, ns.as_deref(), &filter);
             let mut deleted = Vec::with_capacity(items.len());
             for o in items {
-                if let Ok(d) = store.delete(k, &o.meta.namespace, &o.meta.name, grace) {
+                if let Ok(d) = store
+                    .delete(k, &o.meta.namespace, &o.meta.name, grace)
+                    .await
+                {
                     deleted.push(d);
                 }
             }
@@ -546,7 +551,7 @@ fn watch(
                         }
                         store.stats.watch_events.fetch_add(1, Relaxed);
                     }
-                    Err(RecvError::Lagged(_)) => {
+                    Err(WatchErr::Lagged) => {
                         let body = status_body(410, "Expired", "watch fell behind; relist");
                         let mut b = BytesMut::new();
                         b.put_slice(b"{\"type\":\"ERROR\",\"object\":");
@@ -555,7 +560,7 @@ fn watch(
                         let _ = tx.send(Ok(b.freeze())).await;
                         break;
                     }
-                    Err(RecvError::Closed) => break,
+                    Err(WatchErr::Closed) => break,
                 },
             }
         }
@@ -682,14 +687,17 @@ async fn item_or_status(
                 Ok(v) => v,
                 Err(e) => return error(e),
             };
-            match store.update_as(
-                k,
-                ns,
-                name,
-                v,
-                status_only,
-                principal(&headers, cert.as_deref()),
-            ) {
+            match store
+                .update_as(
+                    k,
+                    ns,
+                    name,
+                    v,
+                    status_only,
+                    principal(&headers, cert.as_deref()),
+                )
+                .await
+            {
                 Ok(o) => {
                     note_write(&store, k);
                     json_response(StatusCode::OK, o.json.clone())
@@ -706,7 +714,7 @@ async fn item_or_status(
             if !(ct.contains("+json") || ct.starts_with("application/json")) {
                 return unsupported_media(&headers);
             }
-            match store.patch(k, ns, name, &ct, &body, status_only) {
+            match store.patch(k, ns, name, &ct, &body, status_only).await {
                 Ok(o) => {
                     if status_only {
                         match k {
@@ -721,7 +729,10 @@ async fn item_or_status(
             }
         }
         Method::DELETE if !status_only => {
-            match store.delete(k, ns, name, grace_period(&params_query, &headers, &body)) {
+            match store
+                .delete(k, ns, name, grace_period(&params_query, &headers, &body))
+                .await
+            {
                 Ok(o) => json_response(StatusCode::OK, o.json.clone()),
                 Err(e) => error(e),
             }

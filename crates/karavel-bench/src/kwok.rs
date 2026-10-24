@@ -313,10 +313,14 @@ pub fn run(a: KwokArgs) {
     }
 
     let t = Instant::now();
-    for i in 0..a.nodes {
-        store
-            .create(NODE, "", node_json(i, i % a.procs, a.pods_per_node))
-            .unwrap();
+    for chunk in (0..a.nodes).collect::<Vec<_>>().chunks(4096) {
+        let items = chunk
+            .iter()
+            .map(|&i| node_json(i, i % a.procs, a.pods_per_node))
+            .collect();
+        for r in store.create_many(NODE, "", items) {
+            r.unwrap();
+        }
     }
     let node_create = t.elapsed();
     eprintln!(
@@ -392,9 +396,14 @@ pub fn run(a: KwokArgs) {
     let counter = store.clone();
     let sampler = Sampler::start(move || counter.stats.pods_running.load(Relaxed));
     let t = Instant::now();
-    for i in 0..pods {
-        let node = format!("kwok-node-{}", i % a.nodes);
-        store.create(POD, "default", pod_json(i, &node)).unwrap();
+    for chunk in (0..pods).collect::<Vec<_>>().chunks(4096) {
+        let items = chunk
+            .iter()
+            .map(|&i| pod_json(i, &format!("kwok-node-{}", i % a.nodes)))
+            .collect();
+        for r in store.create_many(POD, "default", items) {
+            r.unwrap();
+        }
     }
     let pod_create = t.elapsed();
     let running = wait_for(

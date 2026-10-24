@@ -1,0 +1,119 @@
+# Phase 0: the gateway on the state machine
+
+Date: 2026-10-24. Code: `crates/karavel-gateway/src/store.rs` (rewritten),
+`crates/karavel-gateway/src/proto.rs` (encoder added),
+`crates/karavel-core/src/state` (reverse id table, checked reads, first
+index). Laptop on battery; the numbers are for comparison with the same
+day's runs on the old store, not absolute.
+
+## What changed
+
+Until today `karavel-gateway` kept its own JSON store: a hash map per kind
+under a mutex, a per-table event history for watches. It is now an adapter
+over the state machine (ARCHITECTURE.md §4), which makes the three Phase 0
+pieces one system for the first time:
+
+- **One applier thread.** Every write is an `Op` on a channel. The thread
+  takes whatever is queued (up to 4096), calls `Machine::apply`, answers
+  each request with its log index, which is the object's
+  `resourceVersion`, and bumps a `watch` channel that wakes cursors.
+  Proposers (request handlers) never touch the arena for writes.
+- **Reads from the published snapshot.** `get` is one table lookup and a
+  copy under an epoch pin. `list` goes through the indexes for the terms
+  node agents use: `spec.nodeName=X` through the node set,
+  `key=value` through the label set, `metadata.name=X` through the primary
+  table; anything else is a scan of the kind. A **reverse table** (dense id
+  → entry) was added to the index so set members resolve to objects
+  without a name lookup; it is a second copy-on-write table with its own
+  root in the snapshot, one extra insert per put.
+- **Watches are ring cursors.** A watch from version V reads ring records
+  with index > V, resolves each to an event through a sequence-checked
+  copy of the slot (`ArenaShared::copy_checked`: the seqlock protocol the
+  design gives external readers, §8), decodes it once into a small cache
+  shared by every cursor, and filters. An unversioned watch lists at the
+  snapshot and starts the cursor at that snapshot's index, so the list and
+  the stream join with no gap and no duplicate. A cursor the ring has
+  overrun gets `410 Gone` and the client relists, as upstream. A record
+  whose slot was recycled before the cursor reached it is skipped: the
+  later record for that key carries the current state. This is the
+  "status patches are coalesced" stance in COMPATIBILITY.md made concrete,
+  and it is counted (`watch_skipped`).
+- **Leases stay out of the log** (§4 "Heartbeats are soft state"): a
+  gateway-side map with the same fast path and holder-only delivery as
+  before. Everything else, Events included, goes through the machine.
+- **Conflicts are the applier's.** A PUT or patch carrying a
+  `resourceVersion` is checked by the applier against the current entry;
+  a patch without one that races another writer is retried on the new
+  state, as the apiserver retries patches. Eight retries, then 409.
+- **Restart monotonicity.** `MachineOpts::first_index` starts the log at
+  the current epoch millisecond so a client watching from a version it got
+  from a previous gateway instance sees new events rather than a silent
+  gap, until the log is durable and this is unnecessary.
+- **JSON ↔ protobuf at the edge.** The arena holds protobuf (§5). The
+  API still speaks JSON internally, so `proto::encode` (new) turns an
+  object's JSON into the kind's message using the vendored descriptors,
+  with the Kubernetes conventions inverted (`Quantity`, `Time`,
+  `MicroTime`, `IntOrString`, `RawExtension`), and `decode_object` goes
+  back. `resourceVersion` is never stored; the log index is spliced in on
+  read.
+
+Found on the way: Kubernetes inlines some embedded structs in JSON
+(`Volume.volumeSource`, `Probe.handler`, every `LocalObjectReference`
+embed, three in `resource.k8s.io`) while the proto nests them. The decoder
+had this wrong since 2026-10-22; any pod with a volume or a probe from a
+real kubelet would have come out with a `volumeSource` key. Both
+directions now carry the list of 14 embeds taken from upstream's
+`types.go`, and the round-trip test covers volumes and probes.
+
+## Results
+
+Same checks as the 2026-10-22 runs, same machines, new store:
+
+| check | old store | state machine |
+|---|---|---|
+| `hack/kubeletsim`, 19 steps over mTLS | 19 pass | 19 pass |
+| kubelet v1.37.1 on the NAS: Ready, pod (with a volume) Running, graceful delete | 0.55 s / 1.5 s | 0.56 s / 1.4 s, zero unhandled routes |
+| kwok v0.8.0, 2000 nodes, 2 procs, mTLS: all Ready | 9.1 s | 10.6 s |
+| lease renewals/s measured vs expected | 200 / 196 | 200 / 196 |
+| 409 conflicts, unknown routes | 0, 0 | 0, 0 |
+| node create into the store, /s | 15,600 | 3,900 |
+| gateway CPU µs per pod (bind → Running) | 1,855 | 4,065 |
+| pod bind → Running p50 (ms) | 1,678 | 2,878 |
+
+The last three rows are the cost of the edge conversion: a dynamic
+(descriptor-walking) JSON → protobuf encode per write, a dynamic decode per
+read and per watch event. About 200 µs per 1 KB node on this laptop, which
+is 10–20× what static generated types take.
+
+## Findings
+
+1. **The applier is not the cost.** Machine stats over the kwok run: apply
+   is microseconds per op; batches are small because a handful of kwok
+   processes propose at a time. The gateway's CPU went into
+   `prost-reflect`, `serde_json`, and the strategic merge patch on JSON
+   values, in that order.
+2. **Protobuf for the arena is the right call, JSON is not the right edge
+   format for kubelet.** kubelet sends protobuf and accepts protobuf. With
+   the arena holding what it sends, its path is a memcpy plus the partial
+   decode; nothing in this increment prevents that, the JSON step is only
+   where today's handlers live. kwok cannot do this: it uses client-go's
+   unstructured client, which is JSON only (it manages arbitrary kinds and
+   patches with merge patch), so its path needs a fast JSON converter, not
+   no converter.
+3. **Lists without an index term are scans of the kind.** kwok's
+   `list pods fieldSelector=spec.nodeName!=` is one; at 1M pods it is a
+   full decode of everything, once per kwok process. Serving it from the
+   snapshot is correct; serving it in reasonable time wants the
+   protobuf response path (bytes out, no decode).
+
+## Next
+
+- **Protobuf fast path** (agreed 2026-10-24, ahead of durability): store
+  kubelet's protobuf bodies as sent, serve protobuf responses and watch
+  streams from the arena bytes, do strategic merge patch on generated
+  `prost` types for Pod and Node, and give JSON clients (kwok, kubectl, the
+  north door) a static converter for those two kinds. The reflective
+  converter stays for the kinds nobody benchmarks.
+- Phase 0 measurement 5, two replicas from one log, now that there is one
+  log to feed them (ARCHITECTURE.md §11).
+- RocksDB log with group commit; then `first_index` goes away.

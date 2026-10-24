@@ -105,6 +105,11 @@ pub struct MachineOpts {
     pub ring_capacity: usize,
     /// Objects the indexes are sized for (§4 "capacity assertion").
     pub capacity: usize,
+    /// Log index (and resourceVersion) of the first operation. Until the
+    /// log is durable a restarted machine starts above anything a previous
+    /// instance handed out, so clients watching from their last version
+    /// see new events rather than a silent gap.
+    pub first_index: u64,
 }
 
 impl Default for MachineOpts {
@@ -113,6 +118,7 @@ impl Default for MachineOpts {
             arena: ArenaOpts::default(),
             ring_capacity: 1 << 24,
             capacity: 1 << 20,
+            first_index: 1,
         }
     }
 }
@@ -141,9 +147,12 @@ pub struct Reader {
     snap: Arc<Published>,
     table: Table,
     sets: Sets,
+    rev: Table,
     pub ring: Arc<Ring>,
     pub interner: Arc<Interner>,
     pub stats: Arc<MachineStats>,
+    /// Ring position 0 holds the record with this log index.
+    pub first_index: u64,
 }
 
 /// Everything one batch needs, borrowed disjointly from the machine.
@@ -163,7 +172,7 @@ impl Machine {
     pub fn new(opts: MachineOpts) -> (Machine, Reader) {
         let mut arena = ArenaWriter::new(opts.arena);
         let mut retiring = Vec::new();
-        let (w, published) = {
+        let (mut w, published) = {
             let mut cow = Cow {
                 arena: &mut arena,
                 batch: 0,
@@ -171,6 +180,10 @@ impl Machine {
             };
             IndexWriter::new(&mut cow, opts.capacity)
         };
+        // The empty snapshot is "as of" the index before the first
+        // operation, so a list before any write returns a version a watch
+        // can start from.
+        w.publish(opts.first_index.max(1) - 1);
         let ring = Arc::new(Ring::new(opts.ring_capacity));
         let interner = Arc::new(Interner::default());
         let stats = Arc::new(MachineStats::default());
@@ -179,9 +192,11 @@ impl Machine {
             snap: published,
             table: w.table,
             sets: w.sets,
+            rev: w.rev,
             ring: ring.clone(),
             interner: interner.clone(),
             stats: stats.clone(),
+            first_index: opts.first_index.max(1),
         };
         (
             Machine {
@@ -189,7 +204,7 @@ impl Machine {
                 index: w,
                 ring,
                 interner,
-                next_index: 1,
+                next_index: opts.first_index.max(1),
                 batch: 1,
                 next_id: 0,
                 free_ids: Vec::new(),
@@ -426,7 +441,73 @@ impl Reader {
             arena: &self.arena,
             table: self.table,
             sets: self.sets,
+            rev: self.rev,
             snap: self.snapshot(),
+        }
+    }
+
+    /// Pin the epoch: entries read from the snapshot (and the slots they
+    /// point at) stay valid while the guard lives.
+    #[inline]
+    pub fn pin(&self) -> crossbeam_epoch::Guard {
+        crossbeam_epoch::pin()
+    }
+
+    /// The entry for `key` in the current snapshot. The caller holds a pin
+    /// if it will read the slot afterwards.
+    #[inline]
+    pub fn entry(&self, key: &Key) -> Option<Entry> {
+        let ik = self.ikey(key)?;
+        self.view().get(ik)
+    }
+
+    /// The entry a dense id refers to (a member of a node or label set).
+    #[inline]
+    pub fn by_id(&self, id: u32) -> Option<Entry> {
+        self.view().by_id(id)
+    }
+
+    /// Dense ids of objects carrying label `key=value`.
+    pub fn ids_with_label(&self, kv: &str) -> Vec<u32> {
+        let Some(id) = self.interner.lookup(kv) else {
+            return Vec::new();
+        };
+        self.view().set_members(SET_LABEL, id)
+    }
+
+    /// Copy of the object at an entry, if its slot still holds that
+    /// version (always, under a pin taken before the entry was read).
+    #[inline]
+    pub fn copy(&self, e: &Entry) -> Option<Bytes> {
+        self.arena.copy_checked(e.offset, e.seq).map(Bytes::from)
+    }
+
+    /// Kind byte of the object at an entry (sets mix kinds: a label set
+    /// holds every object carrying the label).
+    #[inline]
+    pub fn kind_of(&self, e: &Entry) -> u8 {
+        self.arena.kind_of(e.offset)
+    }
+
+    /// Visit every entry in the snapshot without reading objects.
+    pub fn scan_entries(&self, f: impl FnMut(IKey, Entry)) -> u64 {
+        let v = self.view();
+        v.for_each(f);
+        v.snap.index
+    }
+
+    /// Ring records for log indexes above `after`, at most `limit`.
+    /// `Err(oldest)` when the ring no longer holds them: the caller relists.
+    pub fn records_after(
+        &self,
+        after: u64,
+        limit: usize,
+        out: &mut Vec<Record>,
+    ) -> Result<u64, u64> {
+        let from = (after + 1).saturating_sub(self.first_index);
+        match self.ring.read(from, limit, out) {
+            Ok(_) => Ok(after.max(out.last().map(|r| r.index).unwrap_or(after))),
+            Err(g) => Err(g.oldest + self.first_index),
         }
     }
 
@@ -527,6 +608,7 @@ mod tests {
             },
             ring_capacity: 16,
             capacity: 1000,
+            first_index: 1,
         }
     }
 
@@ -628,6 +710,7 @@ mod tests {
             arena: &r.arena,
             table: r.table,
             sets: r.sets,
+            rev: r.rev,
             snap: s1,
         };
         let e = v.get(r.ikey(&key("a")).unwrap()).unwrap();

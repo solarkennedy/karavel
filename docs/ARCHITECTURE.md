@@ -785,8 +785,13 @@ but the same request rate.
 
 ### Phase 0 status
 
-`crates/karavel-gateway` serves the whitelist from an in-process store,
-with no link to core yet. Stock kwok v0.8.0 runs against it unchanged with
+`crates/karavel-gateway` serves the whitelist from the state machine
+(since 2026-10-24: one applier thread, reads from the published snapshot,
+watches as ring cursors, Leases as gateway soft state; `phase0/gateway-state`).
+The API is still JSON internally with a dynamic JSON ↔ protobuf conversion
+at the arena boundary, which is now the gateway's dominant CPU cost; the
+protobuf fast path (bodies stored as sent, protobuf responses, static
+types for Pod and Node) is the next increment. Stock kwok v0.8.0 runs against it unchanged with
 zero unhandled routes, over plain HTTP or node mTLS. The kubelet protocol
 is in place and verified with a kubelet-shaped client-go program
 (`hack/kubeletsim`): node mTLS with the certificate CN as principal,
