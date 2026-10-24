@@ -55,7 +55,7 @@ before the rest is built. See §11.
   on every write, which dwarfs every latency win in this design. The
   trade-off offered instead: mutation and validation are still available,
   as upstream's own CEL admission policies (`ValidatingAdmissionPolicy`,
-  GA; `MutatingAdmissionPolicy`, alpha in 1.32), evaluated in-process by
+  GA since 1.30; `MutatingAdmissionPolicy`, GA since 1.36), evaluated in-process by
   the same apiserver library the north door reuses, so they come for free
   and need no Karavel-specific language. In practice the webhooks people
   actually write (defaulting, label and sidecar injection, policy checks)
