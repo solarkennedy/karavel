@@ -797,3 +797,129 @@ mod tests {
         assert_eq!(list["items"][0]["metadata"]["name"], "p1");
     }
 }
+
+#[cfg(test)]
+mod timing {
+    //! `cargo test --release -p karavel-gateway timing -- --ignored --nocapture`:
+    //! where the dynamic JSON ↔ protobuf conversion spends its time.
+    use super::*;
+    use prost::Message as _;
+    use std::time::Instant;
+
+    fn pod_json(containers: usize) -> Value {
+        let cs: Vec<Value> = (0..containers).map(|i| serde_json::json!({
+            "name": format!("c{i}"), "image": "registry.k8s.io/pause:3.10",
+            "imagePullPolicy": "IfNotPresent", "terminationMessagePath": "/dev/termination-log",
+            "terminationMessagePolicy": "File",
+            "resources": {"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "200m", "memory": "128Mi"}},
+            "ports": [{"containerPort": 8080, "protocol": "TCP", "name": "http"}],
+            "env": [{"name": "A", "value": "1"}, {"name": "B", "valueFrom": {"fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.name"}}}],
+            "volumeMounts": [{"name": "data", "mountPath": "/data"}, {"name": "kube-api-access-x", "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount", "readOnly": true}],
+            "livenessProbe": {"httpGet": {"path": "/healthz", "port": 8080}, "periodSeconds": 10},
+        })).collect();
+        serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "web-7d9f8c6b5-abcde", "namespace": "default", "uid": "00000000-0000-4000-8000-000000000001",
+                "labels": {"app": "web", "pod-template-hash": "7d9f8c6b5", "tier": "frontend"},
+                "annotations": {"kubectl.kubernetes.io/restartedAt": "2026-10-24T00:00:00Z"},
+                "creationTimestamp": "2026-10-24T16:49:12Z",
+                "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "web-7d9f8c6b5", "uid": "u-0", "controller": true, "blockOwnerDeletion": true}]},
+            "spec": {"nodeName": "kwok-node-12345", "restartPolicy": "Always", "dnsPolicy": "ClusterFirst", "schedulerName": "default-scheduler",
+                "terminationGracePeriodSeconds": 30, "enableServiceLinks": true, "serviceAccountName": "default", "priority": 0, "preemptionPolicy": "PreemptLowerPriority",
+                "securityContext": {}, "tolerations": [{"key": "node.kubernetes.io/not-ready", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300}, {"key": "node.kubernetes.io/unreachable", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300}],
+                "containers": cs,
+                "volumes": [{"name": "data", "emptyDir": {}}, {"name": "kube-api-access-x", "projected": {"defaultMode": 420, "sources": [{"serviceAccountToken": {"expirationSeconds": 3607, "path": "token"}}, {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}}]}}]},
+            "status": {"phase": "Running", "podIP": "10.244.1.17", "podIPs": [{"ip": "10.244.1.17"}], "hostIP": "10.0.0.41", "startTime": "2026-10-24T16:49:13Z", "qosClass": "Burstable",
+                "conditions": [{"type": "PodReadyToStartContainers", "status": "True", "lastTransitionTime": "2026-10-24T16:49:13Z"}, {"type": "Initialized", "status": "True", "lastTransitionTime": "2026-10-24T16:49:13Z"}, {"type": "Ready", "status": "True", "lastTransitionTime": "2026-10-24T16:49:14Z"}, {"type": "ContainersReady", "status": "True", "lastTransitionTime": "2026-10-24T16:49:14Z"}, {"type": "PodScheduled", "status": "True", "lastTransitionTime": "2026-10-24T16:49:12Z"}],
+                "containerStatuses": (0..containers).map(|i| serde_json::json!({"name": format!("c{i}"), "ready": true, "restartCount": 0, "started": true, "image": "registry.k8s.io/pause:3.10", "imageID": "sha256:abc", "containerID": "fake://123", "state": {"running": {"startedAt": "2026-10-24T16:49:14Z"}}})).collect::<Vec<_>>()}
+        })
+    }
+
+    fn node_json() -> Value {
+        serde_json::json!({
+            "apiVersion": "v1", "kind": "Node",
+            "metadata": {"name": "kwok-node-12345", "uid": "00000000-0000-4000-8000-000000000002", "creationTimestamp": "2026-10-24T16:49:12Z",
+                "labels": {"kubernetes.io/arch": "amd64", "kubernetes.io/os": "linux", "kubernetes.io/hostname": "kwok-node-12345", "kubernetes.io/role": "agent", "beta.kubernetes.io/arch": "amd64", "beta.kubernetes.io/os": "linux", "node-role.kubernetes.io/agent": "", "type": "kwok", "kwok-group": "1"},
+                "annotations": {"node.alpha.kubernetes.io/ttl": "300", "kwok.x-k8s.io/node": "fake"}},
+            "spec": {"taints": [{"key": "kwok.x-k8s.io/node", "value": "fake", "effect": "NoSchedule"}]},
+            "status": {"capacity": {"cpu": "32", "memory": "256Gi", "pods": "32"}, "allocatable": {"cpu": "32", "memory": "256Gi", "pods": "32"}, "phase": "Running",
+                "nodeInfo": {"architecture": "amd64", "operatingSystem": "linux", "kubeletVersion": "fake", "kubeProxyVersion": "fake"},
+                "addresses": [{"type": "InternalIP", "address": "10.0.0.1"}, {"type": "Hostname", "address": "kwok-node-12345"}],
+                "daemonEndpoints": {"kubeletEndpoint": {"Port": 10247}},
+                "conditions": [{"type": "Ready", "status": "True", "reason": "KubeletReady", "message": "kubelet is posting ready status", "lastHeartbeatTime": "2026-10-24T16:49:12Z", "lastTransitionTime": "2026-10-24T16:49:12Z"},
+                    {"type": "MemoryPressure", "status": "False", "reason": "KubeletHasSufficientMemory", "lastHeartbeatTime": "2026-10-24T16:49:12Z", "lastTransitionTime": "2026-10-24T16:49:12Z"},
+                    {"type": "DiskPressure", "status": "False", "reason": "KubeletHasNoDiskPressure", "lastHeartbeatTime": "2026-10-24T16:49:12Z", "lastTransitionTime": "2026-10-24T16:49:12Z"},
+                    {"type": "PIDPressure", "status": "False", "reason": "KubeletHasSufficientPID", "lastHeartbeatTime": "2026-10-24T16:49:12Z", "lastTransitionTime": "2026-10-24T16:49:12Z"},
+                    {"type": "NetworkUnavailable", "status": "False", "reason": "RouteCreated", "lastHeartbeatTime": "2026-10-24T16:49:12Z", "lastTransitionTime": "2026-10-24T16:49:12Z"}]}
+        })
+    }
+
+    fn time<R>(n: usize, mut f: impl FnMut() -> R) -> f64 {
+        let t = Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(f());
+        }
+        t.elapsed().as_secs_f64() * 1e6 / n as f64
+    }
+
+    #[test]
+    #[ignore]
+    fn conversion_costs() {
+        for (name, kind, v) in [
+            ("pod(2 containers)", "Pod", pod_json(2)),
+            ("node", "Node", node_json()),
+        ] {
+            let json = serde_json::to_vec(&v).unwrap();
+            let bytes = encode("v1", kind, &v).unwrap();
+            let desc = message_for("v1", kind).unwrap();
+            let n = 2000;
+            println!("{name}: json {} B, proto {} B", json.len(), bytes.len());
+            println!("  JSON->proto: parse {:.1} µs, from_json {:.1} µs, encode_to_vec {:.1} µs, total {:.1} µs",
+                time(n, || serde_json::from_slice::<Value>(&json).unwrap()),
+                time(n, || from_json(&desc, &v).unwrap()),
+                { let m = from_json(&desc, &v).unwrap(); time(n, || m.encode_to_vec()) },
+                time(n, || encode("v1", kind, &serde_json::from_slice::<Value>(&json).unwrap()).unwrap()));
+            println!(
+                "  proto->JSON: decode {:.1} µs, to_json {:.1} µs, to_vec {:.1} µs, total {:.1} µs",
+                time(n, || DynamicMessage::decode(desc.clone(), &bytes[..])
+                    .unwrap()),
+                {
+                    let m = DynamicMessage::decode(desc.clone(), &bytes[..]).unwrap();
+                    time(n, || to_json(&m))
+                },
+                time(n, || serde_json::to_vec(&v).unwrap()),
+                time(n, || serde_json::to_vec(
+                    &decode_object("v1", kind, &bytes).unwrap()
+                )
+                .unwrap())
+            );
+            println!(
+                "  static prost: decode+encode {:.1} µs, partial decode {:.1} µs",
+                if kind == "Pod" {
+                    time(n, || {
+                        let p = karavel_k8s_proto::k8s::io::api::core::v1::Pod::decode(&bytes[..])
+                            .unwrap();
+                        p.encode_to_vec()
+                    })
+                } else {
+                    time(n, || {
+                        let p = karavel_k8s_proto::k8s::io::api::core::v1::Node::decode(&bytes[..])
+                            .unwrap();
+                        p.encode_to_vec()
+                    })
+                },
+                time(n, || karavel_core::state::partial::decode(
+                    if kind == "Pod" {
+                        karavel_core::state::partial::Layout::Pod
+                    } else {
+                        karavel_core::state::partial::Layout::Node
+                    },
+                    &bytes
+                )
+                .unwrap()
+                .name
+                .len())
+            );
+        }
+    }
+}

@@ -150,16 +150,38 @@ a memcpy. kwok is a JSON client, so it gained only the filter side
 JSON ↔ protobuf conversion on status patches and watch events, and the
 harness's JSON node creates. Both are the next thing to make static.
 
+Where the dynamic conversion's time goes (`proto::timing`, laptop in
+performance mode, a 2-container pod of 3.7 KB JSON / 1.6 KB protobuf and a
+kwok-shaped node of 1.9 KB / 1.0 KB):
+
+| stage | pod | node |
+|---|---|---|
+| JSON → proto: `serde_json` parse | 21 µs | 9 µs |
+| JSON → proto: walk into `DynamicMessage` | 34 µs | 16 µs |
+| JSON → proto: dynamic `encode_to_vec` | 45 µs | 16 µs |
+| **JSON → proto total** | **106 µs** | **43 µs** |
+| proto → JSON: dynamic decode | 26 µs | 13 µs |
+| proto → JSON: build `Value` | 40 µs | 15 µs |
+| proto → JSON: `serde_json` serialize | 5 µs | 2 µs |
+| **proto → JSON total** | **76 µs** | **35 µs** |
+| static `prost` decode + encode | 15 µs | 6 µs |
+| applier's partial decode | 0.4 µs | 0.7 µs |
+
+So a schema-driven streaming transcoder (wire format ↔ JSON tokens, no
+`DynamicMessage`, no `Value`) should land near the static row: roughly
+5–7× on both directions. At the 1M run's kwok rates (17k pod status
+patches/s, two watch events per pod to each of 100 kwok processes, decoded
+once each) the dynamic path costs about 6 cores of a 192-core box and the
+transcoder about 1. Worth doing; not on the critical path to the run.
+
 ## Next
 
+- Phase 0 measurement 5, two replicas from one log, now that there is one
+  log to feed them (ARCHITECTURE.md §11). Next, because it is the riskiest
+  assumption in the design.
+- RocksDB log with group commit; then `first_index` goes away.
 - **Static JSON for Pod and Node**, for kwok and the harness: the
-  reflective converter is 10–20× slower than generated code. Options are
-  a schema-driven streaming transcoder (wire format ↔ JSON tokens without
-  an intermediate tree, generic over the descriptors) or generated
-  per-kind code; the transcoder covers every kind with one implementation
-  and is the first to try.
+  streaming transcoder above, generic over the descriptors so one
+  implementation covers every kind.
 - Strategic merge patch on the generated types instead of JSON, for
   kubelet's status patches.
-- Phase 0 measurement 5, two replicas from one log, now that there is one
-  log to feed them (ARCHITECTURE.md §11).
-- RocksDB log with group commit; then `first_index` goes away.
