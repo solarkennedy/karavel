@@ -50,16 +50,20 @@ pub struct StateArgs {
     pub scan_every: u64,
 }
 
-const NAME_W: usize = 11; // "pod-0000000"
-const NODE_W: usize = 10; // "node-00000"
+pub(crate) const NAME_W: usize = 11; // "pod-0000000"
+pub(crate) const NODE_W: usize = 10; // "node-00000"
+pub(crate) const TIER_W: usize = 7; // "tier-00"
 
-struct Template {
-    bytes: Vec<u8>,
+/// A pod of about `object_bytes` protobuf with the name, node and one
+/// label value at fixed offsets, so a variant costs a memcpy.
+pub(crate) struct Template {
+    pub bytes: Vec<u8>,
     name_at: usize,
     node_at: usize,
+    tier_at: usize,
 }
 
-fn template(object_bytes: usize, node: &str) -> Template {
+pub(crate) fn template(object_bytes: usize, node: &str) -> Template {
     let mut annotations = std::collections::HashMap::new();
     let mut size = 600usize;
     let mut i = 0;
@@ -78,7 +82,7 @@ fn template(object_bytes: usize, node: &str) -> Template {
             uid: Some("00000000-0000-4000-8000-000000000001".into()),
             labels: [
                 ("app".to_string(), "busybox".to_string()),
-                ("tier".to_string(), "backend".to_string()),
+                ("tier".to_string(), "tier-00".to_string()),
             ]
             .into_iter()
             .collect(),
@@ -112,16 +116,23 @@ fn template(object_bytes: usize, node: &str) -> Template {
     Template {
         name_at: find(b"pod-0000000"),
         node_at: find(node.as_bytes()),
+        tier_at: find(b"tier-00"),
         bytes,
     }
 }
 
 impl Template {
-    fn pod(&self, i: usize, node: usize) -> Bytes {
+    pub(crate) fn pod(&self, i: usize, node: usize) -> Bytes {
+        self.pod_with_tier(i, node, 0)
+    }
+
+    pub(crate) fn pod_with_tier(&self, i: usize, node: usize, tier: usize) -> Bytes {
         let mut b = self.bytes.clone();
         b[self.name_at..self.name_at + NAME_W].copy_from_slice(format!("pod-{i:07}").as_bytes());
         b[self.node_at..self.node_at + NODE_W]
             .copy_from_slice(format!("node-{node:05}").as_bytes());
+        b[self.tier_at..self.tier_at + TIER_W]
+            .copy_from_slice(format!("tier-{:02}", tier % 100).as_bytes());
         Bytes::from(b)
     }
 }

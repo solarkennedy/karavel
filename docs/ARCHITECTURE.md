@@ -1044,7 +1044,11 @@ this order:
    allocator state) shows up here as a diff, not months later as split
    brain. This runs right after the gateway lands on the state machine and
    before durability work, because it is the single riskiest assumption
-   in the design.
+   in the design. 2026-10-24: 100k pods, 2M operations (moves, deletes
+   and re-creates, 39k deliberate stale-version writes), batches of up to
+   64 on one replica and 1500 on the other, independent reader threads
+   pinning epochs: 8 full comparisons, zero divergences
+   (`phase0/determinism`). Snapshot replay joins when snapshots exist.
 
 Target hardware: one large-memory cloud box (c4d-highmem class, as k8s-1M used)
 plus a few hundred small VMs for kwok. SoftRoCE for RDMA development
