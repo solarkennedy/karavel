@@ -3,7 +3,9 @@
 //! a kubeconfig, and a client certificate per requested identity, then
 //! prints request statistics until interrupted.
 
-use karavel_gateway::{spawn_server, spawn_tls_server, DevCa, Store, TlsConfig, NAMESPACE};
+use karavel_gateway::{
+    spawn_server, spawn_tls_server, DevCa, Store, StoreOpts, TlsConfig, NAMESPACE,
+};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
@@ -31,6 +33,13 @@ pub struct GatewayArgs {
     /// Print statistics every this many seconds.
     #[arg(long, default_value_t = 5)]
     pub stats_secs: u64,
+    /// Log and snapshots; recovered on start. Without it the store is in
+    /// memory and nothing survives the process.
+    #[arg(long)]
+    pub data_dir: Option<PathBuf>,
+    /// fsync every batch before acknowledging it (durable mode).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub fsync: bool,
 }
 
 pub fn run(a: GatewayArgs) {
@@ -43,11 +52,17 @@ pub fn run(a: GatewayArgs) {
         .expect("advertise addr");
     std::fs::create_dir_all(&a.run_dir).expect("run dir");
     let dir = std::fs::canonicalize(&a.run_dir).unwrap();
-    let store = Arc::new(Store::new());
+    let store = Arc::new(Store::with_opts(StoreOpts {
+        data_dir: a.data_dir.clone(),
+        fsync: a.fsync,
+        ..StoreOpts::default()
+    }));
     for ns in ["default", "kube-system", "kube-node-lease", "kube-public"] {
-        store
-            .create(NAMESPACE, "", json!({"metadata": {"name": ns}}))
-            .unwrap();
+        if store.get(NAMESPACE, "", ns).is_none() {
+            store
+                .create(NAMESPACE, "", json!({"metadata": {"name": ns}}))
+                .unwrap();
+        }
     }
     let ca = DevCa::load_or_create(&dir);
     let scheme = if a.tls { "https" } else { "http" };
@@ -110,6 +125,9 @@ pub fn run(a: GatewayArgs) {
         );
         for u in s.unknown.lock().unwrap().iter() {
             println!("  unhandled: {u}");
+        }
+        if let Some(l) = crate::log_line(&store) {
+            println!("  {l}");
         }
     }
 }

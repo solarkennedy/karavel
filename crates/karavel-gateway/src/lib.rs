@@ -15,5 +15,5 @@ pub mod store;
 pub mod tls;
 
 pub use api::{router, spawn_server};
-pub use store::{Store, EVENT, KINDS, LEASE, NAMESPACE, NODE, POD};
+pub use store::{Store, StoreOpts, EVENT, KINDS, LEASE, NAMESPACE, NODE, POD};
 pub use tls::{spawn_tls_server, DevCa, TlsConfig};

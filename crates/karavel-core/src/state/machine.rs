@@ -298,6 +298,53 @@ impl Machine {
     pub fn arena(&self) -> &ArenaWriter {
         &self.arena
     }
+
+    /// Insert an object at an existing version, for recovery from a
+    /// snapshot: no log index is consumed and no ring record is written.
+    /// Nothing is published until `publish_loaded`.
+    pub fn load(&mut self, key: &Key, rv: u64, bytes: &[u8]) -> Result<(), ApplyError> {
+        let mut b = Batch {
+            cow: Cow {
+                arena: &mut self.arena,
+                batch: self.batch,
+                retired: &mut self.retiring,
+            },
+            index: &mut self.index,
+            ring: &self.ring,
+            interner: &self.interner,
+            next_index: &mut self.next_index,
+            next_id: &mut self.next_id,
+            free_ids: &mut self.free_ids,
+            label_buf: &mut self.label_buf,
+            stats: &self.stats,
+        };
+        let ik = b.ikey(key);
+        if b.index.get(b.cow.shared(), ik).is_some() {
+            return Err(ApplyError::AlreadyExists { current: rv });
+        }
+        let p = partial::decode(layout_of(key.kind), bytes).map_err(|e| ApplyError::Decode(e.0))?;
+        let new = derive(b.interner, &p, b.label_buf);
+        let (offset, seq) = b.cow.arena.put(key.kind, rv, bytes);
+        let id = b.alloc_id();
+        let entry = Entry {
+            offset,
+            seq,
+            rv,
+            id,
+        };
+        if b.index.upsert(&mut b.cow, ik, entry, new).is_err() {
+            b.cow.free(offset);
+            b.free_ids.push(id);
+            return Err(ApplyError::CapacityExceeded);
+        }
+        Ok(())
+    }
+
+    /// Publish everything `load` inserted, at the index the machine was
+    /// created at (`MachineOpts::first_index - 1`).
+    pub fn publish_loaded(&mut self) {
+        self.apply(&[]);
+    }
 }
 
 impl Batch<'_> {
@@ -504,7 +551,12 @@ impl Reader {
         limit: usize,
         out: &mut Vec<Record>,
     ) -> Result<u64, u64> {
-        let from = (after + 1).saturating_sub(self.first_index);
+        // Below the first index this instance holds (a restart recovered
+        // from a snapshot there) the history is gone: the caller relists.
+        if after + 1 < self.first_index {
+            return Err(self.first_index);
+        }
+        let from = after + 1 - self.first_index;
         match self.ring.read(from, limit, out) {
             Ok(_) => Ok(after.max(out.last().map(|r| r.index).unwrap_or(after))),
             Err(g) => Err(g.oldest + self.first_index),
@@ -561,6 +613,19 @@ impl Reader {
     pub fn scan(&self, mut f: impl FnMut(IKey, &[u8], u64)) -> usize {
         let _g = crossbeam_epoch::pin();
         let v = self.view();
+        v.for_each(|k, e| self.arena.with_bytes(e.offset, |b| f(k, b, e.rv)));
+        v.snap.len as usize
+    }
+
+    /// `scan` at a snapshot the caller took under a pin it still holds.
+    pub fn scan_at(&self, snap: Snap, mut f: impl FnMut(IKey, &[u8], u64)) -> usize {
+        let v = View {
+            arena: &self.arena,
+            table: self.table,
+            sets: self.sets,
+            rev: self.rev,
+            snap,
+        };
         v.for_each(|k, e| self.arena.with_bytes(e.offset, |b| f(k, b, e.rv)));
         v.snap.len as usize
     }

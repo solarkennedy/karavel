@@ -67,13 +67,17 @@ back by name; a replica-local id would have broken every set).
 
 It does not yet show:
 
-- **Replay from a snapshot.** There are no snapshots. When the RocksDB log
-  and arena snapshots exist, the harness gains a third replica that
-  crashes mid-run and rebuilds from a snapshot plus the log tail; that is
-  the case that finds state kept outside the arena.
-- **A real proposer stream.** The ops are synthetic. Capturing the ops the
-  gateway actually submits during a kwok or kubelet run and feeding them
-  to two replicas is a small addition once the log exists to record them.
+- ~~**Replay from a snapshot.**~~ Done the same day, once the log
+  existed: replica C writes every batch to disk and is rebuilt at every
+  comparison, alternately from a fresh snapshot and from an older
+  snapshot plus 250k replayed operations. 8 rebuilds, 1M operations
+  replayed, zero divergences (`durability-2026-10-24.md`). That is the
+  case that finds state kept outside the arena; the dense ids and the
+  interner are rebuilt in load order and nothing published depends on
+  them.
+- **A real proposer stream.** The ops are synthetic. The gateway's log
+  frames are exactly that stream now; feeding a recorded run to two
+  replicas is `recover` on a copy of the directory, not yet wired in.
 - **Different binaries or machines.** Both replicas are the same code in
   one process. Platform-dependent behaviour (hash seeds, float
   formatting) is not exercised; `apply()` uses neither by design (§4).
@@ -81,4 +85,4 @@ It does not yet show:
 ## Next
 
 - Keep this in the churn harness: every soak run feeds two replicas.
-- Snapshot replay as the third replica, with durability.
+- Feed a recorded gateway log (a kwok or kubelet run) to the replicas.

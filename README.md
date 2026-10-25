@@ -99,9 +99,12 @@ index, watch ring, single applier), which on its own sustains 100k
 updates/s of 10 KB pods with flat memory (`cargo run --release -p
 karavel-bench -- state`). See [`docs/phase0/`](docs/phase0/) for results.
 Two replicas fed one log with different batching and reader timing stay
-identical over 2M operations (`karavel-bench determinism`). No durability,
-no replication, and the scheduler is not yet attached to the state
-machine.
+identical over 2M operations, and a third that writes the log to disk
+and is rebuilt from a snapshot plus the log at every comparison stays
+identical too (`karavel-bench determinism`). Writes are durable the way
+etcd's are, fsynced per batch before they are applied or acknowledged,
+when the gateway is given `--data-dir`. No replication, and the scheduler
+is not yet attached to the state machine.
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the design, its open
   questions, and the alternatives that were rejected and why

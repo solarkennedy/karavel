@@ -176,10 +176,12 @@ transcoder about 1. Worth doing; not on the critical path to the run.
 
 ## Next
 
-- Phase 0 measurement 5, two replicas from one log, now that there is one
-  log to feed them (ARCHITECTURE.md §11). Next, because it is the riskiest
-  assumption in the design.
-- RocksDB log with group commit; then `first_index` goes away.
+- ~~Phase 0 measurement 5~~ done: `determinism-2026-10-24.md`.
+- ~~The durable log with group commit~~ done: `durability-2026-10-24.md`.
+  `first_index` stays as the recovery hook (snapshot index + 1); the
+  epoch-millisecond trick remains only for the in-memory mode and for
+  Lease versions, which are soft state.
+- The scheduler on the state machine, binding through the log.
 - **Static JSON for Pod and Node**, for kwok and the harness: the
   streaming transcoder above, generic over the descriptors so one
   implementation covers every kind.

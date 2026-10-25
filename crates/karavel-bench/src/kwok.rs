@@ -13,7 +13,7 @@
 
 use crate::sampler::{Sampler, Summary};
 use karavel_gateway::{
-    spawn_server, spawn_tls_server, DevCa, Store, TlsConfig, NAMESPACE, NODE, POD,
+    spawn_server, spawn_tls_server, DevCa, Store, StoreOpts, TlsConfig, NAMESPACE, NODE, POD,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -51,6 +51,12 @@ pub struct KwokArgs {
     /// Logs and kubeconfig go here (default target/kwok-run).
     #[arg(long)]
     pub run_dir: Option<PathBuf>,
+    /// Durable mode: log and snapshots here (recovered on start).
+    #[arg(long)]
+    pub data_dir: Option<PathBuf>,
+    /// fsync every batch before acknowledging it (durable mode).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub fsync: bool,
     #[arg(long, default_value_t = 600)]
     pub timeout_secs: u64,
     /// GOMAXPROCS for each kwok process (k8s-1M used 4).
@@ -232,7 +238,11 @@ fn spawn_kwok(
 
 pub fn run(a: KwokArgs) {
     let addr: std::net::SocketAddr = a.listen.parse().expect("listen addr");
-    let store = Arc::new(Store::new());
+    let store = Arc::new(Store::with_opts(StoreOpts {
+        data_dir: a.data_dir.clone(),
+        fsync: a.fsync,
+        ..StoreOpts::default()
+    }));
     let run_dir = a
         .run_dir
         .clone()
@@ -422,9 +432,23 @@ pub fn run(a: KwokArgs) {
 
     println!();
     println!(
-        "kwok against karavel-gateway: {} nodes, {} kwok proc(s), lease {}s",
-        a.nodes, a.procs, a.lease_seconds
+        "kwok against karavel-gateway: {} nodes, {} kwok proc(s), lease {}s{}",
+        a.nodes,
+        a.procs,
+        a.lease_seconds,
+        if a.data_dir.is_some() {
+            if a.fsync {
+                ", durable (fsync per batch)"
+            } else {
+                ", logged without fsync"
+            }
+        } else {
+            ", in memory"
+        }
     );
+    if let Some(l) = crate::log_line(&store) {
+        println!("{l}");
+    }
     println!(
         "{:<34} {:>12}",
         "node create (store, /s)",

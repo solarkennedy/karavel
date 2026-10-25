@@ -43,9 +43,11 @@ These are unfinished, not decided. The gateway serves stock kwok v0.8.0 and
 stock kubelet v1.37.1 with the following known holes (`phase0/kubelet`,
 `phase0/kwok`):
 
-- No durability: the state machine is in memory; a restart loses the
-  cluster and kubelet does not re-register a node the server forgot. The
-  RocksDB log follows the protobuf fast path.
+- Durability is implemented (§1 "Weaker durability than etcd": not
+  weaker, etcd's guarantee) but only when the store is given a data
+  directory; the harnesses default to in-memory, where a restart loses
+  the cluster. Snapshot transfer to a follower does not exist yet
+  (`phase0/durability`).
 - Protobuf clients (kubelet) are served the arena bytes with no
   conversion: creates of Pods and Nodes, gets, lists, watch streams.
   JSON clients (kwok, kubectl) and patches of any kind go through a

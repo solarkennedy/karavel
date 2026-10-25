@@ -6,13 +6,20 @@
 //! version and bytes, the node and label sets, the interner tables, and
 //! the per-operation results. Any divergence is something that leaked
 //! into `apply()` that is not the log.
+//!
+//! A third replica, C, is durable: it writes every batch to a log on
+//! disk before applying it, and at every comparison it is dropped and
+//! rebuilt from disk, from the log alone or from a snapshot taken just
+//! before the crash plus the log above it. Its state must equal A's too.
 
 use crate::state::{template, Template};
 use bytes::Bytes;
 use karavel_core::state::{
-    ApplyError, ArenaOpts, Entry, IKey, Key, Machine, MachineOpts, Op, Reader, KIND_POD,
+    recover, snapshot, ApplyError, ArenaOpts, Entry, IKey, Key, Log, LogOpts, Machine, MachineOpts,
+    Op, Reader, KIND_POD,
 };
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -49,10 +56,20 @@ pub struct DeterminismArgs {
     pub seed: u64,
     #[arg(long, default_value_t = 64)]
     pub chunk_mib: usize,
+    /// Largest batch the durable replica C takes.
+    #[arg(long, default_value_t = 400)]
+    pub batch_c: usize,
+    /// Where replica C keeps its log and snapshots (wiped at start).
+    #[arg(long, default_value = "target/determinism-c")]
+    pub data_dir: PathBuf,
+    /// fsync C's log per batch. Durability costs time and changes no
+    /// result, so the default is off here.
+    #[arg(long, default_value_t = false)]
+    pub fsync: bool,
 }
 
-fn machine(a: &DeterminismArgs) -> (Machine, Reader) {
-    Machine::new(MachineOpts {
+fn machine_opts(a: &DeterminismArgs) -> MachineOpts {
+    MachineOpts {
         arena: ArenaOpts {
             chunk_size: a.chunk_mib << 20,
             max_chunks: 1024,
@@ -61,7 +78,52 @@ fn machine(a: &DeterminismArgs) -> (Machine, Reader) {
         ring_capacity: 1 << 20,
         capacity: a.pods + 1024,
         first_index: 1,
-    })
+    }
+}
+
+fn machine(a: &DeterminismArgs) -> (Machine, Reader) {
+    Machine::new(machine_opts(a))
+}
+
+fn log_opts(a: &DeterminismArgs) -> LogOpts {
+    LogOpts {
+        dir: a.data_dir.clone(),
+        segment_bytes: 64 << 20,
+        fsync: a.fsync,
+    }
+}
+
+/// Replica C: a machine behind a log on disk.
+struct Durable {
+    m: Machine,
+    r: Reader,
+    log: Log,
+}
+
+impl Durable {
+    fn open(a: &DeterminismArgs) -> (Durable, karavel_core::state::RecoveryReport) {
+        let (m, r, log, rep) = recover(log_opts(a), machine_opts(a)).expect("recover C");
+        (Durable { m, r, log }, rep)
+    }
+
+    fn feed(
+        &mut self,
+        ops: &[Op],
+        max: usize,
+        rng: &mut fastrand::Rng,
+    ) -> Vec<Result<u64, ApplyError>> {
+        let mut out = Vec::with_capacity(ops.len());
+        let mut i = 0;
+        while i < ops.len() {
+            let n = rng.usize(1..=max).min(ops.len() - i);
+            self.log
+                .append(self.m.applied_index() + 1, &ops[i..i + n])
+                .expect("append C");
+            out.extend(self.m.apply(&ops[i..i + n]));
+            i += n;
+        }
+        out
+    }
 }
 
 /// Everything a replica publishes, in a comparable form: strings instead
@@ -134,12 +196,16 @@ fn capture(r: &Reader, nodes: usize, tiers: usize) -> State {
     }
 }
 
-fn diff(a: &State, b: &State) -> Vec<String> {
+/// `interner`: whether the interner tables must match id for id. They do
+/// between replicas fed the same log from empty; a replica rebuilt from a
+/// snapshot interns in scan order and never saw deleted objects' names,
+/// and nothing published depends on the ids.
+fn diff(a: &State, b: &State, interner: bool) -> Vec<String> {
     let mut out = Vec::new();
     if a.index != b.index {
         out.push(format!("index {} vs {}", a.index, b.index));
     }
-    if a.interner != b.interner {
+    if interner && a.interner != b.interner {
         let first = a
             .interner
             .iter()
@@ -215,6 +281,8 @@ pub fn run(a: DeterminismArgs) {
     let tiers = 4usize;
     let (mut ma, ra) = machine(&a);
     let (mut mb, rb) = machine(&a);
+    let _ = std::fs::remove_dir_all(&a.data_dir);
+    let (mut c, _) = Durable::open(&a);
     let tpl: Template = template(a.object_bytes, "node-00000");
     let ns: Arc<str> = Arc::from("default");
     let keys: Arc<Vec<Key>> = Arc::new(
@@ -256,16 +324,20 @@ pub fn run(a: DeterminismArgs) {
     };
     let mut rng_a = fastrand::Rng::with_seed(a.seed ^ 0xa);
     let mut rng_b = fastrand::Rng::with_seed(a.seed ^ 0xb);
+    let mut rng_c = fastrand::Rng::with_seed(a.seed ^ 0xc);
     let res_a = feed(&mut ma, &preload, a.batch_a, &mut rng_a);
     let res_b = feed(&mut mb, &preload, a.batch_b, &mut rng_b);
     assert_eq!(res_a, res_b, "preload results differ");
+    let res_c = c.feed(&preload, a.batch_c, &mut rng_c);
+    assert_eq!(res_a, res_c, "preload results differ on C");
     drop(preload);
     eprintln!(
-        "preloaded {} pods into both replicas in {:.1}s (A: {} batches, B: {} batches)",
+        "preloaded {} pods into three replicas in {:.1}s (A: {} batches, B: {} batches, C: {} batches logged)",
         a.pods,
         t0.elapsed().as_secs_f64(),
         ra.stats.batches.load(Relaxed),
-        rb.stats.batches.load(Relaxed)
+        rb.stats.batches.load(Relaxed),
+        c.r.stats.batches.load(Relaxed)
     );
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -275,6 +347,11 @@ pub fn run(a: DeterminismArgs) {
     let mut done = 0usize;
     let mut checks = 0usize;
     let mut divergences = 0usize;
+    let mut recoveries_from_snapshot = 0usize;
+    let mut ops_replayed = 0u64;
+    let mut recovery_secs = 0f64;
+    let mut snapshot_secs = 0f64;
+    let mut log_bytes = 0u64;
     let mut conflicts_expected = 0usize;
     let mut window: Vec<Op> = Vec::with_capacity(a.check_every);
     let run_start = Instant::now();
@@ -328,32 +405,66 @@ pub fn run(a: DeterminismArgs) {
         }
         let res_a = feed(&mut ma, &window, a.batch_a, &mut rng_a);
         let res_b = feed(&mut mb, &window, a.batch_b, &mut rng_b);
+        let res_c = c.feed(&window, a.batch_c, &mut rng_c);
         done += n;
         checks += 1;
         let mut problems = Vec::new();
-        if res_a != res_b {
-            let first = res_a
-                .iter()
-                .zip(&res_b)
-                .position(|(x, y)| x != y)
-                .unwrap_or(0);
-            problems.push(format!(
-                "results differ at op {first}: {:?} vs {:?}",
-                res_a[first], res_b[first]
-            ));
+        for (name, res) in [("B", &res_b), ("C", &res_c)] {
+            if &res_a != res {
+                let first = res_a
+                    .iter()
+                    .zip(res.iter())
+                    .position(|(x, y)| x != y)
+                    .unwrap_or(0);
+                problems.push(format!(
+                    "results differ at op {first}: A {:?} vs {name} {:?}",
+                    res_a[first], res[first]
+                ));
+            }
+        }
+        // Crash C: every other time, snapshot first so recovery is a
+        // snapshot plus the log above it rather than the log alone.
+        let snapped = if checks % 2 == 1 {
+            let t = Instant::now();
+            let sr = snapshot(&a.data_dir, &c.r).expect("snapshot C");
+            snapshot_secs += t.elapsed().as_secs_f64();
+            assert_eq!(sr.index, c.m.applied_index());
+            true
+        } else {
+            false
+        };
+        log_bytes += c.log.stats.bytes.load(Relaxed);
+        drop(c);
+        let (c2, rep) = Durable::open(&a);
+        c = c2;
+        recovery_secs += rep.elapsed.as_secs_f64();
+        ops_replayed += rep.ops_replayed;
+        if rep.snapshot_index > 0 {
+            recoveries_from_snapshot += 1;
         }
         let sa = capture(&ra, a.nodes, tiers);
         let sb = capture(&rb, a.nodes, tiers);
-        problems.extend(diff(&sa, &sb));
+        let sc = capture(&c.r, a.nodes, tiers);
+        problems.extend(diff(&sa, &sb, true));
+        problems.extend(diff(&sa, &sc, false).into_iter().map(|p| format!("C: {p}")));
         let rejected = res_a.iter().filter(|r| r.is_err()).count();
         eprintln!(
-            "  {:>9} ops  index {}  objects {}  rejected {}  batches A/B {}/{}  check {}",
+            "  {:>9} ops  index {}  objects {}  rejected {}  batches A/B {}/{}  C rebuilt from {} + {} ops in {:.2}s  check {}",
             done,
             sa.index,
             sa.objects.len(),
             rejected,
             ra.stats.batches.load(Relaxed),
             rb.stats.batches.load(Relaxed),
+            if snapped {
+                format!("a new snapshot at {}", rep.snapshot_index)
+            } else if rep.snapshot_index > 0 {
+                format!("the snapshot at {}", rep.snapshot_index)
+            } else {
+                "nothing".to_string()
+            },
+            rep.ops_replayed,
+            rep.elapsed.as_secs_f64(),
             if problems.is_empty() {
                 "equal"
             } else {
@@ -372,7 +483,7 @@ pub fn run(a: DeterminismArgs) {
     let reads_b = reader_b.join().unwrap();
     let secs = run_start.elapsed().as_secs_f64();
     println!();
-    println!("determinism: two replicas, one log");
+    println!("determinism: three replicas, one log (C durable, rebuilt from disk at every check)");
     println!(
         "{:<40} {:>12}",
         "pods / nodes",
@@ -417,6 +528,30 @@ pub fn run(a: DeterminismArgs) {
         format!("{:.1} / {:.1}", reads_a as f64 / 1e9, reads_b as f64 / 1e9)
     );
     println!("{:<40} {:>12}", "full comparisons", checks);
+    println!(
+        "{:<40} {:>12}",
+        "C rebuilds (with a snapshot / log only)",
+        format!(
+            "{} / {}",
+            recoveries_from_snapshot,
+            checks - recoveries_from_snapshot
+        )
+    );
+    println!("{:<40} {:>12}", "C ops replayed in total", ops_replayed);
+    println!(
+        "{:<40} {:>12}",
+        "C log bytes (MiB) / fsync",
+        format!(
+            "{} / {}",
+            (log_bytes + c.log.stats.bytes.load(Relaxed)) >> 20,
+            a.fsync
+        )
+    );
+    println!(
+        "{:<40} {:>12}",
+        "C recovery / snapshot time (s)",
+        format!("{recovery_secs:.1} / {snapshot_secs:.1}")
+    );
     println!("{:<40} {:>12}", "divergences", divergences);
     println!("{:<40} {:>12.1}", "wall seconds", secs);
     if divergences > 0 {

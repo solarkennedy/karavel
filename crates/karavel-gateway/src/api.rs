@@ -97,6 +97,10 @@ pub fn spawn_server(
     store: Arc<Store>,
     workers: usize,
 ) -> std::thread::JoinHandle<()> {
+    // Bind here so a port in use fails the caller, not a thread.
+    let std_listener =
+        std::net::TcpListener::bind(addr).unwrap_or_else(|e| panic!("bind {addr}: {e}"));
+    std_listener.set_nonblocking(true).expect("nonblocking");
     std::thread::Builder::new()
         .name("gateway".into())
         .spawn(move || {
@@ -107,7 +111,7 @@ pub fn spawn_server(
                 .build()
                 .expect("tokio runtime");
             rt.block_on(async move {
-                let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
+                let listener = tokio::net::TcpListener::from_std(std_listener).expect("listener");
                 axum::serve(listener, router(store)).await.expect("serve");
             });
         })

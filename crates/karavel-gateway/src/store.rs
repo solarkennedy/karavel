@@ -20,15 +20,16 @@ use bytes::Bytes;
 use karavel_core::state::machine::MachineStats;
 use karavel_core::state::partial::{self, Layout};
 use karavel_core::state::{
-    ApplyError, ArenaOpts, Entry, Key, Machine, MachineOpts, Op, Reader, Record, KIND_NODE,
-    KIND_POD, OP_DELETE, OP_PUT,
+    ApplyError, ArenaOpts, Entry, Key, Log, LogOpts, LogStats, Machine, MachineOpts, Op, Reader,
+    Record, RecoveryReport, SnapshotReport, KIND_NODE, KIND_POD, OP_DELETE, OP_PUT,
 };
 use karavel_k8s_proto::k8s::io::api::core::v1 as core;
 use karavel_k8s_proto::k8s::io::apimachinery::pkg::apis::meta::v1 as meta;
 use prost::Message;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
 use tokio::sync::{broadcast, oneshot, watch};
@@ -446,6 +447,16 @@ pub struct StoreOpts {
     pub ring_capacity: usize,
     /// Most operations the applier takes per batch.
     pub batch: usize,
+    /// Where the log and snapshots live. `None` is in-memory: nothing
+    /// survives the process, and versions start at the epoch millisecond
+    /// so a restart never hands out a version a watcher has seen.
+    pub data_dir: Option<PathBuf>,
+    /// A snapshot is taken after this much log has been appended since
+    /// the last one.
+    pub snapshot_log_bytes: u64,
+    /// fsync every batch before acknowledging it. Off only to measure
+    /// what durability costs.
+    pub fsync: bool,
 }
 
 impl Default for StoreOpts {
@@ -457,6 +468,9 @@ impl Default for StoreOpts {
             hugepages: false,
             ring_capacity: 1 << 22,
             batch: 4096,
+            data_dir: None,
+            snapshot_log_bytes: 1 << 30,
+            fsync: true,
         }
     }
 }
@@ -491,6 +505,21 @@ pub struct Stats {
     /// Watch records skipped because their slot was recycled before the
     /// cursor reached them (the later record carries the current state).
     pub watch_skipped: AtomicU64,
+    pub snapshots: AtomicU64,
+    /// Nanoseconds the applier spent in the last snapshot.
+    pub snapshot_ns_last: AtomicU64,
+}
+
+/// What the applier shares with the snapshot thread.
+struct Durable {
+    log: Log,
+    dir: PathBuf,
+    reader: Reader,
+    snapshot_log_bytes: u64,
+    /// Log bytes appended when the last snapshot started.
+    last_snapshot_at: u64,
+    snapshotting: Arc<AtomicBool>,
+    stats: Arc<Stats>,
 }
 
 pub struct Store {
@@ -499,6 +528,7 @@ pub struct Store {
     applied: watch::Receiver<u64>,
     leases: Leases,
     uid: AtomicU64,
+    uid_prefix: String,
     /// Objects per kind, maintained by the proposers from apply results.
     counts: Vec<AtomicU64>,
     /// Nodes and pods created here and not yet Ready / Running, for the
@@ -507,8 +537,12 @@ pub struct Store {
     /// Decoded objects by (offset, seq), shared by watch cursors so a
     /// record is decoded once however many watchers see it.
     decoded: Mutex<HashMap<(u64, u64), Arc<Obj>>>,
-    pub stats: Stats,
+    pub stats: Arc<Stats>,
     pub machine_stats: Arc<MachineStats>,
+    /// Durable mode only.
+    pub log_stats: Option<Arc<LogStats>>,
+    pub recovery: Option<RecoveryReport>,
+    data_dir: Option<PathBuf>,
 }
 
 impl Default for Store {
@@ -517,8 +551,17 @@ impl Default for Store {
     }
 }
 
-/// The applier thread: drains the queue into batches and applies them.
-fn applier(mut m: Machine, rx: mpsc::Receiver<Pending>, applied: watch::Sender<u64>, batch: usize) {
+/// The applier thread: drains the queue into batches, makes each batch
+/// durable (one fsync: the group commit), applies it, publishes, and
+/// only then answers. A request is acknowledged, and its effect
+/// visible to any reader, only once it would survive a crash.
+fn applier(
+    mut m: Machine,
+    rx: mpsc::Receiver<Pending>,
+    applied: watch::Sender<u64>,
+    batch: usize,
+    mut durable: Option<Durable>,
+) {
     let mut ops = Vec::with_capacity(batch);
     let mut replies = Vec::with_capacity(batch);
     while let Ok(p) = rx.recv() {
@@ -531,6 +574,43 @@ fn applier(mut m: Machine, rx: mpsc::Receiver<Pending>, applied: watch::Sender<u
                     replies.push(p.reply);
                 }
                 Err(_) => break,
+            }
+        }
+        if let Some(d) = durable.as_mut() {
+            if let Err(e) = d.log.append(m.applied_index() + 1, &ops) {
+                // Nothing was applied or acknowledged; the clients retry
+                // or time out, exactly as with an etcd that cannot fsync.
+                eprintln!("log append failed, batch of {} dropped: {e}", ops.len());
+                ops.clear();
+                replies.clear();
+                continue;
+            }
+            let appended = d.log.stats.bytes.load(Relaxed);
+            if appended - d.last_snapshot_at >= d.snapshot_log_bytes
+                && !d.snapshotting.swap(true, Relaxed)
+            {
+                d.last_snapshot_at = appended;
+                let (dir, reader, flag, stats) = (
+                    d.dir.clone(),
+                    d.reader.clone(),
+                    d.snapshotting.clone(),
+                    d.stats.clone(),
+                );
+                std::thread::Builder::new()
+                    .name("snapshot".into())
+                    .spawn(move || {
+                        match karavel_core::state::snapshot(&dir, &reader) {
+                            Ok(r) => {
+                                stats.snapshots.fetch_add(1, Relaxed);
+                                stats
+                                    .snapshot_ns_last
+                                    .store(r.elapsed.as_nanos() as u64, Relaxed);
+                            }
+                            Err(e) => eprintln!("snapshot failed: {e}"),
+                        }
+                        flag.store(false, Relaxed);
+                    })
+                    .expect("snapshot thread");
             }
         }
         let results = m.apply(&ops);
@@ -548,13 +628,13 @@ impl Store {
     }
 
     pub fn with_opts(o: StoreOpts) -> Self {
-        // Until the log is durable, start above any version a previous
-        // instance handed out (§4 note in `MachineOpts::first_index`).
-        let first_index = SystemTime::now()
+        // Lease versions live in their own space (soft state, never
+        // logged): start above anything a previous instance handed out.
+        let epoch_ms = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(1);
-        let (machine, reader) = Machine::new(MachineOpts {
+        let mopts = MachineOpts {
             arena: ArenaOpts {
                 chunk_size: o.arena_chunk_bytes,
                 max_chunks: o.arena_chunks,
@@ -562,15 +642,63 @@ impl Store {
             },
             ring_capacity: o.ring_capacity,
             capacity: o.capacity,
-            first_index,
-        });
+            // In-memory mode: the same trick for object versions.
+            first_index: epoch_ms,
+        };
+        let stats = Arc::new(Stats::default());
+        let mut counts: Vec<AtomicU64> = KINDS.iter().map(|_| AtomicU64::new(0)).collect();
+        let (machine, reader, durable, log_stats, recovery) = match &o.data_dir {
+            None => {
+                let (m, r) = Machine::new(mopts);
+                (m, r, None, None, None)
+            }
+            Some(dir) => {
+                let mut lo = LogOpts::new(dir);
+                lo.fsync = o.fsync;
+                let (m, r, log, report) = karavel_core::state::recover(lo, mopts)
+                    .unwrap_or_else(|e| panic!("recover {}: {e}", dir.display()));
+                eprintln!(
+                    "recovered {}: snapshot at {} ({} objects), {} frames / {} ops replayed, at index {} in {:.2}s",
+                    dir.display(),
+                    report.snapshot_index,
+                    report.snapshot_objects,
+                    report.frames_replayed,
+                    report.ops_replayed,
+                    report.applied_index,
+                    report.elapsed.as_secs_f64()
+                );
+                r.scan_entries(|ik, _| {
+                    if let Some(k) = kind_index(ik.kind) {
+                        *counts[k].get_mut() += 1;
+                    }
+                });
+                let log_stats = log.stats.clone();
+                let d = Durable {
+                    log,
+                    dir: dir.clone(),
+                    reader: r.clone(),
+                    snapshot_log_bytes: o.snapshot_log_bytes.max(1),
+                    last_snapshot_at: 0,
+                    snapshotting: Arc::new(AtomicBool::new(false)),
+                    stats: stats.clone(),
+                };
+                (m, r, Some(d), Some(log_stats), Some(report))
+            }
+        };
         let machine_stats = reader.stats.clone();
         let (tx, rx) = mpsc::channel();
         let (applied_tx, applied) = watch::channel(reader.index());
         std::thread::Builder::new()
             .name("applier".into())
-            .spawn(move || applier(machine, rx, applied_tx, o.batch.max(1)))
+            .spawn(move || applier(machine, rx, applied_tx, o.batch.max(1), durable))
             .expect("applier thread");
+        // uids are unique across restarts by a random prefix per process.
+        let rand = {
+            use std::hash::{BuildHasher, Hasher};
+            std::collections::hash_map::RandomState::new()
+                .build_hasher()
+                .finish()
+        };
         Store {
             reader,
             tx,
@@ -582,15 +710,29 @@ impl Store {
                     compacted_rv: 0,
                 }),
                 tx: broadcast::channel(1 << 16).0,
-                rv: AtomicU64::new(first_index),
+                rv: AtomicU64::new(epoch_ms),
             },
             uid: AtomicU64::new(1),
-            counts: KINDS.iter().map(|_| AtomicU64::new(0)).collect(),
+            uid_prefix: format!("{:08x}-{:04x}", rand as u32, (rand >> 32) as u16),
+            counts,
             pending_ready: Mutex::new(HashMap::new()),
             decoded: Mutex::new(HashMap::new()),
-            stats: Stats::default(),
+            stats,
             machine_stats,
+            log_stats,
+            recovery,
+            data_dir: o.data_dir,
         }
+    }
+
+    /// Take a snapshot now (durable mode), on the calling thread.
+    pub fn snapshot(&self) -> std::io::Result<SnapshotReport> {
+        let dir = self.data_dir.as_ref().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::Unsupported, "in-memory store")
+        })?;
+        let r = karavel_core::state::snapshot(dir, &self.reader)?;
+        self.stats.snapshots.fetch_add(1, Relaxed);
+        Ok(r)
     }
 
     pub fn reader(&self) -> &Reader {
@@ -827,7 +969,7 @@ impl Store {
             crate::defaults::pod(&mut v);
         }
         let uid = self.uid.fetch_add(1, Relaxed);
-        v["metadata"]["uid"] = Value::String(format!("00000000-0000-4000-8000-{uid:012x}"));
+        v["metadata"]["uid"] = Value::String(format!("{}-4000-8000-{uid:012x}", self.uid_prefix));
         v["metadata"]["creationTimestamp"] = Value::String(rfc3339_now());
         Ok((Self::key(k, &ns, &name), v))
     }
@@ -868,7 +1010,7 @@ impl Store {
             md.namespace = None;
         }
         let uid = self.uid.fetch_add(1, Relaxed);
-        md.uid = Some(format!("00000000-0000-4000-8000-{uid:012x}"));
+        md.uid = Some(format!("{}-4000-8000-{uid:012x}", self.uid_prefix));
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -1860,6 +2002,108 @@ mod tests {
         assert_eq!(ev.ty, EventType::Deleted);
         assert_eq!(ev.obj.meta.name, "n1");
         assert_eq!(rfc3339_now().len(), 20);
+    }
+
+    /// Durable mode: acknowledged writes survive a restart, from the log
+    /// alone and from a snapshot plus log; versions continue; a watch
+    /// from before the snapshot is told to relist.
+    #[test]
+    fn durable_restart() {
+        let dir = std::env::temp_dir().join(format!("karavel-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = || StoreOpts {
+            capacity: 4096,
+            arena_chunk_bytes: 1 << 22,
+            arena_chunks: 16,
+            ring_capacity: 1 << 10,
+            data_dir: Some(dir.clone()),
+            fsync: false,
+            ..StoreOpts::default()
+        };
+        let s = Arc::new(Store::with_opts(opts()));
+        assert_eq!(s.recovery.as_ref().unwrap().applied_index, 0);
+        let n1 = s
+            .create(NODE, "", json!({"metadata": {"name": "n1"}}))
+            .unwrap();
+        assert_eq!(n1.rv, 1);
+        let p1 = s
+            .create(
+                POD,
+                "default",
+                json!({"metadata": {"name": "p1"}, "spec": {"nodeName": "n1", "containers": [{"name": "c", "image": "x"}]}}),
+            )
+            .unwrap();
+        let patch = br#"{"status":{"phase":"Running"}}"#;
+        let p1b = rt()
+            .block_on(s.patch(
+                POD,
+                "default",
+                "p1",
+                "application/merge-patch+json",
+                patch,
+                true,
+            ))
+            .unwrap();
+        let p2 = s
+            .create(POD, "default", json!({"metadata": {"name": "p2"}, "spec": {"containers": [{"name": "c", "image": "x"}]}}))
+            .unwrap();
+        rt().block_on(s.delete(POD, "default", "p2", Some(0)))
+            .unwrap();
+        let rv_end = s.current_rv();
+        let json_before = s.get(POD, "default", "p1").unwrap().json();
+        drop((s, n1, p1, p2));
+
+        // Log only.
+        let s = Arc::new(Store::with_opts(opts()));
+        let rec = s.recovery.clone().unwrap();
+        assert_eq!(rec.snapshot_index, 0);
+        assert_eq!(rec.applied_index, rv_end);
+        assert_eq!(s.current_rv(), rv_end);
+        assert_eq!(s.count(POD), 1);
+        assert_eq!(s.count(NODE), 1);
+        let got = s.get(POD, "default", "p1").unwrap();
+        assert_eq!(got.rv, p1b.rv);
+        assert!(got.meta.ready);
+        assert_eq!(got.json(), json_before);
+        assert!(s.get(POD, "default", "p2").is_none());
+        assert_eq!(s.list(POD, None, &Filter::default()).1.len(), 1);
+        // Versions continue from where they were.
+        let n2 = s
+            .create(NODE, "", json!({"metadata": {"name": "n2"}}))
+            .unwrap();
+        assert_eq!(n2.rv, rv_end + 1);
+        // Snapshot, then more writes, then restart from both.
+        let sr = s.snapshot().unwrap();
+        assert_eq!(sr.index, rv_end + 1);
+        assert_eq!(sr.objects, 3);
+        let n3 = s
+            .create(NODE, "", json!({"metadata": {"name": "n3"}}))
+            .unwrap();
+        drop(s);
+        let s = Arc::new(Store::with_opts(opts()));
+        let rec = s.recovery.clone().unwrap();
+        assert_eq!(rec.snapshot_index, rv_end + 1);
+        assert_eq!(rec.snapshot_objects, 3);
+        assert_eq!(rec.ops_replayed, 1);
+        assert_eq!(s.current_rv(), n3.rv);
+        assert_eq!(s.count(NODE), 3);
+        assert_eq!(s.get(NODE, "", "n3").unwrap().rv, n3.rv);
+        assert_eq!(s.get(POD, "default", "p1").unwrap().json(), json_before);
+        // History below the snapshot is gone: relist. From it: fine.
+        match s.watch(NODE, None, &Filter::default(), 1) {
+            Err(e) => assert_eq!(e.code, 410),
+            Ok(_) => panic!("watch below the snapshot must be Gone"),
+        }
+        let (replay, mut rx) = s.watch(NODE, None, &Filter::default(), rv_end + 1).unwrap();
+        assert!(replay.is_empty());
+        let ev = rt().block_on(rx.recv()).unwrap();
+        assert_eq!(ev.obj.meta.name, "n3");
+        // uids differ per process, so a recreated name never reuses one.
+        let p3 = s
+            .create(POD, "default", json!({"metadata": {"generateName": "g-"}, "spec": {"containers": [{"name": "c", "image": "x"}]}}))
+            .unwrap();
+        assert!(p3.meta.name.starts_with("g-"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
