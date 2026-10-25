@@ -20,8 +20,8 @@ use bytes::Bytes;
 use karavel_core::state::machine::MachineStats;
 use karavel_core::state::partial::{self, Layout};
 use karavel_core::state::{
-    ApplyError, ArenaOpts, Entry, Key, Log, LogOpts, LogStats, Machine, MachineOpts, Op, Reader,
-    Record, RecoveryReport, SnapshotReport, KIND_NODE, KIND_POD, OP_DELETE, OP_PUT,
+    ApplyError, ArenaOpts, Entry, Key, Log, LogHandle, LogOpts, LogStats, Machine, MachineOpts, Op,
+    Reader, Record, RecoveryReport, SnapshotReport, KIND_NODE, KIND_POD, OP_DELETE, OP_PUT,
 };
 use karavel_k8s_proto::k8s::io::api::core::v1 as core;
 use karavel_k8s_proto::k8s::io::apimachinery::pkg::apis::meta::v1 as meta;
@@ -513,7 +513,7 @@ pub struct Stats {
 /// What the applier shares with the snapshot thread.
 struct Durable {
     log: Log,
-    dir: PathBuf,
+    handle: LogHandle,
     reader: Reader,
     snapshot_log_bytes: u64,
     /// Log bytes appended when the last snapshot started.
@@ -542,7 +542,7 @@ pub struct Store {
     /// Durable mode only.
     pub log_stats: Option<Arc<LogStats>>,
     pub recovery: Option<RecoveryReport>,
-    data_dir: Option<PathBuf>,
+    log_handle: Option<LogHandle>,
 }
 
 impl Default for Store {
@@ -578,20 +578,22 @@ fn applier(
         }
         if let Some(d) = durable.as_mut() {
             if let Err(e) = d.log.append(m.applied_index() + 1, &ops) {
-                // Nothing was applied or acknowledged; the clients retry
-                // or time out, exactly as with an etcd that cannot fsync.
-                eprintln!("log append failed, batch of {} dropped: {e}", ops.len());
-                ops.clear();
-                replies.clear();
-                continue;
+                // The batch may or may not be on disk and the store can
+                // no longer promise anything about later writes either
+                // (a failed fsync is not retryable). Stop, as etcd does.
+                eprintln!(
+                    "fatal: log write failed, batch of {} not applied: {e}",
+                    ops.len()
+                );
+                std::process::abort();
             }
             let appended = d.log.stats.bytes.load(Relaxed);
             if appended - d.last_snapshot_at >= d.snapshot_log_bytes
                 && !d.snapshotting.swap(true, Relaxed)
             {
                 d.last_snapshot_at = appended;
-                let (dir, reader, flag, stats) = (
-                    d.dir.clone(),
+                let (handle, reader, flag, stats) = (
+                    d.handle.clone(),
                     d.reader.clone(),
                     d.snapshotting.clone(),
                     d.stats.clone(),
@@ -599,7 +601,7 @@ fn applier(
                 std::thread::Builder::new()
                     .name("snapshot".into())
                     .spawn(move || {
-                        match karavel_core::state::snapshot(&dir, &reader) {
+                        match karavel_core::state::snapshot(&handle, &reader) {
                             Ok(r) => {
                                 stats.snapshots.fetch_add(1, Relaxed);
                                 stats
@@ -647,6 +649,7 @@ impl Store {
         };
         let stats = Arc::new(Stats::default());
         let mut counts: Vec<AtomicU64> = KINDS.iter().map(|_| AtomicU64::new(0)).collect();
+        let mut log_handle = None;
         let (machine, reader, durable, log_stats, recovery) = match &o.data_dir {
             None => {
                 let (m, r) = Machine::new(mopts);
@@ -673,9 +676,11 @@ impl Store {
                     }
                 });
                 let log_stats = log.stats.clone();
+                let handle = log.handle();
+                log_handle = Some(handle.clone());
                 let d = Durable {
                     log,
-                    dir: dir.clone(),
+                    handle,
                     reader: r.clone(),
                     snapshot_log_bytes: o.snapshot_log_bytes.max(1),
                     last_snapshot_at: 0,
@@ -721,16 +726,16 @@ impl Store {
             machine_stats,
             log_stats,
             recovery,
-            data_dir: o.data_dir,
+            log_handle,
         }
     }
 
     /// Take a snapshot now (durable mode), on the calling thread.
     pub fn snapshot(&self) -> std::io::Result<SnapshotReport> {
-        let dir = self.data_dir.as_ref().ok_or_else(|| {
+        let h = self.log_handle.as_ref().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::Unsupported, "in-memory store")
         })?;
-        let r = karavel_core::state::snapshot(dir, &self.reader)?;
+        let r = karavel_core::state::snapshot(h, &self.reader)?;
         self.stats.snapshots.fetch_add(1, Relaxed);
         Ok(r)
     }

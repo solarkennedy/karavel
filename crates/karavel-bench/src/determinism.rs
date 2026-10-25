@@ -88,7 +88,6 @@ fn machine(a: &DeterminismArgs) -> (Machine, Reader) {
 fn log_opts(a: &DeterminismArgs) -> LogOpts {
     LogOpts {
         dir: a.data_dir.clone(),
-        segment_bytes: 64 << 20,
         fsync: a.fsync,
     }
 }
@@ -426,7 +425,7 @@ pub fn run(a: DeterminismArgs) {
         // snapshot plus the log above it rather than the log alone.
         let snapped = if checks % 2 == 1 {
             let t = Instant::now();
-            let sr = snapshot(&a.data_dir, &c.r).expect("snapshot C");
+            let sr = snapshot(&c.log.handle(), &c.r).expect("snapshot C");
             snapshot_secs += t.elapsed().as_secs_f64();
             assert_eq!(sr.index, c.m.applied_index());
             true

@@ -102,8 +102,10 @@ Two replicas fed one log with different batching and reader timing stay
 identical over 2M operations, and a third that writes the log to disk
 and is rebuilt from a snapshot plus the log at every comparison stays
 identical too (`karavel-bench determinism`). Writes are durable the way
-etcd's are, fsynced per batch before they are applied or acknowledged,
-when the gateway is given `--data-dir`. No replication, and the scheduler
+etcd's are, one synced RocksDB write per batch before it is applied or
+acknowledged, when the gateway is given `--data-dir` (building RocksDB
+needs `clang` and `libclang`; set `LIBCLANG_PATH` if bindgen cannot find
+it). No replication, and the scheduler
 is not yet attached to the state machine.
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the design, its open

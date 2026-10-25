@@ -267,7 +267,7 @@ stops the writer.
 | Layer | Choice | Rationale |
 |---|---|---|
 | Consensus | `openraft` (transport-agnostic) or `raft-rs` | Raft is a solved library; writing one is not the project |
-| Durable log + snapshots | Our own append-only segmented log and snapshot files, group commit (`state/log.rs`, 2026-10-24) | k8s-1M measured fsync capping a single store at ~100k/s; one fsync per applied batch is the answer. The log is only read sequentially and the object set only as a whole, so a keyed store (RocksDB, as first planned; `redb`) buys nothing and costs write amplification (§13) |
+| Durable log + snapshots | RocksDB, group commit (`state/log.rs`, 2026-10-24) | k8s-1M measured fsync capping a single store at ~100k/s; one synced write per applied batch is the answer. A write-ahead log is historically hard to get right (torn tails, fsync error semantics, directory durability); RocksDB's has the field exposure ours never will. `redb` is single-writer with per-commit fsync and rejected (§13) |
 | Transport | UCX behind a `Transport` trait | §7 |
 
 What remains for us to write is the state machine. That is the only part that is
@@ -383,16 +383,17 @@ largest item, the copy is 1.8 µs (`docs/phase0/state-2026-10-22.md`).
 ### Snapshots are log compaction
 
 Objects are immutable and versioned, so the log after index N is already the
-incremental delta from a snapshot at N. The log is a sequence of frames, one
-per applied batch, in segment files named by their first index; a snapshot
-is a file holding the live object set at N, written by a reader under an
-epoch pin that walks the index at N and reads the arena with no copy, while
-the applier keeps going. Segments wholly below N are deleted once the
-snapshot is in place. Recovery loads the object set into the arena at its
-recorded versions and replays the frames above N, checking each frame's
-recorded start index against the machine (`phase0/durability`). Follower
-catch-up ships the snapshot file — tens of GB, hence the transfer-policy
-open question.
+incremental delta from a snapshot at N. RocksDB holds the log as one column
+family (frame sequence number → the proposed batch), the current snapshot's
+index in a `meta` family, and the live object set at N in a `snap-N`
+family, written by a reader under an epoch pin that walks the index at N and
+reads the arena with no copy, while the applier keeps going. One synced
+write of the `meta` key makes the snapshot current; frames at or below N
+and older snapshot families are then deleted. Recovery loads the object set
+into the arena at its recorded versions and replays the frames above N,
+checking each frame's recorded start index against the machine
+(`phase0/durability`). Follower catch-up ships a RocksDB checkpoint — tens
+of GB, hence the transfer-policy open question.
 
 ### Durability
 
@@ -406,13 +407,16 @@ observe. Note the reference run is *weaker* than this: k8s-1M ran
 `mem_etcd`, an in-memory store with no fsync, so the k8s-1M benchmark
 here runs with durability on and the comparison favours upstream.
 
-Implemented 2026-10-24 (`state/log.rs`, `phase0/durability`): the applier
-appends the batch as one frame, fsyncs, applies, publishes, and only then
-answers, so nothing is visible or acknowledged before it is durable. One
-fsync per applied batch; **one policy for every entry** — a per-kind
-no-fsync flag is meaningless when fsync is per batch. Quorum-without-fsync
-stays a later experiment, not a v1 option. The frame holds the *proposed*
-batch, conflicts included, so replay reproduces the original results and a
+Implemented 2026-10-24 on RocksDB (`state/log.rs`, `phase0/durability`):
+the applier writes the batch as one frame with `sync = true`, applies,
+publishes, and only then answers, so nothing is visible or acknowledged
+before it is durable. One synced write per applied batch; **one policy for
+every entry** — a per-kind no-fsync flag is meaningless when fsync is per
+batch. A failed synced write aborts the process: the data may or may not be
+on disk and a later fsync cannot be trusted to say, which is also why etcd
+and RocksDB itself stop on one. Quorum-without-fsync stays a later
+experiment, not a v1 option. The frame holds the *proposed* batch,
+conflicts included, so replay reproduces the original results and a
 restart doubles as a determinism check (§11 measurement 5).
 
 **Events go in the log** *(by recommendation)* like everything else, with
@@ -1157,8 +1161,8 @@ ClusterLoader2 density and load.
 | Per-node RDMA to every kubelet | Worker nodes do not need the fast path; this is what forced the deleted relay tier and the DC dependency. A relay tier returned as `karavel-gateway` (§6b) for a different reason: terminating 1M TLS streams and fanning out, over TCP |
 | Lease renewals as log entries | 100k entries/s spent on the least interesting write in the system, forcing the durability question for the worst case. Heartbeats are soft state; only transitions are logged (§4) |
 | UCX between the Go north door and core | For colocated processes mmap is the floor; UCX would add cgo and a progress thread on the data path. UCX is core-to-core only (§8) |
-| `redb` for the durable log | Single-writer, per-commit fsync; will not sustain 100k commits/s. Our own log with group commit (§4) |
-| RocksDB for the durable log (the plan until 2026-10-24) | The log is appended and read back sequentially, the object set is written and read as a whole; nothing is ever looked up by key. An LSM store would add write amplification, a compaction thread beside the applier, and a C++ build, and its WAL *is* the append-only file we write ourselves. Follower catch-up by RocksDB checkpoint becomes a snapshot file, the same tens of GB (§4, `phase0/durability`) |
+| `redb` for the durable log | Single-writer, per-commit fsync; will not sustain 100k commits/s. RocksDB with group commit (§4) |
+| Our own append-only log files instead of RocksDB | Built and measured on 2026-10-24 (500 lines: segments, CRC per frame, fsync per frame, torn-tail truncation), then replaced the same day. The access pattern is purely sequential, so a keyed store buys nothing *functionally*; but a write-ahead log is where silent loss of acknowledged writes hides (fsync error semantics, half-written segment headers, directory durability), and the only cure is field exposure, which RocksDB's WAL has and ours never would. The C++ build and the compaction thread are the price of not being the ones who find those bugs (`phase0/durability`) |
 | Cap'n Proto (or FlatBuffers) as the arena format | Would give true zero-copy field access and remove the applier's 1–2 µs partial decode. Costs a schema generator for every Kubernetes kind, conversion at both doors, 1.5–2× memory and replication bandwidth (unpacked), and the etcd-bytes import property. The decode it removes is a minority of a 3–5 µs apply and the scheduler already avoids it via the columnar index. Revisit with Phase 0's decode number or if Tier C controllers beyond the scheduler become a priority; this is a v1-only decision in practice |
 | A custom Karavel agent and south protocol | Would have been faster per node, but forfeits stock kubelet and kwok, and with them the apples-to-apples k8s-1M comparison and every existing node-side tool. The kubelet's API subset is small enough to serve natively in Rust (§6b) |
 | Serving the kubelet API from the Go north door | Exactly the component k8s-1M measured as the ceiling: watch cache contention, Go GC, 256 GiB heaps. The north door accepts intent; the gateway serves nodes (§6b) |

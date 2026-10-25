@@ -13,6 +13,8 @@ pub mod table;
 
 pub use arena::{ArenaOpts, ArenaShared, ArenaWriter};
 pub use index::{Entry, IKey, Key, Snap, View, SET_LABEL, SET_NODE};
-pub use log::{recover, snapshot, Log, LogOpts, LogStats, RecoveryReport, SnapshotReport};
+pub use log::{
+    recover, snapshot, Log, LogHandle, LogOpts, LogStats, RecoveryReport, SnapshotReport,
+};
 pub use machine::{ApplyError, Machine, MachineOpts, Op, Reader, KIND_NODE, KIND_OTHER, KIND_POD};
 pub use ring::{Record, Ring, OP_DELETE, OP_PUT};

@@ -15,4 +15,4 @@ crossbeam-epoch = "0.9"
 crossbeam-queue = "0.3"
 libc = "0.2"
 arc-swap = "1.9.3"
-crc32fast = "1"
+rocksdb = { version = "0.25", default-features = false }

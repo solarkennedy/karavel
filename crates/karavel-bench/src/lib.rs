@@ -17,12 +17,11 @@ pub fn log_line(store: &karavel_gateway::Store) -> Option<String> {
     let l = store.log_stats.as_ref()?;
     let frames = l.frames.load(Relaxed).max(1);
     Some(format!(
-        "log: frames={} bytes={}MiB fsync_avg={}us fsync_max={}us segments={} snapshots={} last_snapshot={}ms",
+        "log: frames={} bytes={}MiB synced_write_avg={}us synced_write_max={}us snapshots={} last_snapshot={}ms",
         l.frames.load(Relaxed),
         l.bytes.load(Relaxed) >> 20,
-        l.fsync_ns_total.load(Relaxed) / frames / 1000,
-        l.fsync_ns_max.load(Relaxed) / 1000,
-        l.segments_started.load(Relaxed),
+        l.write_ns_total.load(Relaxed) / frames / 1000,
+        l.write_ns_max.load(Relaxed) / 1000,
         store.stats.snapshots.load(Relaxed),
         store.stats.snapshot_ns_last.load(Relaxed) / 1_000_000,
     ))
