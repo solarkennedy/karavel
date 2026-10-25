@@ -2,18 +2,33 @@
 
 The k8s-1M shape (ARCHITECTURE.md §6 "What the k8s-1M run has to show"),
 on one core box plus a kwok fleet, with the harness that already runs on
-the laptop and the NAS. Nothing here is specific to a cloud: it needs
-Linux hosts reachable by ssh with passwordless sudo-free execution, and
-the binaries built for their glibc.
+the laptop and the NAS, and the stock comparison on the same boxes.
+`hack/cloud/gcp.sh` takes it from an empty GCP project to results and
+back to nothing billing; `hack/cloud/stage.sh` (one stage, run on the
+core box) and `hack/cloud/kwok-fleet.sh` (the fleet) need only Linux
+hosts reachable by ssh, so they also run off GCP.
 
-Status 2026-10-25: the pieces (external kwok mode, the fleet script, the
-cross-build) are tested with the laptop as the core box and the Synology
-as the one kwok host: 2000 nodes in two kwok processes on the NAS went
-Ready against the laptop's gateway over the LAN, renewed at the expected
-rate (194/s measured, 196 expected), and 2000 pods were scheduled
-in-process and reported Running by the remote kwok. The provisioning
-commands below are written from the k8s-1M write-up and the GCP docs and
-have **not been run**; the first real run will correct them.
+Status 2026-10-25: **nothing here has run on GCP.** What has been checked:
+
+- The pieces (external kwok mode, the fleet script, the plain release
+  build) were tested with the laptop as the core box and the Synology as
+  the one kwok host: 2000 nodes in two kwok processes on the NAS went
+  Ready against the laptop's gateway over the LAN, renewed at the
+  expected rate (194/s measured, 196 expected), and 2000 pods were
+  scheduled in-process and reported Running by the remote kwok.
+- `stage.sh` ran all three stage kinds (`karavel`, `gateway`, `stock`)
+  end to end on the laptop at 300 nodes, with a stand-in `ssh` that runs
+  the "remote" command locally: fleet start, samplers, driver, log
+  collection, stop. `gcp.sh up / status / up` after a simulated spot
+  reclaim `/ cost / down`, the bundle, and the summaries ran against a
+  stand-in `gcloud` that records its arguments. `bash -n` and
+  `shellcheck -S warning` are clean on all three scripts.
+- gcloud flags, the image family, C4D shapes, disks, zones, prices and
+  quota names were checked against the GCP docs on 2026-10-25 (list
+  under "Unverified" for what the docs did not settle).
+
+The largest kwok end-to-end run so far is 50k nodes on the laptop. Take
+the climb in stages.
 
 ## Shape
 
@@ -29,78 +44,272 @@ kwok CPU is the cost item: ~1.6 ms per request on the NAS's Ryzen, so
 100k renewals/s plus pod status is 150–300 cores of kwok. The fleet size
 is set by that, not by the control plane.
 
-## Steps
+What gcp.sh creates (all labelled `purpose=karavel-bench`, zone
+`us-central1-a` unless `ZONE=`):
 
-1. **Build for the hosts' glibc.** `cargo zigbuild --release -p
-   karavel-bench --target x86_64-unknown-linux-gnu.2.36` (or whatever
-   `ldd --version` says on the image; Ubuntu 24.04 is 2.39 and the plain
-   build works). `hack/fetch-tools.sh` for kwok.
-2. **Provision** (GCP, untested):
-   ```
-   gcloud compute instances create core --machine-type c4d-highmem-192 \
-     --zone us-central1-a --image-family ubuntu-2404-lts-amd64 --image-project ubuntu-os-cloud \
-     --boot-disk-size 200GB --boot-disk-type hyperdisk-balanced
-   for i in 0 1 2 3 4 5 6; do
-     gcloud compute instances create kwok-$i --machine-type c4d-standard-32 \
-       --zone us-central1-a --provisioning-model SPOT \
-       --image-family ubuntu-2404-lts-amd64 --image-project ubuntu-os-cloud
-   done
-   ```
-   The core box needs port 6443 open to the kwok hosts (same VPC: default
-   allow-internal). Note the core box's internal IP.
-3. **Core box:** copy `karavel-bench` and start the harness in external
-   mode. It creates the nodes, writes `run/kubeconfig-<g>` for each group,
-   then waits for every node to report Ready:
-   ```
-   ./karavel-bench kwok --external --tls --scheduler \
-     --nodes 1000000 --procs 224 --pods-per-node 32 \
-     --listen 0.0.0.0:6443 --advertise <core-internal-ip>:6443 \
-     --workers 32 --sched-threads 8 \
-     --data-dir /data/karavel --fsync true \
-     --heartbeat-secs 300 --timeout-secs 3600 --run-dir run
-   ```
-   `--procs` is the number of kwok processes in the whole fleet; the
-   harness only mints that many identities.
-4. **Fleet** (from the laptop, or the core box):
-   ```
-   GOMAXPROCS=4 hack/cloud/kwok-fleet.sh start run 224 kwok-0 kwok-1 ... kwok-6
-   ```
-   Host *h* runs the groups `g ≡ h (mod 7)`. `kwok-fleet.sh cpu <hosts>`
-   reads kwok CPU seconds per host (the harness cannot see them).
-5. **Read the result.** The harness prints, as today: node Ready latency,
-   the heartbeat window (lease renewals/s against the expected rate,
-   gateway µs per request, cores), pod creation → Running latency and
-   throughput, scheduler stats, log stats. Against the pass table:
+| instance | type | vCPU / memory | model | disks |
+|---|---|---|---|---|
+| `karavel-core` | c4d-highmem-192 | 192 / 1,512 GB | on demand (it holds the durable log) | 100 GB hyperdisk-balanced boot; 300 GB hyperdisk-balanced data at `/data`, 20k IOPS, 600 MiB/s |
+| `karavel-kwok-0..6` | c4d-standard-32 | 32 / 124 GB | spot, termination action DELETE | 50 GB hyperdisk-balanced boot |
 
-   | criterion | from |
-   |---|---|
-   | 1M nodes Ready, all renewing | `all N nodes Ready after`, `lease renewals/s` ≈ expected |
-   | 100k renewals/s on one box | the heartbeat window, with `gateway cores (window)` |
-   | 1M pods Running at ≥ 17k pods/s | the pod section's rate and p50/p99 to Running |
-   | placement | `karavel-bench soak`'s checks, or `kubectl` against the gateway |
-   | ≤ 192 control-plane cores | `gateway cores (window)` plus the scheduler threads |
-   | core restart mid-run | `karavel-bench soak --external` (to do: the soak does not have the external mode yet) |
+Ubuntu 24.04 (`ubuntu-2404-lts-amd64` from `ubuntu-os-cloud`, glibc 2.39,
+the same as the laptop, so the plain `cargo build --release` binary runs;
+setup checks and stops if the image's glibc is older). C4D takes only
+Hyperdisk (no Persistent Disk) and only gVNIC, both set explicitly. The
+default VPC's `default-allow-internal` (10.128.0.0/9, all ports) carries
+6443 from the kwok hosts; if a project lacks it or `default-allow-ssh`,
+`up` creates `karavel-allow-internal` / `karavel-allow-ssh` (from
+`SSH_SOURCE`, default 0.0.0.0/0) and `down` deletes them.
 
-6. **Tear down.** `kwok-fleet.sh stop <hosts>`, then `gcloud compute
-   instances delete ...`. Spot kwok hosts can be reclaimed mid-run; the
-   harness tolerates kwok dying (nodes go Unknown, see
-   `docs/phase0/soak`), the measurement does not.
+## Before the first run (once per account)
 
-## The comparison run
+1. **Account and billing.** A free-trial account cannot request quota
+   increases: upgrade it to a paid billing account first (the trial
+   credit still applies).
+2. **Project and gcloud.** Install the gcloud CLI, then
+   ```
+   gcloud auth login
+   gcloud projects create <id>        # or use an existing one; link billing in the console
+   gcloud config set project <id>
+   ```
+   `gcp.sh up` enables the Compute Engine API itself
+   (`gcloud services enable compute.googleapis.com`).
+3. **Quotas.** A new project's defaults will not fit 192 + 224 C4D vCPUs.
+   `hack/cloud/gcp.sh quota` prints what the region reports; request
+   increases in the console (IAM & Admin → Quotas, region us-central1):
 
-Stock Kubernetes with the same knobs, on the same boxes, is the other
-half of the deliverable: `hack/stock/control-plane.sh start <run-dir>
-<core-ip> <procs>` brings up etcd, kube-apiserver, kube-scheduler and
-kube-controller-manager from the pinned release on the core box, the
-same `kwok-fleet.sh` runs the fleet against it, and `hack/stock/driver`
-(client-go) drives the k8s-1M shape against either side and measures
-from the outside (`docs/phase0/stock-comparison-2026-10-25.md`). For the
-Karavel side of that run use `karavel-bench gateway --scheduler
---client kwok-0,...,admin` rather than the kwok harness, so both are
-measured by the same driver. k8s-1M's own numbers (14k pods/s on 5
-apiservers and ~8,700 scheduler cores) stand beside both.
+   | quota | metric | need |
+   |---|---|---|
+   | C4D CPUs (per VM family) | `CPUS_PER_VM_FAMILY`, `vm_family=C4D` | 416 (192 core + 7 × 32 spot), or 192 if the region has a preemptible quota |
+   | Preemptible CPUs | `PREEMPTIBLE_CPUS` | 224, only if granted: once a region has it, Spot VMs draw from it and only from it |
+   | CPUs (all regions) | global, on some new accounts | ≥ 416 |
+   | In-use IP addresses | `IN_USE_ADDRESSES` | 8 |
+   | Hyperdisk Balanced capacity / IOPS / throughput | `HDB-TOTAL-GB`, `HDB-TOTAL-IOPS`, `HDB-TOTAL-THROUGHPUT` | 800 GB; above the free per-disk baseline (3,000 IOPS, 140 MiB/s, which does not count): ~20k IOPS, ~1,150 MiB/s (data disk plus the boot disks' size-based defaults) |
+
+   C4D's CPUs are their own pool, not the regional `CPUS` quota (that one
+   covers N1/E2 only). Increases on a new account can take a day or need
+   a short justification; ask before the session, not during it.
+4. **Local tools.** `cargo`, `go` (to build `stock-driver`), `ssh`,
+   `ssh-keygen`, `strip`. Nothing else: the stock binaries are fetched on
+   the core box by `hack/fetch-tools.sh` (`TOOLS_FROM=local` uploads the
+   laptop's `target/tools` instead).
 
 ## Cost
 
-Order of $20/h on demand, ~$7/h with spot kwok hosts (memory note,
-2026-10-24): a run with setup is tens of dollars. The operator provisions.
+us-central1 list prices, USD per hour, fetched 2026-10-25 (spot prices
+move up to daily; check the pricing page before a long session):
+
+| item | on demand | spot |
+|---|---|---|
+| c4d-highmem-192 (core) | 11.95 | 5.06 |
+| c4d-standard-32 (one kwok host) | 1.51 | 0.64 |
+| 7 kwok hosts | 10.58 | 4.48 |
+| core data disk (300 GB, 20k IOPS, 600 MiB/s) + boot disks | ~0.23 | |
+| external IPv4 | 0.005 each | 0.0025 each |
+| **this shape (core on demand, kwok spot)** | | **~$16.7/h** |
+| everything on demand | ~$22.8/h | |
+| everything spot (`CORE_SPOT=1`, not recommended: a reclaim takes the log) | | ~$9.8/h |
+
+The core box is the cost, not the fleet (the earlier "~$7/h with spot
+kwok" note was wrong). A session of setup, disk check and the three-stage
+climb on both sides is a few hours: budget **$50–100**, and run `down`
+the moment it is over; nothing is worth leaving up overnight.
+`gcp.sh cost` gives a rough running figure from a local ledger of
+creates and deletes; the billing console is the truth.
+
+## Steps
+
+All from the laptop, in the repo:
+
+```
+hack/cloud/gcp.sh up            # core + 7 spot kwok hosts, ssh key target/gcp/id_ed25519, waits for ssh
+hack/cloud/gcp.sh setup         # build, ship, limits, /data, fetch the stock release on the core; prints glibc/nproc/memory/nofile
+hack/cloud/gcp.sh disk-check    # fdatasync latency of /data (fio at 4k/64k/1m + dd); saved to target/gcp/disk-check.txt
+hack/cloud/gcp.sh run-karavel 100000
+hack/cloud/gcp.sh run-driver 100000     # gateway-100000 then stock-100000
+...                                     # the climb below
+hack/cloud/gcp.sh down          # asks, deletes, verifies nothing is left
+```
+
+- **up** is idempotent: it creates only what is missing (a reclaimed
+  spot host), starts a stopped core, and rewrites `target/gcp/ssh_config`
+  (aliases `core`, `kwok-0..6` → external IPs). Instances get the key
+  through `ssh-keys` metadata and `enable-oslogin=FALSE`, so plain
+  `ssh -F target/gcp/ssh_config core` works; `gcp.sh ssh core` is that.
+  A spot capacity error can create some kwok hosts and not others: run
+  `up` again, or another zone (`ZONE=`, C4D is in us-central1-a/b/c/f,
+  us-east1/4/5, us-west1/3/4, europe-west1/2/3/4 and more).
+- **setup** copies the repo layout `stage.sh` expects to `~/karavel` on
+  the core (karavel-bench with debug info stripped but symbols kept,
+  stock-driver, the scripts, the kwok stages: ~60 MB; skipped when
+  unchanged), raises `nofile` to 1048576 on every host
+  (`/etc/security/limits.d/90-karavel.conf`, applies to new ssh
+  sessions) plus `vm.max_map_count` and the listen backlog, formats and
+  mounts the data disk at `/data`, and gives the core an ssh key and
+  `~/.ssh/config` for the kwok hosts' internal addresses: the fleet is
+  started from the core, so kwok (87 MB per host) crosses the VPC, not
+  the laptop's uplink. Run it again after `up` recreated a host.
+- **disk-check** before any stage: Karavel fsyncs once per applier batch
+  and etcd once per commit, so the fdatasync latency at 4k–1m bounds
+  both sides' write rate. Put the number in the write-up next to the
+  stage results. If it is poor (≫ 1 ms), `DATA_DISK=lssd
+  CORE_TYPE=c4d-highmem-192-lssd` puts `/data` on the first of the
+  machine type's local Titanium SSDs (lost when the VM stops; fine for a
+  benchmark, say so in the write-up; set `PRICE_CORE` for `cost`, the
+  -lssd price was not looked up).
+- **run-\*** start `stage.sh` on the core under `nohup setsid` and follow
+  it; Ctrl-C or a sleeping laptop stops the following, not the stage.
+  `gcp.sh wait <stage>` reattaches, and the stage is collected into
+  `target/gcp/results/<stage>/` with a `summary.md` when it ends.
+  `WAIT=0` only starts it. One stage at a time (a lock on the core).
+
+### The stages
+
+Each stage starts from an empty `/data`, runs all 224 kwok processes over
+the 7 hosts, and leaves `~/results/<stage>` on the core:
+
+| command | what runs on the core | measured by |
+|---|---|---|
+| `run-karavel <n>` | `karavel-bench kwok --external --tls --scheduler --data-dir /data/karavel --fsync true`, nodes and pods created in-process | the harness (its usual output: Ready latency, heartbeat window, pods to Running, scheduler, log stats) |
+| `run-gateway <n>` | `karavel-bench gateway --scheduler`, kubeconfigs for kwok-0..223 and admin | `stock-driver` on the core (client-go, protobuf, watches) |
+| `run-stock <n>` | `hack/stock/control-plane.sh`: etcd 3.6.16 (fsync, 8 GiB quota, `/data/etcd`), kube-apiserver, kube-scheduler, kube-controller-manager v1.37.1 | the same `stock-driver` |
+| `run-driver <n>` | `run-gateway` then `run-stock` | |
+
+Knobs are identical for every kind and recorded in each stage's
+`meta.txt`: `PROCS` 224, `GOMAXPROCS` 4, `LEASE_SECONDS` 40,
+`PODS_PER_NODE` 32, `PODS` = nodes, `WORKERS` 32, `SCHED_THREADS` 8,
+`HEARTBEAT_SECS` 60, `TIMEOUT_SECS` 3600 per phase, `DRIVER_CONCURRENCY`
+256, `DRIVER_QPS` 20000, plus control-plane.sh's KNOBS for the stock
+side; set any of them in the environment of `gcp.sh run-*` and they are
+passed through. The driver runs on the core box for both sides, so it
+costs both the same. Karavel's store is sized for the stage
+(`--capacity` 2 × (nodes + pods), `--arena-gib 512`,
+`--snapshot-log-mib 1024`): at 1M nodes + 1M pods the default index size
+(1Mi objects, 2Mi slots) is too small for the ~2M objects and ~2M label
+sets, and the 64 GiB default arena may be.
+
+Every stage also records `samples.tsv` every 15 s (RSS and CPU of
+karavel-bench / etcd / kube-* / stock-driver, whole-box CPU, free memory;
+stock: etcd db size, stored nodes/pods, Lease PUTs from `/metrics`),
+`kwok-cpu.log` every 30 s (CPU seconds and process count per kwok host:
+the fleet's cores, which the harness cannot see), the tail of every kwok
+log, `dmesg` OOM lines, and for stock the four component logs, the end
+`/metrics`, `etcdctl endpoint status` and which processes were still up.
+A watchdog (`2 × TIMEOUT_SECS + HEARTBEAT_SECS + 30 min`) kills a driver
+stuck on a wedged apiserver. At the end everything is stopped (`KEEP=1`
+leaves it up for poking with the admin kubeconfig).
+
+### The climb
+
+`hack/cloud/gcp.sh climb` runs, for each of `CLIMB` (default `100000
+250000 1000000`): `karavel-<n>`, `gateway-<n>`, `stock-<n>`, collecting
+each. It stops if a Karavel stage fails or times out (read that summary
+before spending on the next size), and skips the stock stages after the
+first stock failure (`STOCK_ALWAYS=1` runs them anyway). Running the
+stages by hand is the same thing with a look in between, which is the
+better first session:
+
+1. **100k.** Shakes out the cloud setup at a size the laptop nearly
+   reached. Expected: everything passes on both sides; compare Ready
+   latency, the lease window and pods/s. kwok cores tell whether 7 hosts
+   are enough for 1M (×10).
+2. **250k.** First size nobody has run here. Watch the core's
+   `samples.tsv` (RSS growth, cores) and the stock side's etcd size.
+3. **1M.** The run the pass table is about.
+
+**The stock side at 1M.** One kube-apiserver and one real etcd with the
+8 GiB quota, on one box, is expected to stop somewhere between 100k and
+1M (k8s-1M needed five apiservers and replaced etcd with mem_etcd).
+Do not tune it to survive: the deliverable is where it stops, with the
+same knobs as the Karavel side. The stock stage's summary shows the
+driver phase that did not finish, the peak etcd size against the quota,
+stored objects, which components were still running, notable log lines
+(`database space exceeded`, `apply request took too long`, OOM), and the
+full logs are in `logs/`. If the core box has to be rebooted after a
+stock stage, `up` starts it again and `setup` remounts `/data`.
+
+### Reading a stage against the pass table
+
+`summary.md` starts with the measurable rows. From the full output:
+
+| criterion | from |
+|---|---|
+| 1M nodes Ready, all renewing | harness: `nodes Ready after (s)`, `lease writes/s measured` ≈ `expected`; driver: `leases renewed in 60s window` N / N |
+| 100k renewals/s on one box | harness heartbeat window: `lease writes/s measured` at 1M, with `gateway / kwok cores (window)`; stock: `Lease PUT 2xx peak` in the summary |
+| 1M pods Running at ≥ 17k pods/s | harness: `pods Running/s over run`, `pod create→Running` p50/p99; driver: the same rows, measured from outside |
+| placement | `karavel-bench soak`'s checks, or `kubectl` with the admin kubeconfig (`KEEP=1`) |
+| ≤ 192 control-plane cores | `gateway / kwok cores (window)` plus the scheduler threads; `karavel-bench peak cores` in the summary (whole process) |
+| core restart mid-run | `karavel-bench soak --external` (to do: the soak does not have the external mode yet) |
+
+Also read: the kwok fleet section (avg/peak kwok cores; a host whose
+process count dropped or that went UNREACHABLE spoils the stage), and
+the log line (`synced_write_avg`) next to the disk check.
+
+## Spot reclaim
+
+Spot kwok hosts can be reclaimed at any time; with termination action
+DELETE they disappear with their disks. `gcp.sh status` lists any
+missing host and the preemption operations, and `run-*` refuses to start
+with fewer than 7 hosts (`ALLOW_PARTIAL=1` overrides). The harness and
+both control planes tolerate kwok dying (its nodes go Unknown after the
+grace period, see `docs/phase0/soak`), the measurement does not: a stage
+during which a host vanished (UNREACHABLE in `kwok-cpu.log`, a process
+count that fell) is void. `up`, `setup`, rerun that stage.
+
+## Tear down
+
+```
+hack/cloud/gcp.sh down          # or down --yes
+```
+
+Deletes every instance labelled `purpose=karavel-bench` in any zone with
+all its disks, the `karavel-allow-*` firewall rules and a network it
+created, then verifies: no `karavel-*` instances, no `karavel-*` disks,
+and prints any unattached disk, reserved address or snapshot left in the
+project (none are created by the script, but they bill). It exits
+non-zero if anything of ours is left. Then check the billing console's
+report for the day; ephemeral external IPs go with their instances.
+
+## Off GCP
+
+`stage.sh` needs only the `~/karavel` layout `gcp.sh setup` builds (or a
+checkout with `target/release/karavel-bench` and `target/tools`), a
+`hack/cloud/kwok-hosts` file naming the kwok hosts as ssh knows them,
+and a writable `DATA`. For a glibc older than the build machine's, build
+with `cargo zigbuild --release -p karavel-bench --target
+x86_64-unknown-linux-gnu.<glibc>` (as `hack/nas-soak.sh` does). The fleet
+alone: `GOMAXPROCS=4 hack/cloud/kwok-fleet.sh start <run-dir> 224
+<hosts...>` (host *h* runs groups `g ≡ h (mod H)`), `stop <hosts>`, `cpu
+<hosts>` (`<hostname> <kwok CPU seconds> <kwok processes>`).
+
+## Unverified
+
+Checked against the docs but not by running:
+
+- That `gcloud compute instances create` accepts the exact combination
+  used (`--network-interface=network=default,nic-type=GVNIC` with
+  `--metadata` and `--metadata-from-file`, `--no-service-account
+  --no-scopes`, `--create-disk=...,type=hyperdisk-balanced,provisioned-iops=,provisioned-throughput=`),
+  and the 20k IOPS / 600 MiB/s data disk within the per-VM limits
+  (240k / 6,250 MiB/s on -192; documented).
+- That a 7-name `instances create` with SPOT behaves per name on a
+  capacity error (the script tolerates partial creation either way).
+- The `NOT users:*` filter in `down`'s orphan-disk listing, and whether
+  `gcloud compute regions describe --flatten=quotas[]` shows the C4D
+  family quota (the console does).
+- That the guest agent's metadata-key user gets passwordless sudo on the
+  Ubuntu image (it has historically; setup needs it for limits and
+  `/data`), and that an org policy does not force OS Login (then
+  metadata keys are ignored; use `gcloud compute ssh` or the OS Login
+  user instead).
+- The `/dev/disk/by-id/google-karavel-data` and
+  `google-local-nvme-ssd-0` names on C4D's NVMe disks (setup lists
+  `/dev/disk/by-id` if neither appears).
+- The fio JSON field for fdatasync latency (`jobs[0].sync.lat_ns`); the
+  dd line is a cross-check if it prints nothing.
+- Default quotas for a new project (not documented) and how long an
+  increase takes; the free-trial core limit.
+- Prices for the -lssd machine types.
+- Whether 512 GiB arena and 2 × (nodes + pods) index capacity are
+  enough at 1M, and how the gateway's single applier and the kwok fleet
+  behave past 50k: that is what the climb is for.

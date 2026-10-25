@@ -234,7 +234,7 @@ pub fn run(a: StateArgs) {
             });
             let mut next = Instant::now();
             while !stop.load(Relaxed) {
-                if read_rate > 0 && n % 256 == 0 {
+                if read_rate > 0 && n.is_multiple_of(256) {
                     let now = Instant::now();
                     if now < next {
                         std::thread::sleep(next - now);
@@ -247,7 +247,7 @@ pub fn run(a: StateArgs) {
                     .unwrap_or(false);
                 assert!(ok, "reader saw a missing or empty object");
                 n += 1;
-                if n % 1024 == 0 {
+                if n.is_multiple_of(1024) {
                     reads.fetch_add(1024, Relaxed);
                 }
                 if last_node.elapsed() > Duration::from_millis(200) {
@@ -278,7 +278,7 @@ pub fn run(a: StateArgs) {
                     .push((start.elapsed().as_secs_f64(), rss_mib()));
                 let s = &reader.stats;
                 let st = &reader.arena.stats;
-                if (start.elapsed().as_secs() % 10) == 0 {
+                if start.elapsed().as_secs().is_multiple_of(10) {
                     eprintln!(
                         "  {:>5.0}s rss {:.0} MiB applied={} conflicts={} allocs={} retired={} frees={} arena={} MiB",
                         start.elapsed().as_secs_f64(),

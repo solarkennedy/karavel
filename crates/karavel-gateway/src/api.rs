@@ -432,6 +432,7 @@ async fn unknown(
     )
 }
 
+#[allow(clippy::too_many_arguments)] // axum extractors, one per request part
 async fn collection(
     State(store): State<Arc<Store>>,
     Extension(KindIdx(k)): Extension<KindIdx>,
@@ -760,6 +761,7 @@ fn watch(
         .unwrap()
 }
 
+#[allow(clippy::too_many_arguments)] // axum extractors, one per request part
 async fn item(
     State(store): State<Arc<Store>>,
     Extension(KindIdx(k)): Extension<KindIdx>,
@@ -784,6 +786,7 @@ async fn item(
     .await
 }
 
+#[allow(clippy::too_many_arguments)] // axum extractors, one per request part
 async fn status(
     State(store): State<Arc<Store>>,
     Extension(KindIdx(k)): Extension<KindIdx>,
@@ -824,6 +827,7 @@ fn grace_period(query: &str, headers: &HeaderMap, body: &Bytes) -> Option<i64> {
         .and_then(|v| v["gracePeriodSeconds"].as_i64())
 }
 
+#[allow(clippy::too_many_arguments)] // axum extractors, one per request part
 async fn item_or_status(
     store: Arc<Store>,
     k: usize,

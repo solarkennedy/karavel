@@ -166,8 +166,8 @@ fn perf(a: PerfArgs) {
         a.batch, a.labels
     );
     println!(
-        "{:<62} {:>7} {:>8} {:>10} {:>10} {:>9}  {}",
-        "workload", "nodes", "pods", "pods/s", "sampled", "threshold", "verdict"
+        "{:<62} {:>7} {:>8} {:>10} {:>10} {:>9}  verdict",
+        "workload", "nodes", "pods", "pods/s", "sampled", "threshold"
     );
     for r in &results {
         let name = format!("{}/{}", r.test_case, r.workload);

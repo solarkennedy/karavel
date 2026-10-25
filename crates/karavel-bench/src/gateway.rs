@@ -46,6 +46,8 @@ pub struct GatewayArgs {
     pub scheduler: bool,
     #[arg(long, default_value_t = 2)]
     pub sched_threads: usize,
+    #[command(flatten)]
+    pub store: crate::StoreSize,
 }
 
 pub fn run(a: GatewayArgs) {
@@ -61,7 +63,7 @@ pub fn run(a: GatewayArgs) {
     let store = Arc::new(Store::with_opts(StoreOpts {
         data_dir: a.data_dir.clone(),
         fsync: a.fsync,
-        ..StoreOpts::default()
+        ..a.store.opts(0)
     }));
     for ns in ["default", "kube-system", "kube-node-lease", "kube-public"] {
         if store.get(NAMESPACE, "", ns).is_none() {

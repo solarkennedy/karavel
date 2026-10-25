@@ -7,7 +7,7 @@
 #
 # Usage: hack/cloud/kwok-fleet.sh start <run-dir> <procs> <host>...
 #        hack/cloud/kwok-fleet.sh stop <host>...
-#        hack/cloud/kwok-fleet.sh cpu <host>...     # CPU seconds of kwok per host
+#        hack/cloud/kwok-fleet.sh cpu <host>...     # "<hostname> <kwok CPU seconds> <kwok processes>" per host
 # Env: KWOK_BIN (target/tools/kwok), REMOTE_DIR (\$HOME/karavel-kwok on the remote, or
 # $KWOK_REMOTE_DIR), GOMAXPROCS (4, what k8s-1M used), LEASE_SECONDS (40),
 # KWOK_V (WARN), SSH_OPTS.
@@ -39,6 +39,7 @@ start)
 # start.sh <host-index> <hosts> <procs>
 h=\$1; H=\$2; P=\$3; D=$D
 cd \$D
+ulimit -n \$(ulimit -Hn) 2>/dev/null
 for p in \$(ps -eo pid,comm | awk '\$2=="kwok"{print \$1}'); do kill \$p 2>/dev/null; done
 sleep 1
 g=\$h
@@ -76,9 +77,10 @@ stop)
   done
   ;;
 cpu)
-  # Cumulative user+system CPU seconds of all kwok processes on each host.
+  # Cumulative user+system CPU seconds of all kwok processes on each host,
+  # and how many are running (fewer than started: one died).
   for host in "$@"; do
-    $SSH "$host" "echo \$(hostname) \$(ps -eo comm,cputimes 2>/dev/null | awk '\$1==\"kwok\"{s+=\$2} END{print s+0}')" </dev/null
+    $SSH "$host" "echo \$(hostname) \$(ps -eo comm,cputimes 2>/dev/null | awk '\$1==\"kwok\"{s+=\$2;n++} END{print s+0, n+0}')" </dev/null
   done
   ;;
 *) echo "usage: $0 start <run-dir> <procs> <host>... | stop <host>... | cpu <host>..." >&2; exit 2;;

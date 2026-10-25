@@ -94,6 +94,8 @@ pub struct KwokArgs {
     /// connects from other hosts (default: the listen address).
     #[arg(long)]
     pub advertise: Option<String>,
+    #[command(flatten)]
+    pub store: crate::StoreSize,
 }
 
 pub(crate) fn node_json(i: usize, group: usize, pods_per_node: u32) -> serde_json::Value {
@@ -259,10 +261,11 @@ fn spawn_kwok(
 
 pub fn run(a: KwokArgs) {
     let addr: std::net::SocketAddr = a.listen.parse().expect("listen addr");
+    let objects = a.nodes + a.pods.unwrap_or(a.nodes) + 1024;
     let store = Arc::new(Store::with_opts(StoreOpts {
         data_dir: a.data_dir.clone(),
         fsync: a.fsync,
-        ..StoreOpts::default()
+        ..a.store.opts(objects)
     }));
     let run_dir = a
         .run_dir

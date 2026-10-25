@@ -34,6 +34,10 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
 use tokio::sync::{broadcast, oneshot, watch};
 
+/// What a watch starts from: the backlog since the requested rv, then the
+/// live feed.
+pub type WatchStart = (Vec<Arc<Event>>, broadcast::Receiver<Arc<Event>>);
+
 /// A kind the gateway serves.
 pub struct KindInfo {
     /// URL prefix: `/api/v1` or `/apis/<group>/<version>`.
@@ -1998,7 +2002,7 @@ impl Store {
         ns: Option<&str>,
         f: &Filter,
         from_rv: u64,
-    ) -> Result<(Vec<Arc<Event>>, broadcast::Receiver<Arc<Event>>), ApiError> {
+    ) -> Result<WatchStart, ApiError> {
         let inner = self.leases.inner.lock().unwrap();
         let rx = self.leases.tx.subscribe();
         let matches = |o: &Obj| ns.is_none_or(|n| o.meta.namespace == n) && f.matches(&o.meta);
