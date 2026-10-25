@@ -61,6 +61,14 @@ stock kubelet v1.37.1 with the following known holes (`phase0/kubelet`,
   JSON clients (kwok, kubectl) and patches of any kind go through a
   dynamic JSON ↔ protobuf conversion, 10–20× the cost of static code
   (`phase0/gateway-state`). A static converter for Pod and Node is next.
+  An object a Go client created over protobuf carries every scalar field
+  (Go marshals the zero values); rendered as JSON, empty strings are
+  dropped to match the apiserver's `omitempty` output, but numeric zeros
+  and `false` are kept because protobuf cannot distinguish a pointer
+  field deliberately set to zero from a plain field never set
+  (`phase0/stock-comparison`). A JSON reader may therefore see
+  `hostNetwork: false` or `priority: 0` where the apiserver shows
+  nothing or the same; semantics are unaffected.
 - A watch record whose arena slot was recycled before the cursor read it is
   skipped; the later record for the key carries the current state. Counted
   as `watch_skipped`; it is the §1 "status reports are coalesced" stance

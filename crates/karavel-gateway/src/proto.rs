@@ -233,6 +233,17 @@ fn to_json(msg: &DynamicMessage) -> Value {
                     }
                     continue;
                 }
+                // Go's marshallers write every scalar, so a field a
+                // client never set arrives as "" and would be served as
+                // `"phase": ""` where the apiserver, marshalling the Go
+                // zero value with `omitempty`, shows nothing. Empty strings
+                // are dropped; numeric zeros and false are kept, because
+                // the pointer-typed fields (`priority: 0`,
+                // `tolerationSeconds: 0`) mean something when present and
+                // protobuf cannot tell them from an unset plain field.
+                if is_empty_string(val) {
+                    continue;
+                }
                 let name = fd.json_name().to_string();
                 if let Some(j) = value_to_json(&fd.kind(), val) {
                     out.insert(name, j);
@@ -240,6 +251,14 @@ fn to_json(msg: &DynamicMessage) -> Value {
             }
             Value::Object(out)
         }
+    }
+}
+
+fn is_empty_string(v: &PV) -> bool {
+    match v {
+        PV::String(s) => s.is_empty(),
+        PV::Bytes(b) => b.is_empty(),
+        _ => false,
     }
 }
 

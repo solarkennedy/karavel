@@ -4,7 +4,8 @@
 //! prints request statistics until interrupted.
 
 use karavel_gateway::{
-    spawn_server, spawn_tls_server, DevCa, Store, StoreOpts, TlsConfig, NAMESPACE,
+    spawn_server, spawn_tls_server, DevCa, Lifecycle, LifecycleOpts, LiveOpts, LiveScheduler,
+    Store, StoreOpts, TlsConfig, NAMESPACE,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -40,6 +41,11 @@ pub struct GatewayArgs {
     /// fsync every batch before acknowledging it (durable mode).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub fsync: bool,
+    /// Run the in-process scheduler and the node lifecycle controller.
+    #[arg(long, default_value_t = false)]
+    pub scheduler: bool,
+    #[arg(long, default_value_t = 2)]
+    pub sched_threads: usize,
 }
 
 pub fn run(a: GatewayArgs) {
@@ -64,6 +70,14 @@ pub fn run(a: GatewayArgs) {
                 .unwrap();
         }
     }
+    let _controllers = a.scheduler.then(|| {
+        let mut o = LiveOpts::default();
+        o.cfg.threads = a.sched_threads.max(1);
+        (
+            LiveScheduler::spawn(store.clone(), o),
+            Lifecycle::spawn(store.clone(), LifecycleOpts::default()),
+        )
+    });
     let ca = DevCa::load_or_create(&dir);
     let scheme = if a.tls { "https" } else { "http" };
     let _server = if a.tls {
@@ -91,10 +105,7 @@ pub fn run(a: GatewayArgs) {
         std::fs::write(
             &kc,
             format!(
-                "apiVersion: v1\nkind: Config\ncurrent-context: karavel\nclusters:\n- name: karavel\n  cluster:\n    server: {scheme}://{advertise}\n    certificate-authority: {}\ncontexts:\n- name: karavel\n  context:\n    cluster: karavel\n    user: {cn}\nusers:\n- name: {cn}\n  user:\n    client-certificate: {}\n    client-key: {}\n",
-                dir.join("ca.pem").display(),
-                cert.display(),
-                key.display()
+                "apiVersion: v1\nkind: Config\ncurrent-context: karavel\nclusters:\n- name: karavel\n  cluster:\n    server: {scheme}://{advertise}\n    certificate-authority: ca.pem\ncontexts:\n- name: karavel\n  context:\n    cluster: karavel\n    user: {cn}\nusers:\n- name: {cn}\n  user:\n    client-certificate: client-{i}.pem\n    client-key: client-{i}-key.pem\n"
             ),
         )
         .unwrap();

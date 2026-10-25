@@ -89,11 +89,16 @@ is set by that, not by the control plane.
 ## The comparison run
 
 Stock Kubernetes with the same knobs, on the same boxes, is the other
-half of the deliverable and is **not built yet**: kube-apiserver +
-etcd (+ kube-scheduler) on the core box, the same kwok fleet, the same
-node and pod shape driven through the API. k8s-1M's own RUNNING page is
-the reference for that side; its numbers (14k pods/s on 5 apiservers and
-~8,700 scheduler cores) stand in until it runs here.
+half of the deliverable: `hack/stock/control-plane.sh start <run-dir>
+<core-ip> <procs>` brings up etcd, kube-apiserver, kube-scheduler and
+kube-controller-manager from the pinned release on the core box, the
+same `kwok-fleet.sh` runs the fleet against it, and `hack/stock/driver`
+(client-go) drives the k8s-1M shape against either side and measures
+from the outside (`docs/phase0/stock-comparison-2026-10-25.md`). For the
+Karavel side of that run use `karavel-bench gateway --scheduler
+--client kwok-0,...,admin` rather than the kwok harness, so both are
+measured by the same driver. k8s-1M's own numbers (14k pods/s on 5
+apiservers and ~8,700 scheduler cores) stand beside both.
 
 ## Cost
 

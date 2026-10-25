@@ -107,11 +107,30 @@ pub fn pod(v: &mut Value) {
 
 use karavel_k8s_proto::k8s::io::api::core::v1 as core;
 
-fn or_default<T>(slot: &mut Option<T>, v: impl FnOnce() -> T) {
-    if slot.is_none() {
+/// Fill an absent field. Go clients marshal every scalar, so a string
+/// field a client never set arrives as `Some("")`, which counts as absent
+/// here too (the apiserver sees the Go zero value either way).
+fn or_default<T: Unset>(slot: &mut Option<T>, v: impl FnOnce() -> T) {
+    if slot.as_ref().is_none_or(Unset::is_unset) {
         *slot = Some(v());
     }
 }
+
+trait Unset {
+    fn is_unset(&self) -> bool {
+        false
+    }
+}
+impl Unset for String {
+    fn is_unset(&self) -> bool {
+        self.is_empty()
+    }
+}
+impl Unset for bool {}
+impl Unset for i32 {}
+impl Unset for i64 {}
+impl Unset for core::PodSecurityContext {}
+impl Unset for core::ResourceRequirements {}
 
 fn container_defaults_proto(c: &mut core::Container) {
     let image = c.image.as_deref().unwrap_or("");
@@ -178,6 +197,42 @@ pub fn pod_proto(p: &mut core::Pod) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// client-go marshals every scalar: a pod it never set a phase on
+    /// arrives with `phase: ""`. The default must still apply (kwok's
+    /// pod stage needs `Pending`) and the empty strings must not be
+    /// served to JSON readers.
+    #[test]
+    fn go_zero_values_count_as_unset() {
+        use prost::Message;
+        let mut p = core::Pod {
+            spec: Some(core::PodSpec {
+                containers: vec![core::Container {
+                    name: Some("c".into()),
+                    image: Some("busybox".into()),
+                    working_dir: Some(String::new()),
+                    ..Default::default()
+                }],
+                restart_policy: Some(String::new()),
+                ..Default::default()
+            }),
+            status: Some(core::PodStatus {
+                phase: Some(String::new()),
+                host_ip: Some(String::new()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        pod_proto(&mut p);
+        let v = crate::proto::decode_object("v1", "Pod", &p.encode_to_vec()).unwrap();
+        assert_eq!(v["status"]["phase"], "Pending");
+        assert_eq!(v["spec"]["restartPolicy"], "Always");
+        assert!(v["status"].get("hostIP").is_none(), "{v}");
+        assert!(
+            v["spec"]["containers"][0].get("workingDir").is_none(),
+            "{v}"
+        );
+    }
 
     #[test]
     fn pod_defaults_proto_match_json() {

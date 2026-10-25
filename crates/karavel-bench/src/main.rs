@@ -39,6 +39,9 @@ enum Cmd {
     /// Long-running churn against a durable gateway with stock kwok (and
     /// any real kubelet pointed at it), invariants checked throughout.
     Soak(karavel_bench::soak::SoakArgs),
+    /// Mint a dev CA, serving cert and client kubeconfigs for a stock
+    /// control plane or a kwok fleet.
+    Certs(karavel_bench::certs::CertsArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -111,6 +114,7 @@ fn main() {
         Cmd::State(a) => karavel_bench::state::run(a),
         Cmd::Determinism(a) => karavel_bench::determinism::run(a),
         Cmd::Soak(a) => karavel_bench::soak::run(a),
+        Cmd::Certs(a) => karavel_bench::certs::run(a),
     }
 }
 

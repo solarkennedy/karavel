@@ -1,0 +1,77 @@
+# Phase 0: the stock Kubernetes comparison harness
+
+Date: 2026-10-25. Code: `hack/stock/control-plane.sh`,
+`hack/stock/driver` (Go, client-go), `hack/stock/kwok-local.sh`,
+`karavel-bench certs`, `karavel-bench gateway --scheduler`.
+
+## Why a separate driver
+
+The kwok harness (`karavel-bench kwok`) creates nodes and pods inside the
+gateway's process and reads its counters. That measures the gateway, not
+a cluster, and it cannot run against stock Kubernetes at all. The
+comparison needs one driver that treats both control planes as a black
+box behind `https://host:6443`: `hack/stock/driver` is that, with
+client-go, protobuf on the wire as kubelet and kwok use it, the k8s-1M
+node and pod templates (`research/k8s-1m kwok simulator reference.md`),
+and every latency measured from the outside through watches: create →
+Ready for nodes, create → bound (`spec.nodeName` set) and create →
+Running for pods, plus which Leases were renewed within a window.
+
+The stock side is the pinned release (v1.37.1, etcd 3.6.16, fetched by
+`hack/fetch-tools.sh`): etcd, kube-apiserver, kube-scheduler and
+kube-controller-manager started by `control-plane.sh` with a dev CA from
+`karavel-bench certs`, `AlwaysAllow` authorization, only the
+node-lifecycle and garbage-collector controllers, and the knobs listed
+at the top of the script with their upstream defaults and k8s-1M's
+choices. Both sides serve the same kwok processes from the same
+kubeconfig layout, so `hack/cloud/kwok-fleet.sh` runs the fleet for
+either.
+
+| knob | stock (here) | Karavel |
+|---|---|---|
+| durability | etcd, fsync (k8s-1M used mem_etcd) | RocksDB log, fsync per batch |
+| scheduler | kube-scheduler, `percentageOfNodesToScore: 5`, QPS 5000 (upstream default 50 would be the benchmark) | in-process, binds through the log |
+| node lifecycle | kube-controller-manager, grace 50 s | `karavel-gateway::lifecycle`, grace 50 s |
+| apiserver inflight limits | 3000 / 1000 (upstream 400 / 200; k8s-1M raised them, value unpublished) | n/a |
+| admission | NamespaceLifecycle, DefaultTolerationSeconds, TaintNodesByCondition | the store's defaulting (`defaults::pod`) |
+
+## Smoke on the laptop (200 nodes, one kwok process, 200 pods)
+
+Not a performance result: 200 nodes on a laptop with the kwok process on
+the same cores. It shows the two pipelines run the same driver end to
+end and what each step costs at trivial scale (performance mode, same
+binaries, same run).
+
+| | stock v1.37.1 | Karavel gateway |
+|---|---|---|
+| node create → Ready p50 / p99 (ms) | 607 / 712 | 138 / 211 |
+| Leases renewed in a 15 s window | 200 / 200 | 200 / 200 |
+| pod create → bound p50 / p99 (ms) | 167 / 236 | 16 / 18 |
+| pod create → Running p50 / p99 (ms) | 367 / 593 | 51 / 73 |
+| all 200 pods Running after (s) | 0.76 | 0.12 |
+
+## What the driver found
+
+Pods created by the driver were bound but never reported Running by
+kwok. client-go's protobuf marshalling writes every scalar field, so a
+pod the driver never set a phase on arrived with `status.phase: ""`,
+the store's defaulting filled only absent fields, and kwok's `pod-ready`
+stage, which matches `phase In [Pending]`, never fired. Nothing in the
+earlier tests had created pods over protobuf and then read them from a
+JSON client. Two changes (`defaults::or_default`, `proto::to_json`):
+a Go zero value counts as unset for defaulting, and empty strings are
+dropped when a protobuf-stored object is rendered as JSON, which is what
+the apiserver's `omitempty` marshalling shows. Numeric zeros and `false`
+are kept: protobuf cannot tell a pointer field set to zero
+(`tolerationSeconds: 0`, `priority: 0`, both meaningful) from a plain
+field never set, so a JSON reader may see `hostNetwork: false` where the
+apiserver shows nothing. Recorded in COMPATIBILITY §3.
+
+## Next
+
+- The server-box run with both sides (`hack/cloud/README.md`).
+- The driver does not read server-side rates; the stock apiserver's
+  `/metrics` (`apiserver_request_total{resource="leases",verb="PUT"}`)
+  and the gateway's `lease_writes` are read by hand.
+- The soak's checks (overcommit, orphan, stale Lease) against the stock
+  side, to compare placement and lifecycle behaviour, not only speed.
