@@ -86,7 +86,7 @@ pub struct KwokArgs {
     pub keep: bool,
 }
 
-fn node_json(i: usize, group: usize, pods_per_node: u32) -> serde_json::Value {
+pub(crate) fn node_json(i: usize, group: usize, pods_per_node: u32) -> serde_json::Value {
     let name = format!("kwok-node-{i}");
     json!({
         "apiVersion": "v1", "kind": "Node",
@@ -112,7 +112,7 @@ fn node_json(i: usize, group: usize, pods_per_node: u32) -> serde_json::Value {
     })
 }
 
-fn pod_json(i: usize, node: Option<&str>) -> serde_json::Value {
+pub(crate) fn pod_json(i: usize, node: Option<&str>) -> serde_json::Value {
     let mut v = json!({
         "apiVersion": "v1", "kind": "Pod",
         "metadata": {"name": format!("res-{i}"), "namespace": "default", "labels": {"app": "busybox"}},
@@ -135,7 +135,7 @@ fn pod_json(i: usize, node: Option<&str>) -> serde_json::Value {
 }
 
 /// User+system CPU seconds of a process from /proc/<pid>/stat.
-fn cpu_secs(pid: Option<u32>) -> f64 {
+pub(crate) fn cpu_secs(pid: Option<u32>) -> f64 {
     let path = match pid {
         Some(p) => format!("/proc/{p}/stat"),
         None => "/proc/self/stat".to_string(),
@@ -153,11 +153,11 @@ fn cpu_secs(pid: Option<u32>) -> f64 {
     (utime + stime) / 100.0
 }
 
-fn gw_cpu() -> f64 {
+pub(crate) fn gw_cpu() -> f64 {
     crate::leaseflood::threads_cpu_secs("gw-worker")
 }
 
-fn children_cpu(children: &[Child]) -> f64 {
+pub(crate) fn children_cpu(children: &[Child]) -> f64 {
     children.iter().map(|c| cpu_secs(Some(c.id()))).sum()
 }
 

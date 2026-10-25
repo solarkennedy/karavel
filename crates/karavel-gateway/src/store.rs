@@ -679,6 +679,9 @@ impl Store {
         let stats = Arc::new(Stats::default());
         let mut counts: Vec<AtomicU64> = KINDS.iter().map(|_| AtomicU64::new(0)).collect();
         let mut log_handle = None;
+        // Leases recovered from the log, with fresh soft-space versions.
+        let mut lease_objs: HashMap<String, Arc<Obj>> = HashMap::new();
+        let mut lease_rv = epoch_ms;
         let (machine, reader, durable, log_stats, recovery) = match &o.data_dir {
             None => {
                 let (m, r) = Machine::new(mopts);
@@ -699,9 +702,24 @@ impl Store {
                     report.applied_index,
                     report.elapsed.as_secs_f64()
                 );
-                r.scan_entries(|ik, _| {
+                let lease_kind = &KINDS[LEASE];
+                r.scan_entries(|ik, e| {
                     if let Some(k) = kind_index(ik.kind) {
                         *counts[k].get_mut() += 1;
+                    }
+                    if ik.kind == kind_code(LEASE) {
+                        if let Some(b) = r.copy(&e) {
+                            match proto::decode_object(lease_kind.api_version, lease_kind.kind, &b)
+                            {
+                                Ok(v) => {
+                                    lease_rv += 1;
+                                    let obj = Self::encode_obj(LEASE, v, lease_rv, None, None);
+                                    let skey = Self::lease_key(&obj.meta.namespace, &obj.meta.name);
+                                    lease_objs.insert(skey, obj);
+                                }
+                                Err(e) => eprintln!("recovered lease undecodable, dropped: {e}"),
+                            }
+                        }
                     }
                 });
                 let log_stats = log.stats.clone();
@@ -740,12 +758,12 @@ impl Store {
             applied,
             leases: Leases {
                 inner: Mutex::new(LeaseInner {
-                    objs: HashMap::new(),
+                    objs: lease_objs,
                     history: VecDeque::new(),
                     compacted_rv: 0,
                 }),
                 tx: broadcast::channel(1 << 16).0,
-                rv: AtomicU64::new(epoch_ms),
+                rv: AtomicU64::new(lease_rv),
             },
             uid: AtomicU64::new(1),
             uid_prefix: format!("{:08x}-{:04x}", rand as u32, (rand >> 32) as u16),
@@ -758,6 +776,11 @@ impl Store {
             recovery,
             log_handle,
         }
+    }
+
+    /// The log's handle (durable mode), for checkpoints.
+    pub fn log_handle(&self) -> Option<&LogHandle> {
+        self.log_handle.as_ref()
     }
 
     /// Take a snapshot now (durable mode), on the calling thread.
@@ -1111,7 +1134,7 @@ impl Store {
         writer: Writer,
     ) -> Result<Arc<Obj>, ApiError> {
         if k == LEASE {
-            return self.lease_create(ns, v, writer);
+            return self.lease_create_as(ns, v, writer).await;
         }
         let (key, v) = self.prepare_create(k, ns, v)?;
         let bytes = Self::to_bytes(&KINDS[k], &v)?;
@@ -1534,7 +1557,7 @@ impl Store {
         grace: Option<i64>,
     ) -> Result<Arc<Obj>, ApiError> {
         if k == LEASE {
-            return self.lease_delete(ns, name);
+            return self.lease_delete(ns, name).await;
         }
         let kind = &KINDS[k];
         if k == POD && grace != Some(0) {
@@ -1731,22 +1754,67 @@ impl Store {
         let _ = self.leases.tx.send(ev);
     }
 
-    fn lease_create(&self, ns: &str, v: Value, writer: Writer) -> Result<Arc<Obj>, ApiError> {
+    /// A Lease's creation and deletion are transitions and go through the
+    /// log; renewals never do (§4). Recovery rebuilds the soft map from the
+    /// logged objects, so a node whose Lease existed keeps renewing it
+    /// across a gateway restart. Before this, every Lease vanished with the
+    /// process and kwok, which never re-creates one, got 404 on every
+    /// renewal for the rest of its life (`phase0/soak`).
+    fn lease_prepare(&self, ns: &str, v: Value) -> Result<(Key, Value, Bytes), ApiError> {
         let kind = &KINDS[LEASE];
         let (key, v) = self.prepare_create(LEASE, ns, v)?;
         let skey = Self::lease_key(&key.ns, &key.name);
-        let mut inner = self.leases.inner.lock().unwrap();
-        if inner.objs.contains_key(&skey) {
+        if self.leases.inner.lock().unwrap().objs.contains_key(&skey) {
             return Err(ApiError::already_exists(&format!(
                 "{} \"{}\"",
                 kind.plural, key.name
             )));
         }
+        let bytes = Self::to_bytes(kind, &v)?;
+        Ok((key, v, bytes))
+    }
+
+    /// Versions stay in the soft space (`leases.rv`), not the log's, so a
+    /// watcher that listed before the create sees the Added event.
+    fn lease_commit(&self, key: &Key, v: Value, writer: Writer) -> Arc<Obj> {
+        let skey = Self::lease_key(&key.ns, &key.name);
+        let mut inner = self.leases.inner.lock().unwrap();
         let rv = self.leases.rv.fetch_add(1, Relaxed) + 1;
         let obj = Self::encode_obj(LEASE, v, rv, writer, None);
         inner.objs.insert(skey, obj.clone());
         self.lease_publish(&mut inner, EventType::Added, obj.clone());
-        Ok(obj)
+        obj
+    }
+
+    fn lease_create(&self, ns: &str, v: Value, writer: Writer) -> Result<Arc<Obj>, ApiError> {
+        let (key, v, bytes) = self.lease_prepare(ns, v)?;
+        let op = Op::Put {
+            key: key.clone(),
+            expected_rv: Some(0),
+            bytes,
+        };
+        match self.submit_blocking(op) {
+            Ok(_) => Ok(self.lease_commit(&key, v, writer)),
+            Err(e) => Err(Self::api_err(&KINDS[LEASE], &key.name, e)),
+        }
+    }
+
+    async fn lease_create_as(
+        &self,
+        ns: &str,
+        v: Value,
+        writer: Writer,
+    ) -> Result<Arc<Obj>, ApiError> {
+        let (key, v, bytes) = self.lease_prepare(ns, v)?;
+        let op = Op::Put {
+            key: key.clone(),
+            expected_rv: Some(0),
+            bytes,
+        };
+        match self.submit(op).await {
+            Ok(_) => Ok(self.lease_commit(&key, v, writer)),
+            Err(e) => Err(Self::api_err(&KINDS[LEASE], &key.name, e)),
+        }
     }
 
     fn lease_get(&self, ns: &str, name: &str) -> Option<Arc<Obj>> {
@@ -1839,13 +1907,24 @@ impl Store {
         Ok(obj)
     }
 
-    fn lease_delete(&self, ns: &str, name: &str) -> Result<Arc<Obj>, ApiError> {
+    async fn lease_delete(&self, ns: &str, name: &str) -> Result<Arc<Obj>, ApiError> {
         let kind = &KINDS[LEASE];
-        let mut inner = self.leases.inner.lock().unwrap();
-        let old = inner
+        let old = self
+            .leases
+            .inner
+            .lock()
+            .unwrap()
             .objs
             .remove(&Self::lease_key(ns, name))
             .ok_or_else(|| ApiError::not_found(&format!("{} \"{}\"", kind.plural, name)))?;
+        let op = Op::Delete {
+            key: Self::key(LEASE, ns, name),
+            expected_rv: None,
+        };
+        if let Err(e) = self.submit(op).await {
+            return Err(Self::api_err(kind, name, e));
+        }
+        let mut inner = self.leases.inner.lock().unwrap();
         let rv = self.leases.rv.fetch_add(1, Relaxed) + 1;
         let obj = old.with_rv(rv, old.writer.clone());
         self.lease_publish(&mut inner, EventType::Deleted, obj.clone());
@@ -2148,6 +2227,25 @@ mod tests {
             .unwrap();
         rt().block_on(s.delete(POD, "default", "p2", Some(0)))
             .unwrap();
+        // A Lease's creation is logged; its renewals are not.
+        let l1 = s
+            .create(
+                LEASE,
+                "kube-node-lease",
+                json!({"metadata": {"name": "n1"}, "spec": {"holderIdentity": "n1", "leaseDurationSeconds": 40, "renewTime": "2026-10-25T00:00:00.000000Z"}}),
+            )
+            .unwrap();
+        let mut renew: Value = serde_json::from_slice(&l1.json()).unwrap();
+        renew["spec"]["renewTime"] = json!("2026-10-25T00:00:10.000000Z");
+        let l1b = s
+            .renew_lease(
+                "kube-node-lease",
+                "n1",
+                &serde_json::to_vec(&renew).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(l1b.rv > l1.rv);
         let rv_end = s.current_rv();
         let json_before = s.get(POD, "default", "p1").unwrap().json();
         drop((s, n1, p1, p2));
@@ -2166,14 +2264,36 @@ mod tests {
         assert_eq!(got.json(), json_before);
         assert!(s.get(POD, "default", "p2").is_none());
         assert_eq!(s.list(POD, None, &Filter::default()).1.len(), 1);
-        // Versions continue from where they were.
+        // The Lease is back as created (the renewal was soft), renewable
+        // against its new version, and its deletion is logged too.
+        assert_eq!(s.count(LEASE), 1);
+        let l1r = s.get(LEASE, "kube-node-lease", "n1").unwrap();
+        let lv: Value = serde_json::from_slice(&l1r.json()).unwrap();
+        assert_eq!(lv["spec"]["holderIdentity"], "n1");
+        assert_eq!(lv["spec"]["leaseDurationSeconds"], 40);
+        assert_eq!(lv["spec"]["renewTime"], "2026-10-25T00:00:00.000000Z");
+        assert!(l1r.rv > l1b.rv, "soft versions move past the old process");
+        let mut renew = lv.clone();
+        renew["spec"]["renewTime"] = json!("2026-10-25T00:01:00.000000Z");
+        s.renew_lease(
+            "kube-node-lease",
+            "n1",
+            &serde_json::to_vec(&renew).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        rt().block_on(s.delete(LEASE, "kube-node-lease", "n1", None))
+            .unwrap();
+        assert_eq!(s.count(LEASE), 0);
+        // Versions continue from where they were (the Lease delete above
+        // took one index).
         let n2 = s
             .create(NODE, "", json!({"metadata": {"name": "n2"}}))
             .unwrap();
-        assert_eq!(n2.rv, rv_end + 1);
+        assert_eq!(n2.rv, rv_end + 2);
         // Snapshot, then more writes, then restart from both.
         let sr = s.snapshot().unwrap();
-        assert_eq!(sr.index, rv_end + 1);
+        assert_eq!(sr.index, rv_end + 2);
         assert_eq!(sr.objects, 3);
         let n3 = s
             .create(NODE, "", json!({"metadata": {"name": "n3"}}))
@@ -2181,19 +2301,20 @@ mod tests {
         drop(s);
         let s = Arc::new(Store::with_opts(opts()));
         let rec = s.recovery.clone().unwrap();
-        assert_eq!(rec.snapshot_index, rv_end + 1);
+        assert_eq!(rec.snapshot_index, rv_end + 2);
         assert_eq!(rec.snapshot_objects, 3);
         assert_eq!(rec.ops_replayed, 1);
         assert_eq!(s.current_rv(), n3.rv);
         assert_eq!(s.count(NODE), 3);
         assert_eq!(s.get(NODE, "", "n3").unwrap().rv, n3.rv);
         assert_eq!(s.get(POD, "default", "p1").unwrap().json(), json_before);
+        assert!(s.get(LEASE, "kube-node-lease", "n1").is_none());
         // History below the snapshot is gone: relist. From it: fine.
         match s.watch(NODE, None, &Filter::default(), 1) {
             Err(e) => assert_eq!(e.code, 410),
             Ok(_) => panic!("watch below the snapshot must be Gone"),
         }
-        let (replay, mut rx) = s.watch(NODE, None, &Filter::default(), rv_end + 1).unwrap();
+        let (replay, mut rx) = s.watch(NODE, None, &Filter::default(), sr.index).unwrap();
         assert!(replay.is_empty());
         let ev = rt().block_on(rx.recv()).unwrap();
         assert_eq!(ev.obj.meta.name, "n3");

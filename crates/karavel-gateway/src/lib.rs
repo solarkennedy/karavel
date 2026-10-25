@@ -15,7 +15,7 @@ pub mod smp;
 pub mod store;
 pub mod tls;
 
-pub use api::{router, spawn_server};
+pub use api::{router, spawn_server, ServerHandle};
 pub use sched::{LiveOpts, LiveScheduler, LiveStats};
 pub use store::{Store, StoreOpts, EVENT, KINDS, LEASE, NAMESPACE, NODE, POD};
 pub use tls::{spawn_tls_server, DevCa, TlsConfig};

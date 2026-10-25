@@ -114,26 +114,15 @@ pub fn spawn_tls_server(
     store: Arc<Store>,
     workers: usize,
     tls: TlsConfig,
-) -> std::thread::JoinHandle<()> {
+) -> crate::api::ServerHandle {
     // Bind here so a port in use fails the caller, not a thread.
     let std_listener =
         std::net::TcpListener::bind(addr).unwrap_or_else(|e| panic!("bind {addr}: {e}"));
     std_listener.set_nonblocking(true).expect("nonblocking");
-    std::thread::Builder::new()
-        .name("gateway-tls".into())
-        .spawn(move || {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .thread_name("gw-worker")
-                .worker_threads(workers.max(1))
-                .enable_all()
-                .build()
-                .expect("tokio runtime");
-            rt.block_on(async move {
-                let listener = tokio::net::TcpListener::from_std(std_listener).expect("listener");
-                serve_tls(listener, store, &tls).await;
-            });
-        })
-        .expect("spawn gateway thread")
+    crate::api::ServerHandle::new("gateway-tls", workers, async move {
+        let listener = tokio::net::TcpListener::from_std(std_listener).expect("listener");
+        serve_tls(listener, store, &tls).await;
+    })
 }
 
 /// A throwaway CA for harnesses: server certs for an address, client certs

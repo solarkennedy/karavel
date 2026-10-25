@@ -106,7 +106,12 @@ etcd's are, one synced RocksDB write per batch before it is applied or
 acknowledged, when the gateway is given `--data-dir` (building RocksDB
 needs `clang` and `libclang`; set `LIBCLANG_PATH` if bindgen cannot find
 it). The scheduler runs in the gateway's process and binds pods through
-the log (`karavel-bench kwok --scheduler`). No replication yet.
+the log (`karavel-bench kwok --scheduler`). All of it ran together for
+six hours on a Synology NAS with the box's stock kubelet in the mix,
+2000 kwok nodes, 16k resident pods churning at 50/s and the gateway
+crash-restarted every half hour: 71 checks, zero failures, a replica
+rebuilt from the log identical every time (`karavel-bench soak`,
+`hack/nas-soak.sh`). No replication yet.
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the design, its open
   questions, and the alternatives that were rejected and why

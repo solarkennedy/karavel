@@ -36,6 +36,9 @@ enum Cmd {
     State(karavel_bench::state::StateArgs),
     /// Two replicas fed one log, diffed after every window (Phase 0 measurement 5).
     Determinism(karavel_bench::determinism::DeterminismArgs),
+    /// Long-running churn against a durable gateway with stock kwok (and
+    /// any real kubelet pointed at it), invariants checked throughout.
+    Soak(karavel_bench::soak::SoakArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -107,6 +110,7 @@ fn main() {
         Cmd::Gateway(a) => karavel_bench::gateway::run(a),
         Cmd::State(a) => karavel_bench::state::run(a),
         Cmd::Determinism(a) => karavel_bench::determinism::run(a),
+        Cmd::Soak(a) => karavel_bench::soak::run(a),
     }
 }
 

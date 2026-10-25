@@ -74,6 +74,22 @@ pub struct LogHandle {
     db: Arc<Db>,
 }
 
+impl LogHandle {
+    /// A consistent copy of the database at this moment (hard links to
+    /// the immutable files, a copy of the live ones), which `recover` can
+    /// open as an independent replica: the follower-catch-up primitive
+    /// (ARCHITECTURE.md §4) and the soak harness's replica check.
+    pub fn checkpoint(&self, dir: &std::path::Path) -> io::Result<()> {
+        if dir.exists() {
+            std::fs::remove_dir_all(dir)?;
+        }
+        rocksdb::checkpoint::Checkpoint::new(&self.db)
+            .map_err(db_err)?
+            .create_checkpoint(dir)
+            .map_err(db_err)
+    }
+}
+
 /// The append side. Owned by the applier thread.
 pub struct Log {
     db: Arc<Db>,

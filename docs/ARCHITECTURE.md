@@ -190,7 +190,14 @@ The `coordination.v1.Lease` object is **virtual**: synthesized on read from
 soft state so `kubectl get lease`, kubelet's own get-then-update, and
 node-lifecycle logic still work, with `resourceVersion` equal to the index of
 the last logged transition. The PUT returns the synthesized object with a
-fresh `resourceVersion`, which is all the client checks.
+fresh `resourceVersion`, which is all the client checks. The Lease's
+*creation and deletion* are transitions and are logged, so the object
+survives a restart with its last logged contents and a stale `renewTime`,
+exactly as after an apiserver restart; only the renewals between are
+soft. (Found the hard way, 2026-10-25: with the whole Lease soft, every
+one vanished at a gateway restart, and kwok, which creates its Lease once
+and only ever updates it, got 404 on every renewal for the rest of its
+life; `phase0/soak`.)
 
 Pod status patches from nodes are coalesced by the applier, so status churn
 costs entries proportional to transitions rather than to reports.
@@ -1084,7 +1091,13 @@ this order:
    writes every batch to disk and is rebuilt at each comparison,
    alternately from a fresh snapshot and from an older snapshot plus
    250k replayed operations; 8 rebuilds, 1M operations replayed, zero
-   divergences (`phase0/durability`).
+   divergences (`phase0/durability`). 2026-10-25: the same check on a
+   real proposer stream, six hours on the Synology with the durable
+   gateway, the in-process scheduler, 2000 kwok nodes and the box's
+   stock kubelet, 50 pods/s churn and a crash-restart every 30 minutes:
+   71 replica rebuilds from a checkpoint of the live log, all identical;
+   11 restarts, each recovered to exactly the last applied index; no
+   node over capacity, no stuck pod (`phase0/soak`).
 
 Target hardware: one large-memory cloud box (c4d-highmem class, as k8s-1M used)
 plus a few hundred small VMs for kwok. SoftRoCE for RDMA development

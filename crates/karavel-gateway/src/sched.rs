@@ -751,7 +751,12 @@ mod tests {
         assert_eq!(bound("west"), "n-b");
         cpu_b += 500;
         assert!(cpu_a <= 4000 && cpu_b <= 4000);
-        std::thread::sleep(Duration::from_millis(200));
+        // Both are retried every second; under a loaded test host the
+        // first attempt can take a while to be counted.
+        let t0 = Instant::now();
+        while sched.stats.unschedulable.load(Relaxed) < 2 && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         assert_eq!(bound("notol"), "", "untolerated taint");
         assert_eq!(bound("huge"), "", "does not fit");
         assert_eq!(sched.stats.unschedulable.load(Relaxed), 2);

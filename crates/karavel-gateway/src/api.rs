@@ -91,31 +91,70 @@ pub fn router(store: Arc<Store>) -> Router {
     r.fallback(unknown).with_state(store)
 }
 
+/// A running server. `stop` tears the runtime down at once, connections
+/// included, the way a process restart would.
+pub struct ServerHandle {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ServerHandle {
+    pub fn new(
+        name: &str,
+        workers: usize,
+        serve: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> ServerHandle {
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let join = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .thread_name("gw-worker")
+                    .worker_threads(workers.max(1))
+                    .enable_all()
+                    .build()
+                    .expect("tokio runtime");
+                rt.block_on(async move {
+                    tokio::select! {
+                        _ = serve => {}
+                        _ = stop_rx => {}
+                    }
+                });
+                rt.shutdown_background();
+            })
+            .expect("spawn gateway thread");
+        ServerHandle {
+            stop: Some(stop_tx),
+            join: Some(join),
+        }
+    }
+
+    pub fn stop(mut self) {
+        if let Some(s) = self.stop.take() {
+            let _ = s.send(());
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+
+    pub fn join(mut self) {
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
 /// Run the gateway on its own tokio runtime in a new thread.
-pub fn spawn_server(
-    addr: std::net::SocketAddr,
-    store: Arc<Store>,
-    workers: usize,
-) -> std::thread::JoinHandle<()> {
+pub fn spawn_server(addr: std::net::SocketAddr, store: Arc<Store>, workers: usize) -> ServerHandle {
     // Bind here so a port in use fails the caller, not a thread.
     let std_listener =
         std::net::TcpListener::bind(addr).unwrap_or_else(|e| panic!("bind {addr}: {e}"));
     std_listener.set_nonblocking(true).expect("nonblocking");
-    std::thread::Builder::new()
-        .name("gateway".into())
-        .spawn(move || {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .thread_name("gw-worker")
-                .worker_threads(workers.max(1))
-                .enable_all()
-                .build()
-                .expect("tokio runtime");
-            rt.block_on(async move {
-                let listener = tokio::net::TcpListener::from_std(std_listener).expect("listener");
-                axum::serve(listener, router(store)).await.expect("serve");
-            });
-        })
-        .expect("spawn gateway thread")
+    ServerHandle::new("gateway", workers, async move {
+        let listener = tokio::net::TcpListener::from_std(std_listener).expect("listener");
+        axum::serve(listener, router(store)).await.expect("serve");
+    })
 }
 
 fn json_response(code: StatusCode, body: Bytes) -> Response<Body> {

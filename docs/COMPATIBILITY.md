@@ -12,7 +12,7 @@ Sources: `ARCHITECTURE.md` (section numbers below) and `docs/phase0/`.
 | Feature | What Karavel does instead | Why |
 |---|---|---|
 | **HTTP admission webhooks** (mutating and validating) | Not called, ever. Mutation and validation are still available as **CEL admission policies** evaluated in-process at the north door: upstream's own `ValidatingAdmissionPolicy` (GA since 1.30) and `MutatingAdmissionPolicy` (GA since 1.36), which the north door's apiserver library already evaluates. No Karavel-specific policy language. | A webhook is a synchronous HTTP round trip on every write, which dwarfs every latency win in the design (§2). The webhooks people write in practice (defaulting, label and sidecar injection, policy checks) are expressible in CEL; calling another service on the write path is the one thing not on offer. |
-| **Lease renewals as writes** | A Lease PUT is a heartbeat into the leader's timer wheel, never a log entry; the Lease object is synthesized on read. Only the holder sees its own renewal as a watch event (measured 2026-10-22: fan-out 8.3 → 1.3 events per renewal, kwok CPU halved). | 1M nodes renewing every 10 s is 100k writes/s, the single number that sets upstream's cluster-size limit (§4). **Consequence:** a controller cannot learn liveness by watching Leases; node-lifecycle logic reads the wheel. |
+| **Lease renewals as writes** | A Lease PUT is a heartbeat into the leader's timer wheel, never a log entry; the Lease object is synthesized on read. Its creation and deletion are logged, so it survives a restart with a stale `renewTime` (as in upstream); the renewals between restarts are lost with the process. Only the holder sees its own renewal as a watch event (measured 2026-10-22: fan-out 8.3 → 1.3 events per renewal, kwok CPU halved). | 1M nodes renewing every 10 s is 100k writes/s, the single number that sets upstream's cluster-size limit (§4). **Consequence:** a controller cannot learn liveness by watching Leases; node-lifecycle logic reads the wheel. |
 | **Every node status report as a version** | Pod status patches from nodes are coalesced by the applier: versions are proportional to transitions, not reports. | Status churn is the second largest write source; intermediate reports that change nothing observable cost entries for nothing (§4). **Consequence:** a watcher is not guaranteed to see every intermediate status a kubelet sent, only every change. |
 | **Node traffic through the Kubernetes API server** | Kubelets and kwok talk to `karavel-gateway`, a Rust server for the kubelet's API subset; the north door (stock apiserver code, Go) accepts top-level intent from hundreds of clients, not millions. | Everything k8s-1M measured as the ceiling (watch cache contention, Go GC, 256 GiB heaps) lives in the apiserver's node-facing paths (§2, §6b). |
 | **Scoring every feasible node** | Upstream's own sampling knobs (`percentageOfNodesToScore`, `minFeasibleNodesToFind`) with the same semantics and the same defaults, so comparisons use identical values on both sides. | Scoring 1M nodes per pod would put the per-pod cost back into milliseconds. Upstream does not do it either (§6). |
@@ -46,8 +46,16 @@ stock kubelet v1.37.1 with the following known holes (`phase0/kubelet`,
 - Durability is implemented (§1 "Weaker durability than etcd": not
   weaker, etcd's guarantee) but only when the store is given a data
   directory; the harnesses default to in-memory, where a restart loses
-  the cluster. Snapshot transfer to a follower does not exist yet
-  (`phase0/durability`).
+  the cluster. Recovery replays every frame since the last snapshot, and
+  a snapshot is taken only after a GiB of frames by default
+  (`StoreOpts::snapshot_log_bytes`, `karavel-bench soak
+  --snapshot-log-mib`), so a restart can replay up to that much at
+  75–90k ops/s on the Synology's cores (`phase0/soak`); a smaller
+  threshold trades snapshot I/O for faster restarts. On slow storage
+  the synced batch write dominates write latency (30 ms average, 7.9 s
+  worst over six hours on the NAS's volume) but not throughput: all
+  writers in flight share one fsync. Snapshot transfer to a follower
+  does not exist yet (`phase0/durability`).
 - Protobuf clients (kubelet) are served the arena bytes with no
   conversion: creates of Pods and Nodes, gets, lists, watch streams.
   JSON clients (kwok, kubectl) and patches of any kind go through a
