@@ -52,6 +52,27 @@ pub fn pod(v: &mut Value) {
     set_default(spec, "securityContext", json!({}));
     set_default(spec, "preemptionPolicy", json!("PreemptLowerPriority"));
     set_default(spec, "priority", json!(0));
+    // DefaultTolerationSeconds admission: 300 s on the not-ready and
+    // unreachable NoExecute taints unless the pod tolerates them itself.
+    if !spec["tolerations"].is_array() {
+        spec["tolerations"] = json!([]);
+    }
+    for key in [
+        "node.kubernetes.io/not-ready",
+        "node.kubernetes.io/unreachable",
+    ] {
+        let has = spec["tolerations"].as_array().unwrap().iter().any(|t| {
+            let effect = t["effect"].as_str().unwrap_or("");
+            (effect.is_empty() || effect == "NoExecute")
+                && (t["key"] == key
+                    || (t["key"].as_str().unwrap_or("").is_empty() && t["operator"] == "Exists"))
+        });
+        if !has {
+            spec["tolerations"].as_array_mut().unwrap().push(json!({
+                "key": key, "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300
+            }));
+        }
+    }
     for key in ["containers", "initContainers", "ephemeralContainers"] {
         if let Some(cs) = spec[key].as_array_mut() {
             for c in cs {

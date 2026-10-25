@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 karavel-k8s-proto = { workspace = true }
+futures-util = { version = "0.3", default-features = false }
 karavel-core = { workspace = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "query"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }

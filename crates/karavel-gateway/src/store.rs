@@ -1357,7 +1357,7 @@ impl Store {
     /// `resourceVersion`): a mismatch is the client's conflict. Without
     /// one, a race with another writer is retried on the new state, as
     /// the apiserver retries patches.
-    async fn modify(
+    pub(crate) async fn modify(
         &self,
         k: usize,
         ns: &str,
@@ -1814,6 +1814,19 @@ impl Store {
         match self.submit(op).await {
             Ok(_) => Ok(self.lease_commit(&key, v, writer)),
             Err(e) => Err(Self::api_err(&KINDS[LEASE], &key.name, e)),
+        }
+    }
+
+    /// Node Leases (`kube-node-lease`) with the time since each was last
+    /// renewed, as the lifecycle controller reads liveness; no allocation,
+    /// the lease lock is held for the walk. A recovered Lease counts as
+    /// renewed at recovery.
+    pub fn for_each_node_lease(&self, mut f: impl FnMut(&str, std::time::Duration)) {
+        let inner = self.leases.inner.lock().unwrap();
+        for o in inner.objs.values() {
+            if o.meta.namespace == "kube-node-lease" {
+                f(&o.meta.name, o.created.elapsed());
+            }
         }
     }
 

@@ -111,7 +111,10 @@ six hours on a Synology NAS with the box's stock kubelet in the mix,
 2000 kwok nodes, 16k resident pods churning at 50/s and the gateway
 crash-restarted every half hour: 71 checks, zero failures, a replica
 rebuilt from the log identical every time (`karavel-bench soak`,
-`hack/nas-soak.sh`). No replication yet.
+`hack/nas-soak.sh`). It found that Leases did not survive a restart,
+now fixed, and that nothing read liveness: the node lifecycle controller
+now runs in the gateway too (Unknown, taints, eviction; verified by
+killing a kwok process mid-soak). No replication yet.
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the design, its open
   questions, and the alternatives that were rejected and why

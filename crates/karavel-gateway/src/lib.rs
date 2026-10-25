@@ -8,6 +8,7 @@
 
 pub mod api;
 pub mod defaults;
+pub mod lifecycle;
 pub mod proto;
 pub mod sched;
 pub mod selector;
@@ -16,6 +17,7 @@ pub mod store;
 pub mod tls;
 
 pub use api::{router, spawn_server, ServerHandle};
+pub use lifecycle::{Lifecycle, LifecycleOpts, LifecycleStats};
 pub use sched::{LiveOpts, LiveScheduler, LiveStats};
 pub use store::{Store, StoreOpts, EVENT, KINDS, LEASE, NAMESPACE, NODE, POD};
 pub use tls::{spawn_tls_server, DevCa, TlsConfig};

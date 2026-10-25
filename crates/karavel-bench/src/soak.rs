@@ -20,8 +20,8 @@ use crate::kwok::{children_cpu, cpu_secs, gw_cpu, node_json, pod_json};
 use karavel_core::state::{recover, ArenaOpts, LogOpts, MachineOpts, OP_DELETE};
 use karavel_gateway::store::Filter;
 use karavel_gateway::{
-    spawn_server, spawn_tls_server, DevCa, LiveOpts, LiveScheduler, ServerHandle, Store, StoreOpts,
-    TlsConfig, LEASE, NAMESPACE, NODE, POD,
+    spawn_server, spawn_tls_server, DevCa, Lifecycle, LifecycleOpts, LiveOpts, LiveScheduler,
+    ServerHandle, Store, StoreOpts, TlsConfig, LEASE, NAMESPACE, NODE, POD,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, VecDeque};
@@ -90,12 +90,30 @@ pub struct SoakArgs {
     /// the snapshot path on every restart.
     #[arg(long, default_value_t = 1024)]
     pub snapshot_log_mib: u64,
+    /// Node lifecycle: seconds without a Lease renewal before a node is
+    /// marked Unknown (upstream --node-monitor-grace-period, 50).
+    #[arg(long, default_value_t = 50)]
+    pub grace_secs: u64,
+    /// Chaos: kill the last kwok process this many seconds in. Its nodes
+    /// must go Unknown within the grace period, their pods be evicted
+    /// once their toleration runs out, and after the revival the nodes
+    /// must come back Ready with the taints removed.
+    #[arg(long)]
+    pub kill_kwok_at_secs: Option<u64>,
+    /// Chaos: restart the killed kwok process this many seconds later.
+    #[arg(long, default_value_t = 300)]
+    pub revive_kwok_after_secs: u64,
+    /// Toleration seconds for the unreachable taint on the soak's pods
+    /// (default: the admission default, 300).
+    #[arg(long)]
+    pub eviction_secs: Option<i64>,
 }
 
 struct Gateway {
     store: Arc<Store>,
     server: ServerHandle,
     scheduler: LiveScheduler,
+    lifecycle: Lifecycle,
 }
 
 fn start_gateway(
@@ -113,6 +131,13 @@ fn start_gateway(
     let mut o = LiveOpts::default();
     o.cfg.threads = a.sched_threads.max(1);
     let scheduler = LiveScheduler::spawn(store.clone(), o);
+    let lifecycle = Lifecycle::spawn(
+        store.clone(),
+        LifecycleOpts {
+            grace: Duration::from_secs(a.grace_secs),
+            ..LifecycleOpts::default()
+        },
+    );
     let (cert_pem, key_pem) = ca.server(advertise);
     let server = spawn_tls_server(
         addr,
@@ -144,6 +169,7 @@ fn start_gateway(
         store,
         server,
         scheduler,
+        lifecycle,
     }
 }
 
@@ -203,6 +229,12 @@ struct Failures {
     /// Node Leases not renewed within two lease durations, or nodes with
     /// no Lease at all, once the gateway has been up that long.
     stale_leases: u64,
+    /// Nodes the lifecycle controller holds Unknown while every kwok
+    /// process is alive: a liveness path that broke.
+    nodes_unknown: u64,
+    /// Nodes of a killed kwok process the lifecycle controller had not
+    /// marked Unknown once the grace period and a settling time passed.
+    lifecycle_missed: u64,
     /// Not failures: 409s are how optimistic clients work; reported.
     conflicts_seen: u64,
 }
@@ -216,6 +248,8 @@ impl Failures {
             + self.replica_errors
             + self.unknown_routes
             + self.stale_leases
+            + self.nodes_unknown
+            + self.lifecycle_missed
     }
 }
 
@@ -223,7 +257,13 @@ impl Failures {
 /// Leases recovered from the log carry the `renewTime` they had when
 /// logged, so this is only meaningful once the gateway has been up for
 /// that long; the caller skips it until then.
-fn check_liveness(store: &Store, lease_seconds: u32, f: &mut Failures) -> (usize, usize) {
+fn check_liveness(
+    store: &Store,
+    lease_seconds: u32,
+    expected_dead: usize,
+    settling: bool,
+    f: &mut Failures,
+) -> (usize, usize) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -244,9 +284,10 @@ fn check_liveness(store: &Store, lease_seconds: u32, f: &mut Failures) -> (usize
     }
     let nodes = store.count(NODE);
     let missing = nodes.saturating_sub(leases.len());
-    if stale + missing > 0 {
-        f.stale_leases += (stale + missing) as u64;
-        eprintln!("  STALE LEASES: {stale} not renewed in {limit}s, {missing} nodes without one");
+    let unexpected = (stale + missing).saturating_sub(expected_dead);
+    if unexpected > 0 && !settling {
+        f.stale_leases += unexpected as u64;
+        eprintln!("  STALE LEASES: {stale} not renewed in {limit}s, {missing} nodes without one, {expected_dead} expected");
     }
     (leases.len(), stale + missing)
 }
@@ -548,6 +589,12 @@ pub fn run(a: SoakArgs) {
     let mut carry = 0.0f64;
     let mut last_check = Instant::now();
     let mut last_restart = Instant::now();
+    // Chaos state: (group, killed at) while a kwok process is down, and
+    // when it was revived.
+    let mut dead: Option<(usize, Instant)> = None;
+    let mut revived_at: Option<Instant> = None;
+    let group_nodes = |g: usize| (0..a.nodes).filter(|i| i % a.procs == g).count();
+    let settle = Duration::from_secs(a.grace_secs + 2 * 5 + 15);
     let mut last_line = Instant::now();
     let mut last_leases = 0u64;
     let mut restarts = 0u32;
@@ -564,8 +611,16 @@ pub fn run(a: SoakArgs) {
         if n > 0 {
             let items: Vec<_> = (0..n)
                 .map(|_| {
-                    let v = pod_json(seq as usize, None);
-                    let mut v = v;
+                    let mut v = pod_json(seq as usize, None);
+                    if let Some(secs) = a.eviction_secs {
+                        v["spec"]["tolerations"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!({
+                                "key": "node.kubernetes.io/unreachable", "operator": "Exists",
+                                "effect": "NoExecute", "tolerationSeconds": secs,
+                            }));
+                    }
                     v["metadata"]["name"] = json!(format!("soak-{seq}"));
                     live_pods.push_back(format!("soak-{seq}"));
                     seq += 1;
@@ -601,7 +656,7 @@ pub fn run(a: SoakArgs) {
             let lease_rate = leases.saturating_sub(last_leases) / 10;
             last_leases = leases;
             println!(
-                "{:>7.0}s pods {} (unbound {}) created {} deleted {} | sched bound {} pending {} unsched {} dropped {} | nodes {} lease/s {} conflicts {} unknown {} | gw cpu {:.2} kwok cpu {:.2} rss {}MiB db {}MiB | {}",
+                "{:>7.0}s pods {} (unbound {}) created {} deleted {} | sched bound {} pending {} unsched {} dropped {} | nodes {} lease/s {} unknown {} evicted {} conflicts {} unknown_routes {} | gw cpu {:.2} kwok cpu {:.2} rss {}MiB db {}MiB | {}",
                 soak_start.elapsed().as_secs_f64(),
                 gw.store.count(POD),
                 sc.pending.load(Relaxed),
@@ -613,6 +668,8 @@ pub fn run(a: SoakArgs) {
                 sc.dropped.load(Relaxed),
                 sc.nodes.load(Relaxed),
                 lease_rate,
+                gw.lifecycle.stats.unknown_now.load(Relaxed),
+                gw.lifecycle.stats.evicted.load(Relaxed),
                 s.conflicts.load(Relaxed),
                 s.unknown_routes.load(Relaxed),
                 gw_cpu(),
@@ -647,9 +704,37 @@ pub fn run(a: SoakArgs) {
                 }
             };
             let _ = std::fs::remove_dir_all(&ckpt);
+            // Liveness, with the chaos step accounted for: while a kwok
+            // process is dead its nodes are expected stale and Unknown
+            // (once the controller has had time), and for a settling
+            // period after a kill or revival nothing is judged.
+            let expected_dead = dead.map(|(g, _)| group_nodes(g)).unwrap_or(0);
+            let settling = dead.is_some_and(|(_, t)| t.elapsed() < settle)
+                || revived_at.is_some_and(|t| t.elapsed() < settle);
             let live = if gw_started.elapsed() > Duration::from_secs(2 * a.lease_seconds as u64) {
-                let (n, bad) = check_liveness(&gw.store, a.lease_seconds, &mut failures);
-                format!("{n} leases, {bad} stale")
+                let (n, bad) = check_liveness(
+                    &gw.store,
+                    a.lease_seconds,
+                    expected_dead,
+                    settling,
+                    &mut failures,
+                );
+                let unknown = gw.lifecycle.stats.unknown_now.load(Relaxed) as usize;
+                if !settling {
+                    if unknown > expected_dead {
+                        failures.nodes_unknown += (unknown - expected_dead) as u64;
+                    }
+                    if unknown < expected_dead {
+                        failures.lifecycle_missed += (expected_dead - unknown) as u64;
+                        eprintln!(
+                            "  LIFECYCLE: {expected_dead} nodes dead, only {unknown} Unknown"
+                        );
+                    }
+                }
+                format!(
+                    "{n} leases, {bad} stale, {unknown} unknown (expected {expected_dead}{})",
+                    if settling { ", settling" } else { "" }
+                )
             } else {
                 "leases not checked yet".to_string()
             };
@@ -660,6 +745,35 @@ pub fn run(a: SoakArgs) {
             );
             if failures.total() > before {
                 println!("  {failures:?}");
+            }
+        }
+        // Chaos: kill and revive the last kwok process.
+        if let Some(at) = a.kill_kwok_at_secs {
+            let g = a.procs - 1;
+            if dead.is_none()
+                && revived_at.is_none()
+                && soak_start.elapsed() >= Duration::from_secs(at)
+            {
+                let _ = children[g].kill();
+                let _ = children[g].wait();
+                dead = Some((g, Instant::now()));
+                println!(
+                    "  CHAOS: killed kwok-{g} ({} nodes); expecting them Unknown within {}s",
+                    group_nodes(g),
+                    a.grace_secs
+                );
+            }
+            if let Some((g, t)) = dead {
+                if t.elapsed() >= Duration::from_secs(a.revive_kwok_after_secs) {
+                    children[g] = spawn_kwok(&a, &stages, &kubeconfigs[g], g);
+                    dead = None;
+                    revived_at = Some(Instant::now());
+                    println!(
+                        "  CHAOS: revived kwok-{g}; {} pods evicted so far, {} nodes Unknown",
+                        gw.lifecycle.stats.evicted.load(Relaxed),
+                        gw.lifecycle.stats.unknown_now.load(Relaxed)
+                    );
+                }
             }
         }
         // Restart.
@@ -673,9 +787,11 @@ pub fn run(a: SoakArgs) {
                 store,
                 server,
                 scheduler,
+                lifecycle,
             } = gw;
             server.stop();
             scheduler.stop();
+            lifecycle.stop();
             // The applier drains what is queued before it exits; read the
             // final index from a reader that outlives the store.
             let reader = store.reader().clone();
@@ -756,6 +872,7 @@ pub fn run(a: SoakArgs) {
     }
     gw.server.stop();
     gw.scheduler.stop();
+    gw.lifecycle.stop();
     if failures.total() > 0 {
         std::process::exit(1);
     }

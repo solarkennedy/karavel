@@ -433,6 +433,7 @@ pub fn recover(
     let t0 = Instant::now();
     let db = open(&log_opts)?;
     let mut report = RecoveryReport::default();
+    let mut bytes_since_snapshot = 0u64;
     let (m, r, next_seq) = {
         let meta = db.cf_handle(CF_META).expect("meta cf");
         let snap_index = match db.get_cf(&meta, META_SNAPSHOT).map_err(db_err)? {
@@ -484,6 +485,9 @@ pub fn recover(
             if start <= snap_index {
                 continue;
             }
+            // Frames since the last snapshot count toward the next one
+            // across a restart (`LogStats::bytes` starts here, not at 0).
+            bytes_since_snapshot += v.len() as u64;
             let at = m.applied_index();
             if start != at + 1 {
                 return Err(bad(format!(
@@ -497,6 +501,10 @@ pub fn recover(
         }
         (m, r, next_seq)
     };
+    let stats = Arc::new(LogStats::default());
+    stats
+        .bytes
+        .store(bytes_since_snapshot, std::sync::atomic::Ordering::Relaxed);
     let mut write_opts = WriteOptions::default();
     write_opts.set_sync(log_opts.fsync);
     let log = Log {
@@ -504,7 +512,7 @@ pub fn recover(
         next_seq,
         write_opts,
         buf: Vec::with_capacity(1 << 20),
-        stats: Arc::new(LogStats::default()),
+        stats,
     };
     report.applied_index = m.applied_index();
     report.elapsed = t0.elapsed();
@@ -646,7 +654,7 @@ mod tests {
         assert_eq!(m.applied_index(), 30);
         // A snapshot attempt that crashed before becoming current.
         let h = log.handle();
-        h.db.create_cf(&snap_cf(30), &db_options()).unwrap();
+        h.db.create_cf(snap_cf(30), &db_options()).unwrap();
         drop((m, r, log, h));
 
         let (m, r, log, rep) = recover(lo.clone(), opts()).unwrap();

@@ -75,7 +75,7 @@ The monolith. Single process per control-plane node, owning:
 - the index over the arena (name/namespace/kind → object)
 - derived columnar indexes for scheduling
 - the scheduler
-- Tier C controllers only — initially none beyond the scheduler (§6a)
+- Tier C controllers only — the scheduler and node lifecycle (§6a; `karavel-gateway::sched`, `::lifecycle`)
 - pod lifecycle and node reconciliation
 - node liveness as soft state (§4)
 - RDMA/TCP endpoints to peer replicas; the south protocol to gateways (§6b)

@@ -13,8 +13,8 @@
 
 use crate::sampler::{Sampler, Summary};
 use karavel_gateway::{
-    spawn_server, spawn_tls_server, DevCa, LiveOpts, LiveScheduler, Store, StoreOpts, TlsConfig,
-    NAMESPACE, NODE, POD,
+    spawn_server, spawn_tls_server, DevCa, Lifecycle, LifecycleOpts, LiveOpts, LiveScheduler,
+    Store, StoreOpts, TlsConfig, NAMESPACE, NODE, POD,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -84,6 +84,16 @@ pub struct KwokArgs {
     /// Leave the gateway and kwok running at the end for inspection.
     #[arg(long, default_value_t = false)]
     pub keep: bool,
+    /// Do not spawn kwok: the kwok fleet runs elsewhere against the
+    /// advertised address with the kubeconfigs written to the run dir
+    /// (`hack/cloud/kwok-fleet.sh`). The harness still creates the nodes,
+    /// waits for them, and measures; kwok CPU is then not reported.
+    #[arg(long, default_value_t = false)]
+    pub external: bool,
+    /// Address in the server certificate and the kubeconfigs when kwok
+    /// connects from other hosts (default: the listen address).
+    #[arg(long)]
+    pub advertise: Option<String>,
 }
 
 pub(crate) fn node_json(i: usize, group: usize, pods_per_node: u32) -> serde_json::Value {
@@ -264,10 +274,19 @@ pub fn run(a: KwokArgs) {
         o.cfg.threads = a.sched_threads.max(1);
         LiveScheduler::spawn(store.clone(), o)
     });
+    let _lifecycle = a
+        .scheduler
+        .then(|| Lifecycle::spawn(store.clone(), LifecycleOpts::default()));
     let ca = DevCa::new();
     let scheme = if a.tls { "https" } else { "http" };
+    let advertise: std::net::SocketAddr = a
+        .advertise
+        .as_deref()
+        .unwrap_or(&a.listen)
+        .parse()
+        .expect("advertise addr");
     let _server = if a.tls {
-        let (cert_pem, key_pem) = ca.server(addr);
+        let (cert_pem, key_pem) = ca.server(advertise);
         std::fs::write(run_dir.join("ca.pem"), ca.ca_pem()).unwrap();
         spawn_tls_server(
             addr,
@@ -308,26 +327,20 @@ pub fn run(a: KwokArgs) {
         } else {
             format!("kwok-{g}")
         };
+        // Paths are relative to the kubeconfig, so the run dir can be
+        // shipped to kwok hosts as it is.
         let user = if a.tls {
             let (c, k) = ca.client(&ident, "system:nodes");
             std::fs::write(run_dir.join(format!("client-{g}.pem")), c).unwrap();
             std::fs::write(run_dir.join(format!("client-{g}-key.pem")), k).unwrap();
-            let dir = std::fs::canonicalize(&run_dir).unwrap();
-            format!(
-                "    client-certificate: {}/client-{g}.pem\n    client-key: {}/client-{g}-key.pem\n",
-                dir.display(),
-                dir.display()
-            )
+            format!("    client-certificate: client-{g}.pem\n    client-key: client-{g}-key.pem\n")
         } else {
             format!("    as: {ident}\n")
         };
         let cluster = if a.tls {
-            format!(
-                "    server: https://{addr}\n    certificate-authority: {}/ca.pem\n",
-                std::fs::canonicalize(&run_dir).unwrap().display()
-            )
+            format!("    server: https://{advertise}\n    certificate-authority: ca.pem\n")
         } else {
-            format!("    server: http://{addr}\n")
+            format!("    server: http://{advertise}\n")
         };
         std::fs::write(
             kubeconfig(g),
@@ -357,15 +370,28 @@ pub fn run(a: KwokArgs) {
         kubeconfig(0).display()
     );
 
-    let mut children: Vec<Child> = (0..a.procs)
-        .map(|g| spawn_kwok(&a, &run_dir, &kubeconfig(g), g))
-        .collect();
-    eprintln!(
-        "spawned {} kwok process(es): {} --node-lease-duration-seconds={}",
-        a.procs,
-        a.kwok_bin.display(),
-        a.lease_seconds
-    );
+    let mut children: Vec<Child> = if a.external {
+        eprintln!(
+            "external kwok: start {} process(es) against https://{advertise} with {}/kubeconfig-<g>, e.g. hack/cloud/kwok-fleet.sh start {} {} <hosts>",
+            a.procs,
+            run_dir.display(),
+            run_dir.display(),
+            a.procs
+        );
+        Vec::new()
+    } else {
+        (0..a.procs)
+            .map(|g| spawn_kwok(&a, &run_dir, &kubeconfig(g), g))
+            .collect()
+    };
+    if !a.external {
+        eprintln!(
+            "spawned {} kwok process(es): {} --node-lease-duration-seconds={}",
+            a.procs,
+            a.kwok_bin.display(),
+            a.lease_seconds
+        );
+    }
 
     let timeout = Duration::from_secs(a.timeout_secs);
     let ready = wait_for(
@@ -528,12 +554,20 @@ pub fn run(a: KwokArgs) {
     println!(
         "{:<34} {:>12}",
         "kwok CPU µs per request (window)",
-        format!("{kwok_us_per_req:.0}")
+        if a.external {
+            "n/a (external)".to_string()
+        } else {
+            format!("{kwok_us_per_req:.0}")
+        }
     );
     println!(
         "{:<34} {:>12}",
         "gateway / kwok cores (window)",
-        format!("{gw_cores_hb:.2} / {kwok_cores_hb:.2}")
+        if a.external {
+            format!("{gw_cores_hb:.2} / n/a")
+        } else {
+            format!("{gw_cores_hb:.2} / {kwok_cores_hb:.2}")
+        }
     );
     println!(
         "{:<34} {:>12}",
@@ -636,7 +670,11 @@ pub fn run(a: KwokArgs) {
     println!(
         "{:<34} {:>12}",
         "kwok CPU µs per pod",
-        format!("{kwok_us_per_pod:.0}")
+        if a.external {
+            "n/a (external)".to_string()
+        } else {
+            format!("{kwok_us_per_pod:.0}")
+        }
     );
     if let Some((p50, p90, p99, max)) = pod_lat {
         println!(

@@ -767,6 +767,7 @@ dependencies = [
  "axum",
  "base64",
  "bytes",
+ "futures-util",
  "hyper",
  "hyper-util",
  "json-patch",
