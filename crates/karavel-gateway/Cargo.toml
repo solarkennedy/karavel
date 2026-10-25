@@ -25,3 +25,4 @@ x509-parser = "0.17"
 prost-reflect = "0.16"
 prost = { workspace = true }
 base64 = "0.22"
+rustc-hash = "2"

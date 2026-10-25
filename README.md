@@ -105,8 +105,8 @@ identical too (`karavel-bench determinism`). Writes are durable the way
 etcd's are, one synced RocksDB write per batch before it is applied or
 acknowledged, when the gateway is given `--data-dir` (building RocksDB
 needs `clang` and `libclang`; set `LIBCLANG_PATH` if bindgen cannot find
-it). No replication, and the scheduler
-is not yet attached to the state machine.
+it). The scheduler runs in the gateway's process and binds pods through
+the log (`karavel-bench kwok --scheduler`). No replication yet.
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the design, its open
   questions, and the alternatives that were rejected and why

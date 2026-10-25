@@ -57,6 +57,16 @@ stock kubelet v1.37.1 with the following known holes (`phase0/kubelet`,
   skipped; the later record for the key carries the current state. Counted
   as `watch_skipped`; it is the §1 "status reports are coalesced" stance
   seen from the watch side.
+- The live scheduler (`karavel-gateway::sched`) feeds the in-process
+  scheduler with resource requests, `nodeSelector`, required node affinity
+  `In` expressions of the first term, tolerations, `unschedulable` and the
+  Ready condition. Topology spread and inter-pod affinity are implemented
+  in the scheduler (`phase0/sched`) but not yet built from live pods, so
+  such pods are placed without those constraints; a pod naming another
+  `schedulerName` is left alone. A binding writes `spec.nodeName` only:
+  no `PodScheduled` condition, no `Binding` subresource, no scheduling
+  events. A node without `Ready=True` is skipped outright rather than via
+  the not-ready taint the (absent) node lifecycle controller would add.
 - CSR bootstrap, `TokenReview`, `SubjectAccessReview`: not served and not
   yet proxied; the node authorizer is not enforced.
 - ServiceAccount token requests return a placeholder token.

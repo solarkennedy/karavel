@@ -24,7 +24,11 @@ pub struct Binding {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Bound,
+    /// Capacity or a hard constraint failed at apply time: retry.
     Rejected,
+    /// The pod is no longer there to bind (deleted, or changed under
+    /// us); not retried. Its next version arrives through intake.
+    Dropped,
 }
 
 /// The apply side. In core this is the single applier thread consuming the

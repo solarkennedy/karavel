@@ -13,7 +13,8 @@
 
 use crate::sampler::{Sampler, Summary};
 use karavel_gateway::{
-    spawn_server, spawn_tls_server, DevCa, Store, StoreOpts, TlsConfig, NAMESPACE, NODE, POD,
+    spawn_server, spawn_tls_server, DevCa, LiveOpts, LiveScheduler, Store, StoreOpts, TlsConfig,
+    NAMESPACE, NODE, POD,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -57,6 +58,13 @@ pub struct KwokArgs {
     /// fsync every batch before acknowledging it (durable mode).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub fsync: bool,
+    /// Create pods unbound and let the in-process scheduler place them,
+    /// instead of the harness writing `spec.nodeName` itself.
+    #[arg(long, default_value_t = false)]
+    pub scheduler: bool,
+    /// Scheduler proposer threads (with --scheduler).
+    #[arg(long, default_value_t = 2)]
+    pub sched_threads: usize,
     #[arg(long, default_value_t = 600)]
     pub timeout_secs: u64,
     /// GOMAXPROCS for each kwok process (k8s-1M used 4).
@@ -104,13 +112,12 @@ fn node_json(i: usize, group: usize, pods_per_node: u32) -> serde_json::Value {
     })
 }
 
-fn pod_json(i: usize, node: &str) -> serde_json::Value {
-    json!({
+fn pod_json(i: usize, node: Option<&str>) -> serde_json::Value {
+    let mut v = json!({
         "apiVersion": "v1", "kind": "Pod",
         "metadata": {"name": format!("res-{i}"), "namespace": "default", "labels": {"app": "busybox"}},
         "spec": {
-            "nodeName": node,
-            "schedulerName": "dist-scheduler",
+            "schedulerName": "default-scheduler",
             "terminationGracePeriodSeconds": 1,
             "tolerations": [
                 {"key": "kwok.x-k8s.io/node", "operator": "Exists", "effect": "NoSchedule"},
@@ -120,7 +127,11 @@ fn pod_json(i: usize, node: &str) -> serde_json::Value {
             "containers": [{"name": "busybox", "image": "gcr.io/google-containers/busybox",
                             "command": ["sleep", "99999"]}],
         },
-    })
+    });
+    if let Some(n) = node {
+        v["spec"]["nodeName"] = json!(n);
+    }
+    v
 }
 
 /// User+system CPU seconds of a process from /proc/<pid>/stat.
@@ -248,6 +259,11 @@ pub fn run(a: KwokArgs) {
         .clone()
         .unwrap_or_else(|| PathBuf::from("target/kwok-run"));
     std::fs::create_dir_all(&run_dir).expect("run dir");
+    let scheduler = a.scheduler.then(|| {
+        let mut o = LiveOpts::default();
+        o.cfg.threads = a.sched_threads.max(1);
+        LiveScheduler::spawn(store.clone(), o)
+    });
     let ca = DevCa::new();
     let scheme = if a.tls { "https" } else { "http" };
     let _server = if a.tls {
@@ -409,7 +425,10 @@ pub fn run(a: KwokArgs) {
     for chunk in (0..pods).collect::<Vec<_>>().chunks(4096) {
         let items = chunk
             .iter()
-            .map(|&i| pod_json(i, &format!("kwok-node-{}", i % a.nodes)))
+            .map(|&i| {
+                let node = format!("kwok-node-{}", i % a.nodes);
+                pod_json(i, (!a.scheduler).then_some(node.as_str()))
+            })
             .collect();
         for r in store.create_many(POD, "default", items) {
             r.unwrap();
@@ -429,6 +448,15 @@ pub fn run(a: KwokArgs) {
     let gw_us_per_pod = (gw_cpu() - g1) * 1e6 / pods.max(1) as f64;
     let kwok_us_per_pod = (children_cpu(&children) - k1) * 1e6 / pods.max(1) as f64;
     let pod_lat = percentiles(&mut store.stats.pod_running_latency_us.lock().unwrap().clone());
+    if running.is_err() {
+        let (_, items) = store.list(POD, None, &Default::default());
+        for o in items.iter().filter(|o| !o.meta.ready).take(10) {
+            eprintln!(
+                "  not Running: {}/{} rv {} node {:?}",
+                o.meta.namespace, o.meta.name, o.rv, o.meta.node_name
+            );
+        }
+    }
 
     println!();
     println!(
@@ -512,7 +540,60 @@ pub fn run(a: KwokArgs) {
         "409 conflicts total",
         store.stats.conflicts.load(Relaxed)
     );
-    println!("{:<34} {:>12}", "pods bound", pods);
+    println!(
+        "{:<34} {:>12}",
+        if a.scheduler {
+            "pods scheduled (in-process)"
+        } else {
+            "pods bound by the harness"
+        },
+        pods
+    );
+    if let Some(sc) = &scheduler {
+        let s = &sc.stats;
+        let attempts = s.attempts.load(Relaxed).max(1);
+        let binds = s.binds.load(Relaxed).max(1);
+        println!(
+            "{:<34} {:>12}",
+            "scheduler bound (stats)",
+            s.scheduled.load(Relaxed)
+        );
+        println!(
+            "{:<34} {:>12}",
+            "scheduler cycles / bind batches",
+            format!("{} / {}", s.cycles.load(Relaxed), s.binds.load(Relaxed))
+        );
+        println!(
+            "{:<34} {:>12}",
+            "scheduler rejected / dropped",
+            format!("{} / {}", s.rejected.load(Relaxed), s.dropped.load(Relaxed))
+        );
+        println!(
+            "{:<34} {:>12}",
+            "filter+score µs per attempt",
+            format!(
+                "{:.1}",
+                s.attempt_ns_total.load(Relaxed) as f64 / attempts as f64 / 1e3
+            )
+        );
+        println!(
+            "{:<34} {:>12}",
+            "bind batch round trip (ms)",
+            format!(
+                "{:.2}",
+                s.bind_ns_total.load(Relaxed) as f64 / binds as f64 / 1e6
+            )
+        );
+        println!(
+            "{:<34} {:>12}",
+            "still pending / unschedulable",
+            format!(
+                "{} / {}",
+                s.pending.load(Relaxed),
+                s.unschedulable.load(Relaxed)
+            )
+        );
+    }
     println!(
         "{:<34} {:>12}",
         "pod create (store, /s)",
@@ -560,7 +641,11 @@ pub fn run(a: KwokArgs) {
     if let Some((p50, p90, p99, max)) = pod_lat {
         println!(
             "{:<34} {:>12}",
-            "pod bind→Running p50/p90/p99/max (ms)",
+            if a.scheduler {
+                "pod create→Running p50/p90/p99/max (ms)"
+            } else {
+                "pod bind→Running p50/p90/p99/max (ms)"
+            },
             format!(
                 "{:.0}/{:.0}/{:.0}/{:.0}",
                 p50 as f64 / 1e3,

@@ -129,6 +129,7 @@ impl NodeTemplate {
             labels,
             taints,
             unschedulable: self.spec.unschedulable,
+            not_ready: false,
         })
     }
 }

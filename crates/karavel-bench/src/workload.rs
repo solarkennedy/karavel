@@ -39,6 +39,7 @@ pub fn build_nodes(shape: Shape, n: usize, zones: u32) -> (NodeTable, PodTable) 
                 ],
                 taints: vec![],
                 unschedulable: false,
+                not_ready: false,
             },
             Shape::Affinity => NodeSpec {
                 name: format!("scheduler-perf-{i}"),
@@ -46,6 +47,7 @@ pub fn build_nodes(shape: Shape, n: usize, zones: u32) -> (NodeTable, PodTable) 
                 labels: vec![(ZONE.into(), "zone1".into())],
                 taints: vec![],
                 unschedulable: false,
+                not_ready: false,
             },
             Shape::K8s1m => NodeSpec {
                 name: format!("kwok-node-{i}"),
@@ -60,6 +62,7 @@ pub fn build_nodes(shape: Shape, n: usize, zones: u32) -> (NodeTable, PodTable) 
                     effect: Effect::NoSchedule,
                 }],
                 unschedulable: false,
+                not_ready: false,
             },
         })
         .collect();

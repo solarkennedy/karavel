@@ -7,7 +7,7 @@
 //! `createPodSets`, `barrier`, `sleep`. Any other op, or any template field
 //! the scheduler does not implement, marks the workload unsupported.
 
-pub mod quantity;
+pub use karavel_core::sched::quantity;
 pub mod template;
 
 use crate::sampler::{Sampler, Summary};

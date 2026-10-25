@@ -571,6 +571,20 @@ showed two proposers racing to the same minimum-count node break topology
 spread otherwise (`docs/phase0`, finding 6). At 17k/s the applier is nowhere near busy; the
 dominant cost is the ~10 KB pod copy-on-write, about 170 MB/s.
 
+**Phase 0 shape (2026-10-24, `karavel-gateway::sched`,
+`phase0/scheduler-live`):** the scheduler runs in the gateway's process
+beside the applier. One coordinator thread keeps the columnar node table
+and the unbound-pod queue current from the store's watch cursors and runs
+the proposer threads over the queue in cycles. The capacity assertion is
+made under the binder's lock against the table, then the binding is a
+conditional `Put` of the pod with `spec.nodeName` set, through the same
+queue, log and fsync as every other write; a conflicting write (the pod
+changed or was deleted) releases the reservation. The table is derived
+state: rebuilt from the published objects at start and after a lagged
+watch. Moving the assertion into `apply()` itself, with the free columns
+as log-derived state, is the step this design still owes; it changes
+nothing a client sees.
+
 ### Plugin scope for the benchmark
 
 In: resource fit (LeastAllocated and Balanced scoring), `nodeSelector` and
@@ -817,8 +831,10 @@ protobuf request bodies decoded dynamically from the vendored descriptors,
 strategic merge patches on `nodes/status` and `pods/status`, JSON
 responses (kubelet accepts protobuf or JSON), and every kind kubelet
 touches at startup. The Lease PUT fast path and holder-only delivery of
-Lease renewals are implemented. The ServiceAccount token subresource is a
-labelled placeholder until the north-door proxy exists. Stock kubelet
+Lease renewals are implemented. The in-process scheduler binds unbound
+pods through the store (§6 "Commit path"; `phase0/scheduler-live`). The
+ServiceAccount token subresource is a labelled placeholder until the
+north-door proxy exists. Stock kubelet
 v1.37.1 runs against it on a fake CRI, locally and from another machine
 over the LAN: registered, Ready, renewing its Lease, pods bound to
 Running and deleted through the graceful flow, with zero unhandled

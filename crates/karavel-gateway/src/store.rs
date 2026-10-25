@@ -368,6 +368,15 @@ impl ApiError {
     }
 }
 
+/// One binding for `Store::bind_pods`.
+#[derive(Debug, Clone)]
+pub struct Bind {
+    pub ns: String,
+    pub name: String,
+    pub node: String,
+    pub expected_rv: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Filter {
     pub labels: Option<LabelSelector>,
@@ -506,6 +515,8 @@ pub struct Stats {
     /// cursor reached them (the later record carries the current state).
     pub watch_skipped: AtomicU64,
     pub snapshots: AtomicU64,
+    /// Pods bound through `bind_pods`.
+    pub pods_bound: AtomicU64,
     /// Nanoseconds the applier spent in the last snapshot.
     pub snapshot_ns_last: AtomicU64,
 }
@@ -524,7 +535,8 @@ struct Durable {
 
 pub struct Store {
     reader: Reader,
-    tx: mpsc::Sender<Pending>,
+    tx: Option<mpsc::Sender<Pending>>,
+    applier: Mutex<Option<std::thread::JoinHandle<()>>>,
     applied: watch::Receiver<u64>,
     leases: Leases,
     uid: AtomicU64,
@@ -548,6 +560,23 @@ pub struct Store {
 impl Default for Store {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for Store {
+    /// Close the queue and wait for the applier, so the log is closed (and
+    /// its lock released) before the store is gone.
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(h) = self.applier.lock().unwrap().take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Store {
+    fn queue(&self) -> &mpsc::Sender<Pending> {
+        self.tx.as_ref().expect("store open")
     }
 }
 
@@ -693,7 +722,7 @@ impl Store {
         let machine_stats = reader.stats.clone();
         let (tx, rx) = mpsc::channel();
         let (applied_tx, applied) = watch::channel(reader.index());
-        std::thread::Builder::new()
+        let applier_thread = std::thread::Builder::new()
             .name("applier".into())
             .spawn(move || applier(machine, rx, applied_tx, o.batch.max(1), durable))
             .expect("applier thread");
@@ -706,7 +735,8 @@ impl Store {
         };
         Store {
             reader,
-            tx,
+            tx: Some(tx),
+            applier: Mutex::new(Some(applier_thread)),
             applied,
             leases: Leases {
                 inner: Mutex::new(LeaseInner {
@@ -892,7 +922,7 @@ impl Store {
 
     async fn submit(&self, op: Op) -> Result<u64, ApplyError> {
         let (reply, rx) = oneshot::channel();
-        if self.tx.send(Pending { op, reply }).is_err() {
+        if self.queue().send(Pending { op, reply }).is_err() {
             return Err(ApplyError::Decode("applier stopped"));
         }
         rx.await
@@ -902,7 +932,7 @@ impl Store {
     /// For callers outside the runtime (harnesses writing directly).
     fn submit_blocking(&self, op: Op) -> Result<u64, ApplyError> {
         let (reply, rx) = oneshot::channel();
-        if self.tx.send(Pending { op, reply }).is_err() {
+        if self.queue().send(Pending { op, reply }).is_err() {
             return Err(ApplyError::Decode("applier stopped"));
         }
         rx.blocking_recv()
@@ -1154,7 +1184,7 @@ impl Store {
                         expected_rv: Some(0),
                         bytes: bytes.clone(),
                     };
-                    if self.tx.send(Pending { op, reply }).is_err() {
+                    if self.queue().send(Pending { op, reply }).is_err() {
                         Q::Failed(ApiError::internal("applier stopped".into()))
                     } else {
                         Q::Sent(key, v, bytes, rx)
@@ -1174,6 +1204,66 @@ impl Store {
                     Ok(rv) => Ok(self.finish_create(k, &key, v, rv, bytes)),
                     Err(e) => Err(Self::api_err(&KINDS[k], &key.name, e)),
                 },
+            })
+            .collect()
+    }
+
+    /// Bind pods: set `spec.nodeName` on each, conditional on the version
+    /// the scheduler saw, as one applier batch. Blocking (scheduler
+    /// threads, not the runtime). Errors are `Conflict` (the pod changed),
+    /// `NotFound` (it went away) or `AlreadyExists`-shaped stale versions.
+    pub fn bind_pods(&self, binds: &[Bind]) -> Vec<Result<u64, ApplyError>> {
+        let mut queued = Vec::with_capacity(binds.len());
+        for b in binds {
+            let key = Self::key(POD, &b.ns, &b.name);
+            let cur = {
+                let _g = self.reader.pin();
+                match self.reader.entry(&key) {
+                    Some(e) => self.reader.copy(&e).map(|bytes| (bytes, e.rv)),
+                    None => None,
+                }
+            };
+            let Some((bytes, rv)) = cur else {
+                queued.push(Err(ApplyError::NotFound));
+                continue;
+            };
+            if rv != b.expected_rv {
+                queued.push(Err(ApplyError::Conflict { current: rv }));
+                continue;
+            }
+            let mut pod = match core::Pod::decode(bytes.as_ref()) {
+                Ok(p) => p,
+                Err(_) => {
+                    queued.push(Err(ApplyError::Decode("pod")));
+                    continue;
+                }
+            };
+            pod.spec.get_or_insert_with(Default::default).node_name = Some(b.node.clone());
+            let (reply, rx) = oneshot::channel();
+            let op = Op::Put {
+                key,
+                expected_rv: Some(rv),
+                bytes: pod.encode_to_vec().into(),
+            };
+            if self.queue().send(Pending { op, reply }).is_err() {
+                queued.push(Err(ApplyError::Decode("applier stopped")));
+            } else {
+                queued.push(Ok(rx));
+            }
+        }
+        queued
+            .into_iter()
+            .map(|q| match q {
+                Err(e) => Err(e),
+                Ok(rx) => {
+                    let r = rx
+                        .blocking_recv()
+                        .unwrap_or(Err(ApplyError::Decode("applier stopped")));
+                    if r.is_ok() {
+                        self.stats.pods_bound.fetch_add(1, Relaxed);
+                    }
+                    r
+                }
             })
             .collect()
     }
@@ -1890,19 +1980,23 @@ impl Cursor {
                 }
             }
             // Mark the current publish seen before reading, so a publish
-            // between the read and the wait is not lost.
-            self.applied.borrow_and_update();
+            // between the read and the wait is not lost. Its value is also
+            // the cap: the applier appends a batch's records to the ring
+            // before it publishes the snapshot, and a record must not be
+            // delivered before a get at that version can see the object.
+            let published = *self.applied.borrow_and_update();
             self.recs.clear();
             match self
                 .store
                 .reader
                 .records_after(self.after, 512, &mut self.recs)
             {
-                Ok(last) => {
+                Ok(_) => {
+                    self.recs.retain(|r| r.index <= published);
                     if self.recs.is_empty() {
                         self.applied.changed().await.map_err(|_| WatchErr::Closed)?;
                     } else {
-                        self.after = last;
+                        self.after = self.recs.last().map(|r| r.index).unwrap_or(self.after);
                         self.buf.extend(self.recs.drain(..));
                     }
                 }

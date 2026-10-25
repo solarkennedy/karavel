@@ -1,4 +1,4 @@
-//! Kubernetes resource quantities, the subset scheduler_perf templates use.
+//! Kubernetes resource quantities, the subset nodes and pods carry.
 
 /// Parse a CPU quantity to millicores: "4" → 4000, "100m" → 100, "0.5" → 500.
 pub fn cpu_milli(s: &str) -> Option<i64> {

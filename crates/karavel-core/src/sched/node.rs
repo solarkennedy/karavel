@@ -65,10 +65,16 @@ pub struct NodeSpec {
     pub labels: Vec<(String, String)>,
     pub taints: Vec<Taint>,
     pub unschedulable: bool,
+    /// No `Ready=True` condition. Upstream's scheduler still places onto
+    /// such nodes unless they carry the not-ready taint, which the node
+    /// lifecycle controller adds; `FLAG_NOT_READY` is honoured by the
+    /// filter as a conservative stand-in until that controller exists.
+    pub not_ready: bool,
 }
 
 pub const FLAG_UNSCHEDULABLE: u8 = 1;
 pub const FLAG_NOT_READY: u8 = 2;
+pub const FLAG_REMOVED: u8 = 4;
 
 /// Struct-of-arrays node index. One slot per node; slots are dense `u32`s and
 /// are the node's identity everywhere in core.
@@ -112,6 +118,7 @@ pub struct Topology {
 
 pub struct NodeTable {
     names: Vec<String>,
+    by_name: rustc_hash::FxHashMap<String, u32>,
     slots: Vec<Slot>,
     /// Label keys, in registration order; `topologies[key_id]` is the index.
     pub topology_keys: Interner<String>,
@@ -120,50 +127,38 @@ pub struct NodeTable {
     pub taint_sets: Interner<Vec<Taint>>,
     pub label_kv: Interner<(String, String)>,
     label_index: Vec<RoaringBitmap>,
+    /// Slots whose node was removed; reused by the next `add`.
+    removed: Vec<u32>,
+}
+
+impl Default for NodeTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl NodeTable {
-    pub fn build(specs: Vec<NodeSpec>) -> Self {
-        let n = specs.len();
-        let mut t = NodeTable {
-            names: Vec::with_capacity(n),
-            slots: Vec::with_capacity(n),
-            node_labels: Vec::with_capacity(n),
+    pub fn new() -> Self {
+        NodeTable {
+            names: Vec::new(),
+            by_name: Default::default(),
+            slots: Vec::new(),
+            node_labels: Vec::new(),
             taint_sets: Interner::new(),
             label_kv: Interner::new(),
             label_index: Vec::new(),
             topology_keys: Interner::new(),
             topologies: Vec::new(),
-        };
-        for spec in specs {
-            t.push(spec);
+            removed: Vec::new(),
         }
-        t.build_topologies();
-        t
     }
 
-    /// Every label key is a potential topology key; build the domain column
-    /// for each. Cost is one pass over labels.
-    fn build_topologies(&mut self) {
-        let n = self.names.len();
-        for slot in 0..n {
-            for &kv in &self.node_labels[slot] {
-                let (k, v) = self.label_kv.get(kv).clone();
-                let key = self.topology_keys.intern(k);
-                if key as usize >= self.topologies.len() {
-                    self.topologies.push(Topology {
-                        key,
-                        domain_of: vec![super::spread::NO_DOMAIN; n],
-                        domains: 0,
-                        values: Interner::new(),
-                    });
-                }
-                let t = &mut self.topologies[key as usize];
-                let d = t.values.intern(v);
-                t.domain_of[slot] = d;
-                t.domains = t.values.len() as u32;
-            }
+    pub fn build(specs: Vec<NodeSpec>) -> Self {
+        let mut t = Self::new();
+        for spec in specs {
+            t.add(spec);
         }
+        t
     }
 
     pub fn topology(&self, key: u32) -> &Topology {
@@ -174,48 +169,171 @@ impl NodeTable {
         self.topology_keys.lookup(&name.to_string())
     }
 
-    fn push(&mut self, spec: NodeSpec) -> u32 {
-        let slot = self.names.len() as u32;
-        self.names.push(spec.name);
-        let mut taints = spec.taints;
+    pub fn slot_of(&self, name: &str) -> Option<u32> {
+        self.by_name.get(name).copied()
+    }
+
+    /// Slots that currently hold a node (removed slots are skipped by the
+    /// filter through `FLAG_REMOVED`).
+    pub fn live(&self) -> usize {
+        self.names.len() - self.removed.len()
+    }
+
+    fn taint_set_of(&mut self, mut taints: Vec<Taint>) -> u16 {
         taints.sort_by(|a, b| (&a.key, &a.value).cmp(&(&b.key, &b.value)));
-        let taint_set = self.taint_sets.intern(taints);
-        assert!(
-            taint_set <= u16::MAX as u32,
-            "more than 65535 distinct taint sets"
-        );
+        let id = self.taint_sets.intern(taints);
+        assert!(id <= u16::MAX as u32, "more than 65535 distinct taint sets");
+        id as u16
+    }
+
+    fn flags_of(spec: &NodeSpec) -> u8 {
+        let mut f = 0;
+        if spec.unschedulable {
+            f |= FLAG_UNSCHEDULABLE;
+        }
+        if spec.not_ready {
+            f |= FLAG_NOT_READY;
+        }
+        f
+    }
+
+    /// Add a node, or replace the one with the same name. Returns its slot.
+    /// Single writer: the applier (or the live scheduler's intake), between
+    /// scheduling runs.
+    pub fn add(&mut self, spec: NodeSpec) -> u32 {
+        if let Some(&slot) = self.by_name.get(&spec.name) {
+            self.update(slot, spec);
+            return slot;
+        }
+        let taint_set = self.taint_set_of(spec.taints.clone());
         let a = spec.allocatable;
         let cpu = a.cpu_milli.clamp(0, u32::MAX as i64) as u32;
         let mem = kib_ceil(a.mem_bytes);
         let pods = a.pods.clamp(0, u16::MAX as i64) as u16;
-        self.slots.push(Slot {
-            free_cpu: AtomicU32::new(cpu),
-            free_mem_kib: AtomicU32::new(mem),
-            free_pods: AtomicU16::new(pods),
-            flags: AtomicU8::new(if spec.unschedulable {
-                FLAG_UNSCHEDULABLE
-            } else {
-                0
-            }),
-            _pad: 0,
-            taint_set: AtomicU16::new(taint_set as u16),
-            alloc_pods: pods,
-            alloc_cpu: cpu,
-            alloc_mem_kib: mem,
-        });
-        let mut ids = Vec::with_capacity(spec.labels.len());
-        for kv in spec.labels {
-            let id = self.label_kv.intern(kv);
+        let flags = Self::flags_of(&spec);
+        let slot = match self.removed.pop() {
+            Some(slot) => {
+                let s = &mut self.slots[slot as usize];
+                *s.free_cpu.get_mut() = cpu;
+                *s.free_mem_kib.get_mut() = mem;
+                *s.free_pods.get_mut() = pods;
+                *s.flags.get_mut() = flags;
+                *s.taint_set.get_mut() = taint_set;
+                s.alloc_pods = pods;
+                s.alloc_cpu = cpu;
+                s.alloc_mem_kib = mem;
+                self.names[slot as usize] = spec.name.clone();
+                slot
+            }
+            None => {
+                let slot = self.names.len() as u32;
+                self.names.push(spec.name.clone());
+                self.slots.push(Slot {
+                    free_cpu: AtomicU32::new(cpu),
+                    free_mem_kib: AtomicU32::new(mem),
+                    free_pods: AtomicU16::new(pods),
+                    flags: AtomicU8::new(flags),
+                    _pad: 0,
+                    taint_set: AtomicU16::new(taint_set),
+                    alloc_pods: pods,
+                    alloc_cpu: cpu,
+                    alloc_mem_kib: mem,
+                });
+                self.node_labels.push(Vec::new());
+                for t in &mut self.topologies {
+                    t.domain_of.push(super::spread::NO_DOMAIN);
+                }
+                slot
+            }
+        };
+        self.by_name.insert(spec.name, slot);
+        self.set_labels(slot, spec.labels);
+        slot
+    }
+
+    fn set_labels(&mut self, slot: u32, labels: Vec<(String, String)>) {
+        let old = std::mem::take(&mut self.node_labels[slot as usize]);
+        for kv in old {
+            self.label_index[kv as usize].remove(slot);
+            let (k, _) = self.label_kv.get(kv);
+            if let Some(key) = self.topology_keys.lookup(k) {
+                self.topologies[key as usize].domain_of[slot as usize] = super::spread::NO_DOMAIN;
+            }
+        }
+        let mut ids = Vec::with_capacity(labels.len());
+        for (k, v) in labels {
+            let id = self.label_kv.intern((k.clone(), v.clone()));
             if id as usize >= self.label_index.len() {
                 self.label_index
                     .resize_with(id as usize + 1, RoaringBitmap::new);
             }
             self.label_index[id as usize].insert(slot);
             ids.push(id);
+            // Every label key is a potential topology key.
+            let key = self.topology_keys.intern(k);
+            if key as usize >= self.topologies.len() {
+                self.topologies.push(Topology {
+                    key,
+                    domain_of: vec![super::spread::NO_DOMAIN; self.names.len()],
+                    domains: 0,
+                    values: Interner::new(),
+                });
+            }
+            let t = &mut self.topologies[key as usize];
+            let d = t.values.intern(v);
+            t.domain_of[slot as usize] = d;
+            t.domains = t.values.len() as u32;
         }
         ids.sort_unstable();
-        self.node_labels.push(ids);
-        slot
+        self.node_labels[slot as usize] = ids;
+    }
+
+    /// Replace a node's spec in place. Free resources move by the change in
+    /// allocatable (a shrink below what is already reserved leaves the node
+    /// overcommitted exactly as upstream's kubelet-reported shrink would,
+    /// and the filter stops placing until pods leave).
+    pub fn update(&mut self, slot: u32, spec: NodeSpec) {
+        let taint_set = self.taint_set_of(spec.taints.clone());
+        let flags = Self::flags_of(&spec);
+        let a = spec.allocatable;
+        let cpu = a.cpu_milli.clamp(0, u32::MAX as i64) as u32;
+        let mem = kib_ceil(a.mem_bytes);
+        let pods = a.pods.clamp(0, u16::MAX as i64) as u16;
+        let s = &self.slots[slot as usize];
+        let used_cpu = s.alloc_cpu - s.free_cpu.load(Relaxed).min(s.alloc_cpu);
+        let used_mem = s.alloc_mem_kib - s.free_mem_kib.load(Relaxed).min(s.alloc_mem_kib);
+        let used_pods = s.alloc_pods - s.free_pods.load(Relaxed).min(s.alloc_pods);
+        let s = &mut self.slots[slot as usize];
+        s.alloc_cpu = cpu;
+        s.alloc_mem_kib = mem;
+        s.alloc_pods = pods;
+        s.free_cpu.store(cpu.saturating_sub(used_cpu), Relaxed);
+        s.free_mem_kib.store(mem.saturating_sub(used_mem), Relaxed);
+        s.free_pods.store(pods.saturating_sub(used_pods), Relaxed);
+        s.flags.store(flags, Relaxed);
+        s.taint_set.store(taint_set, Relaxed);
+        if self.names[slot as usize] != spec.name {
+            self.by_name.remove(&self.names[slot as usize]);
+            self.names[slot as usize] = spec.name.clone();
+            self.by_name.insert(spec.name, slot);
+        }
+        self.set_labels(slot, spec.labels);
+    }
+
+    /// Remove a node. Its slot is skipped by the filter and reused later.
+    pub fn remove(&mut self, slot: u32) {
+        let name = std::mem::take(&mut self.names[slot as usize]);
+        self.by_name.remove(&name);
+        self.set_labels(slot, Vec::new());
+        let s = &mut self.slots[slot as usize];
+        s.flags.store(FLAG_REMOVED, Relaxed);
+        s.free_cpu.store(0, Relaxed);
+        s.free_mem_kib.store(0, Relaxed);
+        s.free_pods.store(0, Relaxed);
+        s.alloc_cpu = 0;
+        s.alloc_mem_kib = 0;
+        s.alloc_pods = 0;
+        self.removed.push(slot);
     }
 
     #[inline]
@@ -293,6 +411,22 @@ impl NodeTable {
         s.free_mem_kib.fetch_sub(mem, Relaxed);
         s.free_pods.fetch_sub(pods, Relaxed);
         true
+    }
+
+    /// Record a binding made outside this scheduler even if it overcommits
+    /// the node (columns saturate at zero; the filter then sees the node as
+    /// full, which is what upstream's cache does with such a pod too).
+    pub fn force_reserve(&self, slot: u32, req: &Resources) {
+        let s = &self.slots[slot as usize];
+        let _ = s.free_cpu.try_update(Relaxed, Relaxed, |f| {
+            Some(f.saturating_sub(req.cpu_milli.max(0) as u32))
+        });
+        let _ = s.free_mem_kib.try_update(Relaxed, Relaxed, |f| {
+            Some(f.saturating_sub(kib_ceil(req.mem_bytes)))
+        });
+        let _ = s.free_pods.try_update(Relaxed, Relaxed, |f| {
+            Some(f.saturating_sub(req.pods.max(0) as u16))
+        });
     }
 
     /// Applier only.

@@ -73,6 +73,7 @@ pub struct RunStats {
     /// Apply-time rejections (each one is a retry).
     pub rejected: u64,
     pub unschedulable: u64,
+    pub dropped: u64,
     /// Nanoseconds spent in filter+score per scheduling attempt.
     pub attempt_ns: Vec<u32>,
     pub elapsed: std::time::Duration,
@@ -654,6 +655,7 @@ impl<'a> Scheduler<'a> {
                             for (k, v) in verdicts.iter().enumerate() {
                                 match v {
                                     Verdict::Bound => stats.scheduled += 1,
+                                    Verdict::Dropped => stats.dropped += 1,
                                     Verdict::Rejected => {
                                         stats.rejected += 1;
                                         let (i, attempts) = owners[k];
@@ -678,6 +680,7 @@ impl<'a> Scheduler<'a> {
             total.scheduled += s.scheduled;
             total.rejected += s.rejected;
             total.unschedulable += s.unschedulable;
+            total.dropped += s.dropped;
             total.attempt_ns.extend(s.attempt_ns);
         }
         total.elapsed = t0.elapsed();
@@ -720,6 +723,7 @@ mod tests {
                         vec![]
                     },
                     unschedulable: false,
+                    not_ready: false,
                 })
                 .collect(),
         )
