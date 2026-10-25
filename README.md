@@ -114,7 +114,11 @@ rebuilt from the log identical every time (`karavel-bench soak`,
 `hack/nas-soak.sh`). It found that Leases did not survive a restart,
 now fixed, and that nothing read liveness: the node lifecycle controller
 now runs in the gateway too (Unknown, taints, eviction; verified by
-killing a kwok process mid-soak). No replication yet.
+killing a kwok process mid-soak). The comparison side exists:
+`hack/stock/control-plane.sh` runs the pinned stock control plane and
+`hack/stock/driver` (client-go) drives the k8s-1M shape against either
+it or the gateway, measuring from the outside; `hack/cloud/README.md` is
+the runbook for the server-box run. No replication yet.
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the design, its open
   questions, and the alternatives that were rejected and why

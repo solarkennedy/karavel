@@ -113,8 +113,15 @@ YAML
   ;;
 stop)
   RUN=$1
+  # kube-apiserver drains for up to a minute on SIGTERM and may not exit at
+  # all without clients going away; wait, then SIGKILL, so the port is free.
   for p in kube-controller-manager kube-scheduler kube-apiserver etcd; do
-    [ -f "$RUN/$p.pid" ] && { kill "$(cat "$RUN/$p.pid")" 2>/dev/null || true; rm -f "$RUN/$p.pid"; }
+    [ -f "$RUN/$p.pid" ] || continue
+    pid=$(cat "$RUN/$p.pid")
+    kill "$pid" 2>/dev/null || true
+    for i in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+    kill -9 "$pid" 2>/dev/null || true
+    rm -f "$RUN/$p.pid"
   done
   echo stopped
   ;;

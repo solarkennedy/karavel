@@ -50,6 +50,27 @@ binaries, same run).
 | pod create → Running p50 / p99 (ms) | 367 / 593 | 51 / 73 |
 | all 200 pods Running after (s) | 0.76 | 0.12 |
 
+At 2000 nodes in two kwok processes, 2000 pods, same laptop and mode
+(the kwok processes now cost more than either control plane; "pods
+Running/s" is kwok's reporting rate, which is why the gateway's figure
+is exactly the batch):
+
+| | stock v1.37.1 | Karavel gateway |
+|---|---|---|
+| all nodes Ready after (s) | 6.57 | 1.43 |
+| node create → Ready p50 / p99 (ms) | 3280 / 5120 | 584 / 949 |
+| Leases renewed in a 30 s window | 2000 / 2000 | 2000 / 2000 |
+| pod create → bound p50 / p99 (ms) | 2043 / 4313 | 26 / 40 |
+| pod create → Running p50 / p99 (ms) | 2478 / 5174 | 355 / 480 |
+| all 2000 pods Running after (s) | 6.0 | 0.88 |
+| pods Running/s over the run | 332 | 2275 |
+
+The stock scheduler's 2 s to bind at 2000 pods on a laptop is the
+default-scheduler at QPS 5000 with `percentageOfNodesToScore: 5`,
+sharing four cores with kwok, the apiserver and etcd; it is not the
+number k8s-1M got from 8,670 cores, and the server box is where the
+comparison means something.
+
 ## What the driver found
 
 Pods created by the driver were bound but never reported Running by
