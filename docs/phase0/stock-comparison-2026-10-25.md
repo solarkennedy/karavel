@@ -6,7 +6,7 @@ Date: 2026-10-25. Code: `hack/stock/control-plane.sh`,
 
 ## Why a separate driver
 
-The kwok harness (`karavel-bench kwok`) creates nodes and pods inside the
+The cluster harness (`karavel-bench cluster`) creates nodes and pods inside the
 gateway's process and reads its counters. That measures the gateway, not
 a cluster, and it cannot run against stock Kubernetes at all. The
 comparison needs one driver that treats both control planes as a black

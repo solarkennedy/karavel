@@ -2,7 +2,7 @@
 
 Date: 2026-10-24. Code: `crates/karavel-gateway/src/sched.rs`
 (`LiveScheduler`), `Store::bind_pods`, the incremental `NodeTable` in
-`karavel-core::sched::node`, and `--scheduler` on `karavel-bench kwok`.
+`karavel-core::sched::node`, and `--scheduler` on `karavel-bench cluster`.
 Laptop in performance mode.
 
 ## What this is
@@ -118,6 +118,6 @@ in isolation, and the 1M-node figure is the server-box question.
 - `PodScheduled` condition and the `Binding` subresource, so kubectl and
   upstream controllers see what they expect.
 - The scheduler against the NAS kubelet (`karavel-bench gateway
-  --scheduler` is not wired yet; the kwok harness is).
+  --scheduler` is not wired yet; the cluster harness is).
 - Unschedulable pods should wake on the events upstream wakes them on
   (node added, pod deleted) rather than on a fixed back-off.

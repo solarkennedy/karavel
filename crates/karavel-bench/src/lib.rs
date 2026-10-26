@@ -3,9 +3,9 @@
 //! See `docs/ARCHITECTURE.md` §6 "Benchmarks" and the research references.
 
 pub mod certs;
+pub mod cluster;
 pub mod determinism;
 pub mod gateway;
-pub mod kwok;
 pub mod leaseflood;
 pub mod perf;
 pub mod sampler;

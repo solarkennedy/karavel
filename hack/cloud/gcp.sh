@@ -10,7 +10,7 @@
 #   up                 create the core box and the spot kwok hosts that are missing; wait for ssh
 #   setup              ship the binaries, raise limits, mount the data disk, print the hosts' facts
 #   disk-check         fsync latency of the core's data disk (fio, plus a dd cross-check)
-#   run-karavel <n>    kwok harness, --external: Karavel measured by the harness
+#   run-karavel <n>    cluster harness, --external: Karavel measured by the harness
 #   run-gateway <n>    karavel-bench gateway --scheduler, measured by stock-driver
 #   run-stock <n>      stock control plane (etcd, kube-*), measured by stock-driver
 #   run-driver <n>     run-gateway then run-stock: the comparison, one driver for both
@@ -468,7 +468,7 @@ summarize() { # stage dir -> summary.md
     echo '```'
     echo; pass_table "$d"
     if [ -f "$d/harness.log" ]; then
-      echo; echo "## Harness (karavel-bench kwok --external)"; echo; echo '```'
+      echo; echo "## Harness (karavel-bench cluster --external)"; echo; echo '```'
       sed -n '/^kwok against karavel-gateway/,$p' "$d/harness.log"
       grep -E '^timeout|panicked|^recovered' "$d/harness.log" || true
       echo '```'

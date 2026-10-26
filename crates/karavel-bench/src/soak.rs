@@ -16,7 +16,7 @@
 //! - the store reports no conflicts the harness did not cause and no
 //!   unhandled routes.
 
-use crate::kwok::{children_cpu, cpu_secs, gw_cpu, node_json, pod_json};
+use crate::cluster::{children_cpu, cpu_secs, gw_cpu, node_json, pod_json};
 use karavel_core::state::{recover, ArenaOpts, LogOpts, MachineOpts, OP_DELETE};
 use karavel_gateway::store::Filter;
 use karavel_gateway::{

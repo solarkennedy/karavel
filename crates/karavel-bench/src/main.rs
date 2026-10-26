@@ -26,8 +26,9 @@ enum Cmd {
     Sched(SchedArgs),
     /// Run upstream scheduler_perf workloads from their performance-config.yaml.
     Perf(PerfArgs),
-    /// Stock kwok against the in-process gateway (Phase 0 measurement 3).
-    Kwok(karavel_bench::kwok::KwokArgs),
+    /// The gateway in-process with a fleet of nodes simulated by stock
+    /// kwok, spawned here or run elsewhere (Phase 0 measurement 3).
+    Cluster(karavel_bench::cluster::ClusterArgs),
     /// Lease renewals from a Rust client against the in-process gateway.
     Leaseflood(karavel_bench::leaseflood::FloodArgs),
     /// Serve the gateway alone for external clients (kubelet, kubectl).
@@ -108,7 +109,7 @@ fn main() {
     match args.cmd {
         Cmd::Sched(a) => sched(a),
         Cmd::Perf(a) => perf(a),
-        Cmd::Kwok(a) => karavel_bench::kwok::run(a),
+        Cmd::Cluster(a) => karavel_bench::cluster::run(a),
         Cmd::Leaseflood(a) => karavel_bench::leaseflood::run(a),
         Cmd::Gateway(a) => karavel_bench::gateway::run(a),
         Cmd::State(a) => karavel_bench::state::run(a),

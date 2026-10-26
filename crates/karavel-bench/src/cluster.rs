@@ -1,4 +1,10 @@
-//! Phase 0 measurement 3: stock kwok against the Karavel gateway.
+//! The cluster harness (Phase 0 measurement 3): the Karavel gateway with a
+//! fleet of nodes simulated by stock `kwok`.
+//!
+//! Nothing here stands in for kwok or for a kubelet; the only thing that
+//! simulates a node is the unmodified kwok binary, started by this harness
+//! or (`--external`) by `hack/cloud/kwok-fleet.sh` on other hosts. The
+//! harness is the control plane plus the measurement.
 //!
 //! Runs the gateway in-process, creates nodes from the k8s-1M template
 //! directly in its store (standing in for the north door), spawns stock
@@ -24,7 +30,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(clap::Args, Debug)]
-pub struct KwokArgs {
+pub struct ClusterArgs {
     #[arg(long, default_value_t = 1000)]
     pub nodes: usize,
     /// Pods to bind after all nodes are Ready. Default: one per node.
@@ -49,7 +55,7 @@ pub struct KwokArgs {
     /// Gateway tokio worker threads.
     #[arg(long, default_value_t = 4)]
     pub workers: usize,
-    /// Logs and kubeconfig go here (default target/kwok-run).
+    /// Logs and kubeconfig go here (default target/cluster-run).
     #[arg(long)]
     pub run_dir: Option<PathBuf>,
     /// Durable mode: log and snapshots here (recovered on start).
@@ -223,7 +229,7 @@ fn wait_for(
 }
 
 fn spawn_kwok(
-    a: &KwokArgs,
+    a: &ClusterArgs,
     run_dir: &std::path::Path,
     kubeconfig: &std::path::Path,
     g: usize,
@@ -259,7 +265,7 @@ fn spawn_kwok(
         .unwrap_or_else(|e| panic!("spawn {}: {e}", a.kwok_bin.display()))
 }
 
-pub fn run(a: KwokArgs) {
+pub fn run(a: ClusterArgs) {
     let addr: std::net::SocketAddr = a.listen.parse().expect("listen addr");
     let objects = a.nodes + a.pods.unwrap_or(a.nodes) + 1024;
     let store = Arc::new(Store::with_opts(StoreOpts {
@@ -270,7 +276,7 @@ pub fn run(a: KwokArgs) {
     let run_dir = a
         .run_dir
         .clone()
-        .unwrap_or_else(|| PathBuf::from("target/kwok-run"));
+        .unwrap_or_else(|| PathBuf::from("target/cluster-run"));
     std::fs::create_dir_all(&run_dir).expect("run dir");
     let scheduler = a.scheduler.then(|| {
         let mut o = LiveOpts::default();
@@ -321,7 +327,7 @@ pub fn run(a: KwokArgs) {
     let run_dir = a
         .run_dir
         .clone()
-        .unwrap_or_else(|| PathBuf::from("target/kwok-run"));
+        .unwrap_or_else(|| PathBuf::from("target/cluster-run"));
     std::fs::create_dir_all(&run_dir).expect("run dir");
     let kubeconfig = |g: usize| run_dir.join(format!("kubeconfig-{g}"));
     for g in 0..a.procs {

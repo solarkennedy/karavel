@@ -5,7 +5,7 @@
 # it there detached, so a laptop going to sleep does not end a stage. Works
 # on any Linux box with that layout and ssh access to the kwok hosts.
 #
-# Usage: hack/cloud/stage.sh karavel <nodes> [name]  # kwok harness, --external (harness-measured)
+# Usage: hack/cloud/stage.sh karavel <nodes> [name]  # cluster harness, --external (harness-measured)
 #        hack/cloud/stage.sh gateway <nodes> [name]  # karavel-bench gateway + stock-driver
 #        hack/cloud/stage.sh stock   <nodes> [name]  # stock control plane + stock-driver
 #        hack/cloud/stage.sh stop                    # stop whatever a stage left running

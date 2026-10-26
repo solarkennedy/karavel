@@ -2,7 +2,7 @@
 
 Date: 2026-10-24. Code: `crates/karavel-core/src/state/log.rs`, the
 `data_dir` option of `karavel-gateway::StoreOpts`, `--data-dir` on
-`karavel-bench gateway` and `karavel-bench kwok`, replica C in
+`karavel-bench gateway` and `karavel-bench cluster`, replica C in
 `karavel-bench determinism`. Laptop in performance mode; the disk is the
 laptop's NVMe, where a 4 KB append plus `fdatasync` costs 2.4–2.7 ms on
 average and 10–12 ms at worst (measured before and during these runs).

@@ -34,7 +34,7 @@ the climb in stages.
 
 | | k8s-1M | here |
 |---|---|---|
-| control plane | 5 × c4d-highmem-192 apiservers + etcd hosts | 1 × c4d-highmem-192 (or the largest available), `karavel-bench kwok --external --scheduler --data-dir` |
+| control plane | 5 × c4d-highmem-192 apiservers + etcd hosts | 1 × c4d-highmem-192 (or the largest available), `karavel-bench cluster --external --scheduler --data-dir` |
 | kwok | 7 hosts × 32 cores, GOMAXPROCS 4 per process | 7 × c4d-standard-32 (spot), 32 processes per host (224 groups), GOMAXPROCS 4 |
 | nodes / pods | 1M / 1M, 32 pods per node capacity | same, `--nodes 1000000 --pods-per-node 32` |
 | lease | 40 s, renewed every 10 s | same |
@@ -170,7 +170,7 @@ the 7 hosts, and leaves `~/results/<stage>` on the core:
 
 | command | what runs on the core | measured by |
 |---|---|---|
-| `run-karavel <n>` | `karavel-bench kwok --external --tls --scheduler --data-dir /data/karavel --fsync true`, nodes and pods created in-process | the harness (its usual output: Ready latency, heartbeat window, pods to Running, scheduler, log stats) |
+| `run-karavel <n>` | `karavel-bench cluster --external --tls --scheduler --data-dir /data/karavel --fsync true`, nodes and pods created in-process | the harness (its usual output: Ready latency, heartbeat window, pods to Running, scheduler, log stats) |
 | `run-gateway <n>` | `karavel-bench gateway --scheduler`, kubeconfigs for kwok-0..223 and admin | `stock-driver` on the core (client-go, protobuf, watches) |
 | `run-stock <n>` | `hack/stock/control-plane.sh`: etcd 3.6.16 (fsync, 8 GiB quota, `/data/etcd`), kube-apiserver, kube-scheduler, kube-controller-manager v1.37.1 | the same `stock-driver` |
 | `run-driver <n>` | `run-gateway` then `run-stock` | |

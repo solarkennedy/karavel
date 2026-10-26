@@ -88,7 +88,7 @@ Toolchain is pinned in `rust-toolchain.toml`; `protoc` must be on `PATH`.
 `scheduler_perf` workloads from upstream's own files
 (`cargo run --release -p karavel-bench -- perf --labels performance`). A
 first cut of `karavel-gateway` serves stock kwok v0.8.0 unchanged over
-plain HTTP or node mTLS (`cargo run --release -p karavel-bench -- kwok
+plain HTTP or node mTLS (`cargo run --release -p karavel-bench -- cluster
 --nodes 10000 --procs 4 --tls --kwok-bin target/tools/kwok`), and stock
 kubelet v1.37.1 runs pods against it on a fake CRI, locally or from
 another machine (`hack/fetch-tools.sh` downloads the pinned kubelet and
@@ -106,7 +106,7 @@ etcd's are, one synced RocksDB write per batch before it is applied or
 acknowledged, when the gateway is given `--data-dir` (building RocksDB
 needs `clang` and `libclang`; set `LIBCLANG_PATH` if bindgen cannot find
 it). The scheduler runs in the gateway's process and binds pods through
-the log (`karavel-bench kwok --scheduler`). All of it ran together for
+the log (`karavel-bench cluster --scheduler`). All of it ran together for
 six hours on a Synology NAS with the box's stock kubelet in the mix,
 2000 kwok nodes, 16k resident pods churning at 50/s and the gateway
 crash-restarted every half hour: 71 checks, zero failures, a replica

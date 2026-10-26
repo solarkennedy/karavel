@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the kwok fleet for `karavel-bench kwok --external` (or any gateway)
+# Run the kwok fleet for `karavel-bench cluster --external` (or any gateway)
 # on remote hosts: ships the run dir (CA, client certs, kubeconfigs with
 # relative paths), the kwok binary and the stage files to each host and
 # starts that host's share of the kwok processes. Group g (nodes labelled
