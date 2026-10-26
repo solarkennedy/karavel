@@ -216,6 +216,19 @@ exactly its own Leases (`phase0/lease-routing`). The lease map is
 sharded 64 ways so a list, a resume, or the lifecycle sweep holds one
 shard at a time while renewals on the others proceed.
 
+**Pod events are routed the same way.** Each kwok process watches every
+bound pod (`spec.nodeName!=`) and filters for its own nodes; served
+from the ring, that is one cursor per process scanning every pod
+record, with a shared decode cache behind one mutex, and one copy of
+each event's bytes per process. At 17k pods/s and 224 processes that
+is ~11M events/s and the NIC. Instead, one router task reads the ring's
+pod records once and sends each to the identity holding the node's
+Lease (the holder map the Lease path already keeps); a pod watch from a
+node identity is a queue, replayed from the `spec.nodeName` index at
+`resourceVersion=0` or from the ring on a resume. A pod on a node with
+no holder goes to every node watcher. Non-node watchers (the scheduler
+in-process, admin, the driver) still get ring cursors.
+
 Pod status patches from nodes are coalesced by the applier, so status churn
 costs entries proportional to transitions rather than to reports.
 

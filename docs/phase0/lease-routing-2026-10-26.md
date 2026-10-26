@@ -1,9 +1,10 @@
 # Phase 0: Lease delivery routed by holder (2026-10-26)
 
 Found while asking what in the gateway scales with the number of
-watchers before the 1M run; the first of three (the other two, the ring
-cursors' shared decode cache and per-watcher frame copies, are still
-open).
+watchers before the 1M run. Three things did: the lease broadcast, the
+ring cursors' shared decode cache, and per-watcher frame copies. The
+first is fixed below; the second and third are fixed for the watchers
+that matter (kwok's pod watches) by routing pod events too, at the end.
 
 ## The problem
 
@@ -67,3 +68,35 @@ rate within 10 s of each restart.
 
 Not yet measured at the scale that motivated it; the 250k stage of the
 server-box climb is where 22M receives/s would have shown.
+
+## Pod events, routed by the same holder map (same day)
+
+Each kwok process watches every bound pod with `spec.nodeName!=` and
+keeps the ones on its nodes. From the ring that was one cursor per
+process over every pod record (a shared decode cache behind one mutex:
+records × watchers lock acquisitions, ~11M/s at 17k pods/s and 224
+processes) and one frame copy per process per event, ~16 GB/s of JSON
+at the target rate.
+
+Now one router task reads the ring's pod records once and sends each
+event to the identity that holds the node's Lease; a pod watch from a
+node identity is a queue (64k deep), replayed from the `spec.nodeName`
+index at `resourceVersion=0` or from the ring records on its nodes on a
+resume. A pod on a node nobody holds goes to every node watcher (counted
+as `pod_fallback`). The watcher's own selector still applies, so the
+kubelet's `spec.nodeName=X` watch is unchanged in meaning. The scheduler
+in-process, admin and the driver keep ring cursors. COMPATIBILITY §1 has
+the row.
+
+Measured, laptop, `karavel-bench cluster --nodes 2000 --procs 4 --tls`:
+
+| | filtered per watcher | routed |
+|---|---|---|
+| watch events delivered, whole run | 28,014 | 14,002 |
+| pod bind → Running p50 / p99 (ms) | 453 / 828 | 331 / 688 |
+| pods Running/s | 2,121 | 2,505 |
+
+The 4-minute chaos soak (two restarts, one kwok process killed and
+revived) passes with 0 failures. kwok's per-node pod list at manage
+time (`spec.nodeName=X`, once per node) is unchanged and still served
+by the index.
