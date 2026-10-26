@@ -199,6 +199,23 @@ one vanished at a gateway restart, and kwok, which creates its Lease once
 and only ever updates it, got 404 on every renewal for the rest of its
 life; `phase0/soak`.)
 
+Delivery of renewals is **routed, not filtered**. Every kwok process
+watches all Leases with no selector, so a renewal delivered to every
+watcher and dropped by all but the holder costs one channel receive per
+watcher per renewal: 224 kwok processes at 100k renewals/s is 22M
+receives/s on the gateway's worker threads before a byte is sent. The
+gateway instead keeps a queue per node identity and sends each renewal
+to its holder's queue only, under the lock that assigns the version, so
+each queue is in version order; a watch from a non-node identity gets the
+whole stream from a separate channel that costs nothing while nobody
+listens. The holder is persisted with the Lease's creation as an unknown
+protobuf field in the logged bytes, invisible to clients, so after a
+restart each kwok process's watch at `resourceVersion=0` (what client-go
+sends after a dropped connection, expecting the full state) replays
+exactly its own Leases (`phase0/lease-routing`). The lease map is
+sharded 64 ways so a list, a resume, or the lifecycle sweep holds one
+shard at a time while renewals on the others proceed.
+
 Pod status patches from nodes are coalesced by the applier, so status churn
 costs entries proportional to transitions rather than to reports.
 
@@ -645,7 +662,7 @@ few small ones, kwok on its own hosts as k8s-1M did:
 | criterion | k8s-1M got | pass |
 |---|---|---|
 | nodes registered and Ready | 1M | 1M, all renewing |
-| Lease renewals sustained | ~100k/s across 5 apiservers | 100k/s on the one box, holder-only delivery |
+| Lease renewals sustained | ~100k/s across 5 apiservers | 100k/s on the one box, routed holder-only delivery |
 | pods created, scheduled, reported Running by kwok | 1M at ~14k pods/s on ~8,700 scheduler cores | 1M at ≥ 17k pods/s end to end, scheduler on the core box only |
 | placement | not reported | no overcommit, spread invariants hold, skew within upstream's on the same knobs |
 | control-plane cores (core + gateways) | 5 × 192 + etcd | ≤ 192 |
@@ -837,7 +854,7 @@ is in place and verified with a kubelet-shaped client-go program
 protobuf request bodies decoded dynamically from the vendored descriptors,
 strategic merge patches on `nodes/status` and `pods/status`, JSON
 responses (kubelet accepts protobuf or JSON), and every kind kubelet
-touches at startup. The Lease PUT fast path and holder-only delivery of
+touches at startup. The Lease PUT fast path and routed (holder-only) delivery of
 Lease renewals are implemented. The in-process scheduler binds unbound
 pods through the store (§6 "Commit path"; `phase0/scheduler-live`). The
 ServiceAccount token subresource is a labelled placeholder until the

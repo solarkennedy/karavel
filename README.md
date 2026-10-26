@@ -114,7 +114,10 @@ rebuilt from the log identical every time (`karavel-bench soak`,
 `hack/nas-soak.sh`). It found that Leases did not survive a restart,
 now fixed, and that nothing read liveness: the node lifecycle controller
 now runs in the gateway too (Unknown, taints, eviction; verified by
-killing a kwok process mid-soak). The comparison side exists:
+killing a kwok process mid-soak). Lease renewals are routed to their
+holder's watch rather than filtered per watcher, the first of the
+watcher-count costs found while predicting the 1M run
+(`docs/phase0/lease-routing-2026-10-26.md`). The comparison side exists:
 `hack/stock/control-plane.sh` runs the pinned stock control plane and
 `hack/stock/driver` (client-go) drives the k8s-1M shape against either
 it or the gateway, measuring from the outside; `hack/cloud/README.md` is

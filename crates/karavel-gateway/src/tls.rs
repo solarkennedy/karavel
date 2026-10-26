@@ -58,6 +58,19 @@ pub fn server_config(tls: &TlsConfig) -> Arc<rustls::ServerConfig> {
     Arc::new(cfg)
 }
 
+/// Whether the leaf certificate's subject has `system:nodes` among its
+/// organizations (kubelet's identity; the harness mints kwok's the same).
+pub fn is_node_cert(der: &[u8]) -> bool {
+    let Ok((_, cert)) = x509_parser::parse_x509_certificate(der) else {
+        return false;
+    };
+    let node = cert
+        .subject()
+        .iter_organization()
+        .any(|o| o.as_str().ok() == Some("system:nodes"));
+    node
+}
+
 /// Common name of the leaf certificate, e.g. `system:node:kwok-node-0`.
 pub fn common_name(der: &[u8]) -> Option<String> {
     let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
@@ -85,17 +98,21 @@ pub async fn serve_tls(listener: tokio::net::TcpListener, store: Arc<Store>, tls
                 Ok(s) => s,
                 Err(_) => return,
             };
-            let principal: Option<Arc<str>> = stream
+            let principal: Option<CertPrincipal> = stream
                 .get_ref()
                 .1
                 .peer_certificates()
                 .and_then(|cs| cs.first())
-                .and_then(|c| common_name(c.as_ref()))
-                .map(Arc::from);
+                .and_then(|c| {
+                    common_name(c.as_ref()).map(|cn| CertPrincipal {
+                        name: Arc::from(cn),
+                        node: is_node_cert(c.as_ref()),
+                    })
+                });
             let svc = hyper::service::service_fn(
                 move |mut req: hyper::Request<hyper::body::Incoming>| {
                     if let Some(p) = &principal {
-                        req.extensions_mut().insert(CertPrincipal(p.clone()));
+                        req.extensions_mut().insert(p.clone());
                     }
                     let app = app.clone();
                     async move { app.oneshot(req).await }

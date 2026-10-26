@@ -98,7 +98,15 @@ pub fn run(a: GatewayArgs) {
         spawn_server(addr, store.clone(), a.workers)
     };
     for (i, cn) in a.client.iter().enumerate() {
-        let (c, k) = ca.client(cn, "system:nodes");
+        // Node identities (kwok processes, kubelets) get the node
+        // organization, which scopes their Lease watches; anything else
+        // (admin, the driver) is a cluster client with the full view.
+        let org = if cn.starts_with("kwok-") || cn.starts_with("system:node:") {
+            "system:nodes"
+        } else {
+            "system:masters"
+        };
+        let (c, k) = ca.client(cn, org);
         let cert = dir.join(format!("client-{i}.pem"));
         let key = dir.join(format!("client-{i}-key.pem"));
         std::fs::write(&cert, c).unwrap();

@@ -26,7 +26,11 @@ struct KindIdx(usize);
 /// Principal from a verified client certificate, inserted per connection
 /// by the TLS listener (`tls.rs`).
 #[derive(Clone, Debug)]
-pub struct CertPrincipal(pub Arc<str>);
+pub struct CertPrincipal {
+    pub name: Arc<str>,
+    /// In the `system:nodes` organization: a kubelet or a kwok process.
+    pub node: bool,
+}
 
 /// Bearer-token requests seen, for the harness (process-wide is fine).
 pub static AUTHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -286,7 +290,7 @@ pub static PROTOBUF_BODIES: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 fn principal(headers: &HeaderMap, cert: Option<&CertPrincipal>) -> Option<Arc<str>> {
     if let Some(c) = cert {
         AUTHED.fetch_add(1, Relaxed);
-        return Some(c.0.clone());
+        return Some(c.name.clone());
     }
     if let Some(v) = headers
         .get(header::AUTHORIZATION)
@@ -303,6 +307,18 @@ fn principal(headers: &HeaderMap, cert: Option<&CertPrincipal>) -> Option<Arc<st
     let u = headers.get("impersonate-user")?.to_str().ok()?;
     AUTHED.fetch_add(1, Relaxed);
     Some(Arc::from(u.trim()))
+}
+
+/// Whether the request's identity is a node's: a `system:nodes` cert, or
+/// the plain-HTTP identities (bearer token, impersonation) that only the
+/// node harnesses use. Decides whether a Lease watch is routed (§6b).
+fn node_identity(headers: &HeaderMap, cert: Option<&CertPrincipal>) -> bool {
+    match cert {
+        Some(c) => c.node,
+        None => {
+            headers.contains_key(header::AUTHORIZATION) || headers.contains_key("impersonate-user")
+        }
+    }
 }
 
 fn is_true(s: &Option<String>) -> bool {
@@ -459,6 +475,7 @@ async fn collection(
                     filter,
                     &q,
                     principal(&headers, cert.as_deref()),
+                    node_identity(&headers, cert.as_deref()),
                     accepts_proto(&headers) && k != LEASE,
                 )
             } else {
@@ -665,6 +682,7 @@ fn watch(
     filter: Filter,
     q: &ListQuery,
     principal: Option<Arc<str>>,
+    node: bool,
     proto_stream: bool,
 ) -> Response<Body> {
     store.stats.watches.fetch_add(1, Relaxed);
@@ -685,12 +703,14 @@ fn watch(
             "sendInitialEvents is not supported".into(),
         ));
     }
-    let (replay, mut rx) = match store.watch(k, ns.as_deref(), &filter, from_rv) {
+    let (replay, mut rx) = match store.watch_as(k, ns.as_deref(), &filter, from_rv, principal, node)
+    {
         Ok(x) => x,
         Err(e) => return error(e),
     };
     let timeout = Duration::from_secs(q.timeout_seconds.unwrap_or(1800).max(1));
     let (tx, body_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::convert::Infallible>>(1024);
+    let ordered = rx.ordered();
     tokio::spawn(async move {
         let mut last_rv = from_rv;
         for ev in replay {
@@ -711,22 +731,14 @@ fn watch(
                 _ = &mut deadline => break,
                 r = rx.recv() => match r {
                     Ok(ev) => {
-                        if ev.rv <= last_rv {
+                        if ordered && ev.rv <= last_rv {
                             continue;
                         }
                         if ns.as_deref().is_some_and(|n| ev.obj.meta.namespace != n) || !filter.matches(&ev.obj.meta) {
                             continue;
                         }
-                        // A Lease renewal is visible to its holder only (§6b):
-                        // other principals see creates and deletes.
-                        if k == LEASE
-                            && ev.ty == EventType::Modified
-                            && principal.is_some()
-                            && ev.obj.writer.is_some()
-                            && ev.obj.writer != principal
-                        {
-                            continue;
-                        }
+                        // Which Leases an identified watcher sees is decided
+                        // at publish time (store::lease_publish), not here.
                         if tx.send(Ok(encode_frame(proto_stream, k, ev.ty, &ev.obj))).await.is_err() {
                             break;
                         }
