@@ -444,6 +444,9 @@ const LEASE_SHARDS: usize = 64;
 /// Events queued per identified lease watcher. A watcher that falls this
 /// far behind has its stream ended and resumes from its last version.
 const LEASE_QUEUE: usize = 1 << 14;
+/// The same for a routed pod watcher (a kwok process at k8s-1M's shape
+/// receives ~145k pods' events over the run).
+const POD_QUEUE: usize = 1 << 16;
 
 /// The protobuf field number the Lease's creator is written under in the
 /// logged bytes: an unknown field to every decoder, so the object a
@@ -518,6 +521,9 @@ fn lease_shard_index(skey: &str) -> usize {
 struct LeasePrincipal {
     subs: Vec<tokio::sync::mpsc::Sender<Arc<Event>>>,
     keys: std::collections::HashSet<String>,
+    /// Pod watches of this identity: fed with the pods on the nodes
+    /// whose Lease it holds (§6b "Pod events are routed").
+    pod_subs: Vec<tokio::sync::mpsc::Sender<Arc<Event>>>,
 }
 
 /// Lease publication: assigning a version and routing the event happen
@@ -525,6 +531,13 @@ struct LeasePrincipal {
 /// It is held for one send per event, never for a walk.
 struct LeasePub {
     principals: HashMap<Arc<str>, LeasePrincipal>,
+    /// Node name → the identity holding its `kube-node-lease` Lease:
+    /// where that node's pod events go.
+    holders: HashMap<String, Arc<str>>,
+    /// The pod router is one task over the ring (started by the first
+    /// routed pod watch) that decodes each pod record once and sends it
+    /// to its node's holder.
+    pod_router: bool,
     /// Every event, for watches without an identity. Only receivers pay.
     firehose: broadcast::Sender<Arc<Event>>,
     /// Set once an anonymous watch has been opened; `history` is kept
@@ -624,6 +637,12 @@ pub struct Stats {
     /// Identified lease watchers whose queue filled; their stream ended
     /// and they resumed from their last version.
     pub lease_watch_dropped: AtomicU64,
+    /// Pod events routed to a node's holder, and those sent to every
+    /// node watcher because the node had no Lease holder.
+    pub pod_routed: AtomicU64,
+    pub pod_fallback: AtomicU64,
+    /// Routed pod watchers whose queue filled (stream ended, they resume).
+    pub pod_watch_dropped: AtomicU64,
 }
 
 /// What the applier shares with the snapshot thread.
@@ -879,6 +898,16 @@ impl Store {
                 Leases {
                     shards: shards.into_iter().map(Mutex::new).collect(),
                     publish: Mutex::new(LeasePub {
+                        holders: principals
+                            .iter()
+                            .flat_map(|(w, p)| {
+                                p.keys.iter().filter_map(|k| {
+                                    k.strip_prefix("kube-node-lease/")
+                                        .map(|n| (n.to_string(), w.clone()))
+                                })
+                            })
+                            .collect(),
+                        pod_router: false,
                         principals,
                         firehose: broadcast::channel(1 << 16).0,
                         anon: false,
@@ -1768,6 +1797,11 @@ impl Store {
         if k == LEASE {
             return self.lease_watch(ns, f, from_rv, principal.filter(|_| node));
         }
+        if k == POD {
+            if let Some(who) = principal.filter(|_| node) {
+                return self.pod_watch_routed(ns, f, from_rv, who);
+            }
+        }
         let (replay, after) = if from_rv == 0 {
             let (rv, items) = self.list(k, ns, f);
             let replay = items
@@ -1875,6 +1909,153 @@ impl Store {
         }
     }
 
+    // ---- Pod events routed to the node's holder -------------------
+
+    /// A pod watch from a node identity: a queue fed by the pod router
+    /// with the pods on the nodes whose Lease that identity holds (every
+    /// kwok process watches all bound pods and keeps its own; this is one
+    /// send per event instead of one per watcher). The replay is the
+    /// current pods on those nodes at `from_rv` 0, or the ring records
+    /// after `from_rv` on those nodes; the queue is registered first and
+    /// may overlap it (duplicates, never a gap). Pods on nodes with no
+    /// Lease holder go to every routed watcher.
+    fn pod_watch_routed(
+        self: &Arc<Self>,
+        ns: Option<&str>,
+        f: &Filter,
+        from_rv: u64,
+        who: Arc<str>,
+    ) -> Result<(Vec<Arc<Event>>, WatchRx), ApiError> {
+        if from_rv != 0 {
+            let mut none = Vec::new();
+            if let Err(oldest) = self.reader.records_after(from_rv, 0, &mut none) {
+                return Err(ApiError::gone(format!(
+                    "too old resource version: {from_rv} ({oldest})"
+                )));
+            }
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(POD_QUEUE);
+        let (nodes, start_router) = {
+            let mut p = self.leases.publish.lock().unwrap();
+            let pp = p.principals.entry(who).or_default();
+            pp.pod_subs.push(tx);
+            let nodes: Vec<String> = pp
+                .keys
+                .iter()
+                .filter_map(|k| k.strip_prefix("kube-node-lease/").map(String::from))
+                .collect();
+            let start = !p.pod_router;
+            p.pod_router = true;
+            (nodes, start)
+        };
+        if start_router {
+            self.spawn_pod_router();
+        }
+        let matches = |o: &Obj| ns.is_none_or(|n| o.meta.namespace == n) && f.matches(&o.meta);
+        let mut replay = Vec::new();
+        if from_rv == 0 {
+            for n in &nodes {
+                let by_node = Filter {
+                    labels: None,
+                    fields: Some(
+                        FieldSelector::parse(&format!("spec.nodeName={n}")).expect("selector"),
+                    ),
+                };
+                let (_, items) = self.list(POD, ns, &by_node);
+                replay.extend(items.into_iter().filter(|o| matches(o)).map(|o| {
+                    Arc::new(Event {
+                        rv: o.rv,
+                        ty: EventType::Added,
+                        obj: o,
+                    })
+                }));
+            }
+            replay.sort_by_key(|e| e.rv);
+        } else {
+            let held: std::collections::HashSet<String> = nodes.into_iter().collect();
+            let mut c = self.cursor(POD, ns, f, from_rv);
+            c.scan_to_published(&mut replay, |o| held.contains(&o.meta.node_name))
+                .map_err(|_| ApiError::gone(format!("too old resource version: {from_rv}")))?;
+        }
+        Ok((replay, WatchRx::Queue(rx)))
+    }
+
+    fn cursor(self: &Arc<Self>, k: usize, ns: Option<&str>, f: &Filter, after: u64) -> Cursor {
+        Cursor {
+            store: self.clone(),
+            k,
+            code: kind_code(k),
+            ns: ns.map(String::from),
+            filter: f.clone(),
+            after,
+            buf: VecDeque::new(),
+            recs: Vec::new(),
+            applied: self.applied.clone(),
+        }
+    }
+
+    /// One task over the ring's pod records, decoding each once and
+    /// sending it to the holder of its node. Runs for the life of the
+    /// store once started. If it falls behind the ring (it should not: it
+    /// is one reader doing one lookup per record) every routed queue is
+    /// ended so the clients resume from their last version.
+    fn spawn_pod_router(self: &Arc<Self>) {
+        let store = self.clone();
+        tokio::spawn(async move {
+            let mut c = store.cursor(POD, None, &Filter::default(), store.reader.index());
+            loop {
+                match c.recv().await {
+                    Ok(ev) => store.route_pod_event(ev),
+                    Err(WatchErr::Lagged) => {
+                        let mut p = store.leases.publish.lock().unwrap();
+                        for pp in p.principals.values_mut() {
+                            pp.pod_subs.clear();
+                        }
+                        drop(p);
+                        c = store.cursor(POD, None, &Filter::default(), store.reader.index());
+                    }
+                    Err(WatchErr::Closed) => break,
+                }
+            }
+        });
+    }
+
+    fn route_pod_event(&self, ev: Arc<Event>) {
+        use tokio::sync::mpsc::error::TrySendError;
+        let node = &ev.obj.meta.node_name;
+        let mut p = self.leases.publish.lock().unwrap();
+        let dropped = &self.stats.pod_watch_dropped;
+        let send = |subs: &mut Vec<tokio::sync::mpsc::Sender<Arc<Event>>>| {
+            subs.retain(|s| match s.try_send(ev.clone()) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    dropped.fetch_add(1, Relaxed);
+                    false
+                }
+                Err(TrySendError::Closed(_)) => false,
+            });
+        };
+        let holder = if node.is_empty() {
+            None
+        } else {
+            p.holders.get(node).cloned()
+        };
+        match holder {
+            Some(w) => {
+                self.stats.pod_routed.fetch_add(1, Relaxed);
+                if let Some(pp) = p.principals.get_mut(&w) {
+                    send(&mut pp.pod_subs);
+                }
+            }
+            None => {
+                self.stats.pod_fallback.fetch_add(1, Relaxed);
+                for pp in p.principals.values_mut() {
+                    send(&mut pp.pod_subs);
+                }
+            }
+        }
+    }
+
     // ---- Leases: soft state ------------------------------------------
 
     fn lease_key(ns: &str, name: &str) -> String {
@@ -1930,6 +2111,16 @@ impl Store {
                     .or_default()
                     .keys
                     .insert(skey.to_string());
+            }
+        }
+        if let Some(node) = skey.strip_prefix("kube-node-lease/") {
+            match &after {
+                Some(w) => {
+                    p.holders.insert(node.to_string(), w.clone());
+                }
+                None => {
+                    p.holders.remove(node);
+                }
             }
         }
         let ev = Arc::new(Event {
@@ -2274,7 +2465,7 @@ impl Store {
                 }
             }
             replay.sort_by_key(|e| e.rv);
-            return Ok((replay, WatchRx::LeaseQueue(rx)));
+            return Ok((replay, WatchRx::Queue(rx)));
         }
         let rx = {
             let mut p = self.leases.publish.lock().unwrap();
@@ -2326,6 +2517,47 @@ pub struct Cursor {
 }
 
 impl Cursor {
+    /// Every event after the cursor's position up to the published index,
+    /// without waiting: what a resume replays before its live queue.
+    fn scan_to_published(
+        &mut self,
+        out: &mut Vec<Arc<Event>>,
+        keep: impl Fn(&Obj) -> bool,
+    ) -> Result<(), WatchErr> {
+        let published = *self.applied.borrow();
+        loop {
+            self.recs.clear();
+            if self
+                .store
+                .reader
+                .records_after(self.after, 512, &mut self.recs)
+                .is_err()
+            {
+                return Err(WatchErr::Lagged);
+            }
+            self.recs.retain(|r| r.index <= published);
+            let Some(last) = self.recs.last() else {
+                return Ok(());
+            };
+            self.after = last.index;
+            for rec in self.recs.drain(..) {
+                if rec.kind != self.code {
+                    continue;
+                }
+                let Some(ev) = self.store.event_for(self.k, &rec) else {
+                    continue;
+                };
+                let m = &ev.obj.meta;
+                if self.ns.as_deref().is_none_or(|n| m.namespace == n)
+                    && self.filter.matches(m)
+                    && keep(&ev.obj)
+                {
+                    out.push(ev);
+                }
+            }
+        }
+    }
+
     async fn recv(&mut self) -> Result<Arc<Event>, WatchErr> {
         loop {
             while let Some(rec) = self.buf.pop_front() {
@@ -2371,8 +2603,9 @@ impl Cursor {
 pub enum WatchRx {
     /// Every Lease event: the anonymous firehose.
     Lease(broadcast::Receiver<Arc<Event>>),
-    /// One identified Lease watcher's own events.
-    LeaseQueue(tokio::sync::mpsc::Receiver<Arc<Event>>),
+    /// One node identity's own events: its Leases, or the pods on its
+    /// nodes, routed at publish time.
+    Queue(tokio::sync::mpsc::Receiver<Arc<Event>>),
     Ring(Cursor),
 }
 
@@ -2383,17 +2616,17 @@ impl WatchRx {
                 broadcast::error::RecvError::Lagged(_) => WatchErr::Lagged,
                 broadcast::error::RecvError::Closed => WatchErr::Closed,
             }),
-            WatchRx::LeaseQueue(rx) => rx.recv().await.ok_or(WatchErr::Closed),
+            WatchRx::Queue(rx) => rx.recv().await.ok_or(WatchErr::Closed),
             WatchRx::Ring(c) => c.recv().await,
         }
     }
 
     /// Whether events arrive in strictly increasing version order, so a
     /// version at or below the last delivered one is a duplicate. A
-    /// lease queue's replay is read after the queue is registered and
+    /// routed queue's replay is read after the queue is registered and
     /// may overlap it, so its events are delivered as they come.
     pub fn ordered(&self) -> bool {
-        !matches!(self, WatchRx::LeaseQueue(_))
+        !matches!(self, WatchRx::Queue(_))
     }
 }
 
@@ -2774,7 +3007,7 @@ mod tests {
         assert_eq!((ev.obj.meta.name.as_str(), ev.rv), ("n1", n1b.rv));
         // kwok-1's and kwok-2's renewals never reach kwok-0's queue.
         match &mut k0 {
-            WatchRx::LeaseQueue(rx) => assert!(rx.try_recv().is_err()),
+            WatchRx::Queue(rx) => assert!(rx.try_recv().is_err()),
             _ => panic!("queue"),
         }
         for want in ["n1", "n2", "n3"] {
@@ -2830,6 +3063,75 @@ mod tests {
         );
         let ev = rt().block_on(k2.recv()).unwrap();
         assert_eq!((ev.rv, ev.obj.meta.name.as_str()), (n3b.rv, "n3"));
+    }
+
+    /// A pod watch from a node identity receives the pods on the nodes
+    /// whose Lease it holds, pods on nodes nobody holds, and nothing
+    /// else; a non-node identity sees everything through the ring.
+    #[test]
+    fn pod_watch_routes_to_node_holder() {
+        let rt = rt();
+        rt.block_on(async {
+            let s = Arc::new(Store::new());
+            let who = |n: &str| -> Writer { Some(Arc::from(n)) };
+            for (n, w) in [("n1", "kwok-0"), ("n2", "kwok-1")] {
+                s.create_as(
+                    LEASE,
+                    "kube-node-lease",
+                    json!({"metadata": {"name": n}, "spec": {"holderIdentity": n}}),
+                    who(w),
+                )
+                .await
+                .unwrap();
+            }
+            let pod = |name: &str, node: &str| {
+                json!({"metadata": {"name": name}, "spec": {"nodeName": node, "containers": [{"name": "c", "image": "x"}]}})
+            };
+            let p1 = s.create_as(POD, "default", pod("p1", "n1"), None).await.unwrap();
+            s.create_as(POD, "default", pod("p2", "n2"), None).await.unwrap();
+            let bound = Filter {
+                labels: None,
+                fields: Some(FieldSelector::parse("spec.nodeName!=").unwrap()),
+            };
+            let (replay, mut k0) = s.watch_as(POD, None, &bound, 0, who("kwok-0"), true).unwrap();
+            assert_eq!(replay.len(), 1);
+            assert_eq!(replay[0].obj.meta.name, "p1");
+            let (replay, _all) = s.watch_as(POD, None, &bound, 0, who("admin"), false).unwrap();
+            assert_eq!(replay.len(), 2);
+            // Live: p3 on n1 reaches kwok-0, p4 on n2 does not, p5 on a
+            // node with no Lease holder does (fallback).
+            s.create_as(POD, "default", pod("p3", "n1"), None).await.unwrap();
+            s.create_as(POD, "default", pod("p4", "n2"), None).await.unwrap();
+            s.create_as(POD, "default", pod("p5", "n9"), None).await.unwrap();
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(5), k0.recv())
+                .await
+                .expect("routed")
+                .unwrap();
+            assert_eq!(ev.obj.meta.name, "p3");
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(5), k0.recv())
+                .await
+                .expect("fallback")
+                .unwrap();
+            assert_eq!(ev.obj.meta.name, "p5");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            match &mut k0 {
+                WatchRx::Queue(rx) => assert!(rx.try_recv().is_err(), "p4 is kwok-1's"),
+                _ => panic!("queue"),
+            }
+            assert_eq!(s.stats.pod_routed.load(Relaxed), 2);
+            assert_eq!(s.stats.pod_fallback.load(Relaxed), 1);
+            // Resume from p1's version: the ring records on held nodes.
+            let (replay, _) = s.watch_as(POD, None, &bound, p1.rv, who("kwok-0"), true).unwrap();
+            let names: Vec<&str> = replay.iter().map(|e| e.obj.meta.name.as_str()).collect();
+            assert_eq!(names, ["p3"]);
+            // A delete on a held node is routed too.
+            s.delete(POD, "default", "p3", Some(0)).await.unwrap();
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(5), k0.recv())
+                .await
+                .expect("delete")
+                .unwrap();
+            assert_eq!((ev.ty, ev.obj.meta.name.as_str()), (EventType::Deleted, "p3"));
+        });
     }
 
     #[test]
