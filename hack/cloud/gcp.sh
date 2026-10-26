@@ -20,7 +20,8 @@
 #   stop-stage         stop whatever stage is running on the core
 #   ssh <host> [cmd]   ssh to core or kwok-<i>
 #   status             instances, missing or preempted hosts, the stage running on the core
-#   quota              the region's quotas that gate this run (best effort)
+#   quota              the quotas that gate this run (Cloud Quotas API)
+#   quota-request      file increase requests for the CPU quotas that are short
 #   cost               rough spend so far and the hourly rate
 #   down [--yes]       delete everything this script created and verify nothing is left
 #
@@ -609,15 +610,56 @@ cmd_cost() {
   echo "      (rough: from this machine's ledger; the billing console is the truth)"
 }
 
+# Quota ids and dimensions in the Cloud Quotas API (gcloud beta quotas),
+# which is where the per-VM-family quota lives; the legacy
+# `compute regions describe` listing does not show it. Spot VMs draw from
+# PREEMPTIBLE-CPUS once a region has any, otherwise from the family quota.
+quota_rows() {
+  local need=$(( ${CORE_TYPE##*-} + KWOK_HOSTS * ${KWOK_TYPE##*-} ))
+  local fam; fam=$(echo "${CORE_TYPE%%-*}" | tr a-z A-Z)
+  printf '%s\n' \
+    "CPUS-ALL-REGIONS-per-project||$need" \
+    "CPUS-per-project-region|region=$REGION|$need" \
+    "CPUS-PER-VM-FAMILY-per-project-region|region=$REGION,vm_family=$fam|$need" \
+    "PREEMPTIBLE-CPUS-per-project-region|region=$REGION|$(( KWOK_HOSTS * ${KWOK_TYPE##*-} ))" \
+    "IN-USE-ADDRESSES-per-project-region|region=$REGION|$(( KWOK_HOSTS + 1 ))" \
+    "HDB-TOTAL-GB-per-project-region|region=$REGION|$(( DATA_GB + CORE_BOOT_GB + KWOK_HOSTS * KWOK_BOOT_GB ))"
+}
+
 cmd_quota() {
   need_project
-  say "quotas in $REGION (need: C4D CPUs >= $(( ${CORE_TYPE##*-} + KWOK_HOSTS * ${KWOK_TYPE##*-} )) unless spot draws from PREEMPTIBLE_CPUS, IN_USE_ADDRESSES >= $((KWOK_HOSTS + 1)))"
-  G compute regions describe "$REGION" --flatten="quotas[]" \
-    --format="table(quotas.metric,quotas.limit,quotas.usage)" \
-    | awk 'NR==1 || /CPUS|C4D|PREEMPTIBLE|IN_USE_ADDRESSES|HDB|HYPERDISK/' || true
-  G compute project-info describe --flatten="quotas[]" --format="table(quotas.metric,quotas.limit,quotas.usage)" \
-    | awk 'NR==1 || /CPUS_ALL_REGIONS/' || true
-  echo "Per-family CPU quota (CPUS_PER_VM_FAMILY, vm_family=C4D) may only show in the console: IAM & Admin > Quotas, filter 'C4D'."
+  say "quotas gating this run (Cloud Quotas API; value = limit, blank = default 0)"
+  printf '%-45s %-36s %8s %8s\n' quota dimensions limit need
+  while IFS='|' read -r id dims need; do
+    local val
+    val=$(G beta quotas info describe "$id" --service=compute.googleapis.com --format=json 2>/dev/null \
+      | python3 -c '
+import json,sys
+want=dict(kv.split("=") for kv in sys.argv[1].split(",") if kv)
+for d in json.load(sys.stdin).get("dimensionsInfos",[]):
+    if d.get("dimensions",{})==want: print(d.get("details",{}).get("value","")); break
+' "$dims" 2>/dev/null)
+    printf '%-45s %-36s %8s %8s\n' "$id" "${dims:-global}" "${val:-0}" "$need"
+  done < <(quota_rows)
+  echo "Increase requests: $0 quota-request; pending ones: gcloud beta quotas preferences list"
+}
+
+# File increase requests for the CPU and Hyperdisk rows above (preferred =
+# need rounded up to 32 so a second run does not need another ticket).
+# Filed 2026-10-26 on a fresh paid account: defaults were 12 CPUs all
+# regions, 200 regional, 24 C4D, 0 preemptible, 500 GB Hyperdisk.
+cmd_quota_request() {
+  need_project
+  local email; email=$(G config get-value account 2>/dev/null)
+  local just="Kubernetes control-plane scalability benchmark: one $CORE_TYPE server plus $KWOK_HOSTS $KWOK_TYPE spot load generators in $REGION for a few hours per run, deleted afterwards."
+  while IFS='|' read -r id dims need; do
+    local want=$(( (need + 31) / 32 * 32 ))
+    say "$id ${dims:-global} -> $want"
+    G beta quotas preferences create --service=compute.googleapis.com --quota-id="$id" \
+      --preferred-value="$want" ${dims:+--dimensions="$dims"} --email="$email" --justification="$just" \
+      --format='value(name,quotaConfig.preferredValue,quotaConfig.grantedValue)' || true
+  done < <(quota_rows | awk -F'|' '$1 !~ /IN-USE/')
+  echo "Granted values update in the console (IAM & Admin > Quotas) and in: $0 quota"
 }
 
 cmd_down() {
@@ -677,6 +719,7 @@ stop-stage) S core 'cd ~/karavel && hack/cloud/stage.sh stop' </dev/null;;
 ssh) h=${1:?host}; shift; S "$h" "$@";;
 status) cmd_status;;
 quota) cmd_quota;;
+quota-request) cmd_quota_request;;
 cost) cmd_cost;;
 down) cmd_down "${1:-}";;
 *) sed -n '/^# Usage/,/^#   down/p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2;;

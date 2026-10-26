@@ -75,20 +75,28 @@ default VPC's `default-allow-internal` (10.128.0.0/9, all ports) carries
    `gcp.sh up` enables the Compute Engine API itself
    (`gcloud services enable compute.googleapis.com`).
 3. **Quotas.** A new project's defaults will not fit 192 + 224 C4D vCPUs.
-   `hack/cloud/gcp.sh quota` prints what the region reports; request
-   increases in the console (IAM & Admin → Quotas, region us-central1):
+   `hack/cloud/gcp.sh quota` prints the rows that gate the run from the
+   Cloud Quotas API (the only place the per-family quota shows) and
+   `hack/cloud/gcp.sh quota-request` files the increases from the CLI
+   (`gcloud beta quotas preferences create`; the beta component installs
+   itself on first use). What a fresh paid account had on 2026-10-26 and
+   what was requested:
 
-   | quota | metric | need |
-   |---|---|---|
-   | C4D CPUs (per VM family) | `CPUS_PER_VM_FAMILY`, `vm_family=C4D` | 416 (192 core + 7 × 32 spot), or 192 if the region has a preemptible quota |
-   | Preemptible CPUs | `PREEMPTIBLE_CPUS` | 224, only if granted: once a region has it, Spot VMs draw from it and only from it |
-   | CPUs (all regions) | global, on some new accounts | ≥ 416 |
-   | In-use IP addresses | `IN_USE_ADDRESSES` | 8 |
-   | Hyperdisk Balanced capacity / IOPS / throughput | `HDB-TOTAL-GB`, `HDB-TOTAL-IOPS`, `HDB-TOTAL-THROUGHPUT` | 800 GB; above the free per-disk baseline (3,000 IOPS, 140 MiB/s, which does not count): ~20k IOPS, ~1,150 MiB/s (data disk plus the boot disks' size-based defaults) |
+   | quota id (compute.googleapis.com) | dimensions | default | need | requested |
+   |---|---|---|---|---|
+   | `CPUS-ALL-REGIONS-per-project` | global | 12 | 416 | 448 |
+   | `CPUS-per-project-region` | region=us-central1 | 200 | 416 | 448 |
+   | `CPUS-PER-VM-FAMILY-per-project-region` | region=us-central1, vm_family=C4D | 24 | 416 | 448 |
+   | `PREEMPTIBLE-CPUS-per-project-region` | region=us-central1 | 0 | 224 | 256 (once a region has it, Spot VMs draw from it and only from it) |
+   | `IN-USE-ADDRESSES-per-project-region` | region=us-central1 | 8 | 8 | not needed |
+   | `HDB-TOTAL-GB-per-project-region` | region=us-central1 | 500 | 750 (300 data + 100 core boot + 7 × 50; C4D boot disks are Hyperdisk) | 800 |
 
-   C4D's CPUs are their own pool, not the regional `CPUS` quota (that one
-   covers N1/E2 only). Increases on a new account can take a day or need
-   a short justification; ask before the session, not during it.
+   The Hyperdisk IOPS and throughput quotas report no regional row on
+   this account; the first `up` will show whether the 20k IOPS / 600
+   MiB/s data disk needs one. Watch for grants with
+   `gcloud beta quotas preferences list`; increases on a new account can
+   take a day or get a support follow-up, so file them before the
+   session, not during it.
 4. **Local tools.** `cargo`, `go` (to build `stock-driver`), `ssh`,
    `ssh-keygen`, `strip`. Nothing else: the stock binaries are fetched on
    the core box by `hack/fetch-tools.sh` (`TOOLS_FROM=local` uploads the
@@ -294,9 +302,7 @@ Checked against the docs but not by running:
   (240k / 6,250 MiB/s on -192; documented).
 - That a 7-name `instances create` with SPOT behaves per name on a
   capacity error (the script tolerates partial creation either way).
-- The `NOT users:*` filter in `down`'s orphan-disk listing, and whether
-  `gcloud compute regions describe --flatten=quotas[]` shows the C4D
-  family quota (the console does).
+- The `NOT users:*` filter in `down`'s orphan-disk listing.
 - That the guest agent's metadata-key user gets passwordless sudo on the
   Ubuntu image (it has historically; setup needs it for limits and
   `/data`), and that an org policy does not force OS Login (then
@@ -307,8 +313,8 @@ Checked against the docs but not by running:
   `/dev/disk/by-id` if neither appears).
 - The fio JSON field for fdatasync latency (`jobs[0].sync.lat_ns`); the
   dd line is a cross-check if it prints nothing.
-- Default quotas for a new project (not documented) and how long an
-  increase takes; the free-trial core limit.
+- How long a quota increase takes on a new paid account (filed
+  2026-10-26; defaults are in the table above).
 - Prices for the -lssd machine types.
 - Whether 512 GiB arena and 2 × (nodes + pods) index capacity are
   enough at 1M, and how the gateway's single applier and the kwok fleet
