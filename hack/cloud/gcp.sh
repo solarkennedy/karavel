@@ -301,7 +301,7 @@ if ! mountpoint -q /data; then
 fi
 sudo chown "$(id -u):$(id -g)" /data'
 
-REMOTE_FACTS='echo "$(hostname): $(ldd --version | head -1 | awk "{print \$NF}") glibc, $(nproc) cpus, $(free -g | awk "/^Mem/{print \$2}") GiB, nofile $(ulimit -n), $(uname -r)"'
+REMOTE_FACTS='echo "$(hostname): $(ldd --version 2>/dev/null | awk "NR==1{print \$NF}") glibc, $(nproc) cpus, $(free -g | awk "/^Mem/{print \$2}") GiB, nofile $(ulimit -n), $(uname -r)"'
 
 cmd_setup() {
   need_project
@@ -309,13 +309,13 @@ cmd_setup() {
   local B; B=$(bundle)
   local kw; mapfile -t kw < <(kwok_aliases)
   [ ${#kw[@]} -gt 0 ] || die "no running kwok hosts in $SSHCFG"
-  local local_glibc; local_glibc=$(ldd --version | head -1 | awk '{print $NF}')
+  local local_glibc; local_glibc=$(ldd --version 2>/dev/null | awk 'NR==1{print $NF}')
   say "limits on core and ${#kw[@]} kwok host(s)"
   for h in core "${kw[@]}"; do S "$h" "$REMOTE_LIMITS" </dev/null & done; wait
   say "data disk on core ($DATA_DISK) at /data"
   if [ "$DATA_DISK" = lssd ]; then S core "$REMOTE_DATA_LSSD$REMOTE_DATA_MOUNT" </dev/null
   else S core "$REMOTE_DATA_HYPERDISK$REMOTE_DATA_MOUNT" </dev/null; fi
-  local remote_glibc; remote_glibc=$(S core 'ldd --version | head -1 | awk "{print \$NF}"' </dev/null)
+  local remote_glibc; remote_glibc=$(S core 'ldd --version 2>/dev/null | awk "NR==1{print \$NF}"' </dev/null)
   [ "$(printf '%s\n%s\n' "$local_glibc" "$remote_glibc" | sort -V | head -1)" = "$local_glibc" ] \
     || die "core glibc $remote_glibc < build glibc $local_glibc: build with cargo zigbuild --target x86_64-unknown-linux-gnu.$remote_glibc (README step 1)"
   if [ "$(S core 'cat ~/karavel/MANIFEST 2>/dev/null | sha256sum' </dev/null)" = "$(sha256sum < "$B/MANIFEST")" ]; then

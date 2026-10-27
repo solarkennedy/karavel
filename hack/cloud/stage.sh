@@ -225,7 +225,7 @@ case "$KIND" in
 karavel)
   RUN=$ROOT/target/run-karavel
   sampler "" & PIDS+=($!)
-  timeout -k 30 "$WATCHDOG" "$KB" kwok --external --tls --scheduler \
+  timeout -k 30 "$WATCHDOG" "$KB" cluster --external --tls --scheduler \
     --nodes "$N" --pods "$PODS" --procs "$PROCS" --pods-per-node "$PODS_PER_NODE" \
     --listen 0.0.0.0:6443 --advertise "$IP:6443" --lease-seconds "$LEASE_SECONDS" \
     --workers "$WORKERS" --sched-threads "$SCHED_THREADS" \
