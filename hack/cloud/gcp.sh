@@ -597,15 +597,19 @@ cmd_cost() {
       -v pc="$PRICE_CORE" -v pcs="$PRICE_CORE_SPOT" -v pk="$PRICE_KWOK" -v pks="$PRICE_KWOK_SPOT" \
       -v core="$CORE" -v gib="$PRICE_HDB_GIB_H" -v iops="$PRICE_HDB_IOPS_H" -v mibps="$PRICE_HDB_MIBPS_H" \
       -v ip="$PRICE_IP" -v ips="$PRICE_IP_SPOT" \
+      -v dct="c4d-highmem-192" -v dkt="c4d-standard-32" \
       -v dgb="$DATA_GB" -v diops="$DATA_IOPS" -v dmib="$DATA_MIBPS" -v cb="$CORE_BOOT_GB" -v kb="$KWOK_BOOT_GB" '
-    function rate(name, model, data,   r) {
-      if (name==core) { r=(model=="SPOT"?pcs:pc) + cb*gib + ip
+    # Prices are for the default shapes; the shape recorded in the ledger is
+    # pro-rated by vCPU count from its name (c4d-standard-8 -> 8/192 of the core price).
+    function vcpus(t,   n) { n=split(t, a, "-"); return a[n]+0 }
+    function rate(name, type, model, data,   r, f) {
+      if (name==core) { f=vcpus(type)/vcpus(dct); r=(model=="SPOT"?pcs:pc)*f + cb*gib + ip
         if (data=="hyperdisk") r+= dgb*gib + (diops>3000?(diops-3000)*iops:0) + (dmib>140?(dmib-140)*mibps:0) }
-      else r=(model=="SPOT"?pks:pk) + kb*gib + (model=="SPOT"?ips:ip)
+      else { f=vcpus(type)/vcpus(dkt); r=(model=="SPOT"?pks:pk)*f + kb*gib + (model=="SPOT"?ips:ip) }
       return r }
-    $1=="start" { s[$2]=$5; m[$2]=$4; dd[$2]=$6 }
-    $1=="end" && ($2 in s) { h=($3-s[$2])/3600; tot+=h*rate($2,m[$2],dd[$2]); hrs+=h; delete s[$2] }
-    END { for (n in s) { h=(now-s[n])/3600; tot+=h*rate(n,m[n],dd[n]); hrs+=h; hr+=rate(n,m[n],dd[n]); up++ }
+    $1=="start" { s[$2]=$5; t[$2]=$3; m[$2]=$4; dd[$2]=$6 }
+    $1=="end" && ($2 in s) { h=($3-s[$2])/3600; tot+=h*rate($2,t[$2],m[$2],dd[$2]); hrs+=h; delete s[$2] }
+    END { for (n in s) { h=(now-s[n])/3600; tot+=h*rate(n,t[n],m[n],dd[n]); hrs+=h; hr+=rate(n,t[n],m[n],dd[n]); up++ }
           printf "cost: ~$%.2f so far (%.1f instance-hours, list prices, us-central1); now %d instance(s) at ~$%.2f/h\n", tot, hrs, up, hr }' "$LEDGER"
   echo "      (rough: from this machine's ledger; the billing console is the truth)"
 }

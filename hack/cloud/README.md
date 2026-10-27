@@ -290,31 +290,51 @@ alone: `GOMAXPROCS=4 hack/cloud/kwok-fleet.sh start <run-dir> 224
 <hosts...>` (host *h* runs groups `g ≡ h (mod H)`), `stop <hosts>`, `cpu
 <hosts>` (`<hostname> <kwok CPU seconds> <kwok processes>`).
 
+## Verified on 2026-10-27 (shakedown, 12 vCPUs)
+
+Before any quota increase was granted, the whole lifecycle ran on what a
+new account allows: a c4d-standard-8 core (on demand, 300 GB Hyperdisk at
+20k IOPS / 600 MiB/s) and one spot c4d-standard-4 kwok host in
+us-central1-a, PROCS=4, 5,000 nodes and pods, all three stage kinds, then
+`down`. About $1 all in. What it settled:
+
+- `up`, `setup`, `disk-check`, `run-karavel`, `run-driver`, `wait`,
+  `collect`, `cost` and `down` work as written; the `instances create`
+  flag combination, the Hyperdisk provisioned IOPS/throughput, the
+  metadata ssh key with passwordless sudo, the `/dev/disk/by-id/google-karavel-data`
+  name and the fio fdatasync field are all as the docs said.
+- Hyperdisk Balanced fdatasync on that core: p50 1.2 ms, p99 2.6 ms at
+  4k (`target/gcp/disk-check.txt`): about 800 synced batches/s.
+- **c4d-highmem-8 was out of stock in all four us-central1 zones** while
+  c4d-standard-4/8 created at once; the -highmem shapes are the ones to
+  watch for stockouts (the script tries one zone; set `ZONE=`).
+- The two bugs found: `stage.sh` still called the renamed `kwok`
+  subcommand (now `cluster`), and `ldd | head -1` under `pipefail`
+  killed `setup` intermittently with SIGPIPE.
+- 5,000 nodes on an 8-vCPU core, for scale: nodes Ready in 7.7 s
+  (Karavel), 1.9 s (gateway + stock driver), 5.1 s (stock); pods Running
+  at 3,225/s, 3,648/s and 862/s. Below the fleet's and the core's
+  capacity on every side; it says nothing about 1M.
+
+Small-fleet overrides used: `CORE_TYPE=c4d-standard-8 KWOK_TYPE=c4d-standard-4
+KWOK_HOSTS=1 PROCS=4 ARENA_GIB=8 WORKERS=6 SCHED_THREADS=2 TIMEOUT_SECS=900`.
+
 ## Unverified
 
 Checked against the docs but not by running:
 
-- That `gcloud compute instances create` accepts the exact combination
-  used (`--network-interface=network=default,nic-type=GVNIC` with
-  `--metadata` and `--metadata-from-file`, `--no-service-account
-  --no-scopes`, `--create-disk=...,type=hyperdisk-balanced,provisioned-iops=,provisioned-throughput=`),
-  and the 20k IOPS / 600 MiB/s data disk within the per-VM limits
-  (240k / 6,250 MiB/s on -192; documented).
 - That a 7-name `instances create` with SPOT behaves per name on a
   capacity error (the script tolerates partial creation either way).
-- The `NOT users:*` filter in `down`'s orphan-disk listing.
-- That the guest agent's metadata-key user gets passwordless sudo on the
-  Ubuntu image (it has historically; setup needs it for limits and
-  `/data`), and that an org policy does not force OS Login (then
-  metadata keys are ignored; use `gcloud compute ssh` or the OS Login
-  user instead).
-- The `/dev/disk/by-id/google-karavel-data` and
-  `google-local-nvme-ssd-0` names on C4D's NVMe disks (setup lists
-  `/dev/disk/by-id` if neither appears).
-- The fio JSON field for fdatasync latency (`jobs[0].sync.lat_ns`); the
-  dd line is a cross-check if it prints nothing.
-- How long a quota increase takes on a new paid account (filed
-  2026-10-26; defaults are in the table above).
+- The `NOT users:*` filter in `down`'s orphan-disk listing (the listing
+  ran; nothing was there to match).
+- That an org policy does not force OS Login (then metadata keys are
+  ignored; use `gcloud compute ssh` or the OS Login user instead).
+- The `google-local-nvme-ssd-0` name for the -lssd shapes.
+- How long a quota increase takes on a new paid account: the automatic
+  check denied all four CPU rows within seconds on 2026-10-26 ("account
+  too new") and approved Hyperdisk; the CLI also caps quota requests per
+  day (HTTP 429), and a resubmission is a `preferences update`, not a
+  `create`.
 - Prices for the -lssd machine types.
 - Whether 512 GiB arena and 2 × (nodes + pods) index capacity are
   enough at 1M, and how the gateway's single applier and the kwok fleet
