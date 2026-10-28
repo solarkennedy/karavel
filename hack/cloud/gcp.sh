@@ -168,11 +168,15 @@ ensure_network() {
   fi
 }
 
-create_args() { # common flags for instances create
+# Boot disk type by machine family: C3/C4/C4D/... boot only from Hyperdisk,
+# N2/N2D/E2/C2D only from persistent disk.
+boot_disk_type() { case "${1%%-*}" in c3|c3d|c4|c4a|c4d|h3|m3|n4|x4|z3) echo hyperdisk-balanced;; *) echo pd-balanced;; esac; }
+
+create_args() { # common flags for instances create; $1: machine type
   echo --zone="$ZONE"
   echo --image-family="$IMAGE_FAMILY"
   echo --image-project="$IMAGE_PROJECT"
-  echo --boot-disk-type=hyperdisk-balanced
+  echo --boot-disk-type="$(boot_disk_type "$1")"
   echo --network-interface=network="$NETWORK",nic-type=GVNIC
   echo --metadata=enable-oslogin=FALSE
   echo --metadata-from-file=ssh-keys="$STATE/ssh-keys"
@@ -196,7 +200,8 @@ cmd_up() {
   ensure_network
   local have; have=$(list_instances)
   ledger_reconcile "$(awk '{print $1}' <<<"$have")"
-  mapfile -t common < <(create_args)
+  mapfile -t common < <(create_args "$CORE_TYPE")
+  mapfile -t common_kwok < <(create_args "$KWOK_TYPE")
   local now; now=$(date +%s)
   status_of() { awk -v n="$1" '$1==n{print $3}' <<<"$have"; }
 
@@ -233,7 +238,7 @@ cmd_up() {
     # One call for all of them; a spot capacity error can create some and
     # not others: run `up` again.
     G compute instances create "${missing[@]}" --machine-type="$KWOK_TYPE" --boot-disk-size="${KWOK_BOOT_GB}GB" \
-      --provisioning-model=SPOT --instance-termination-action=DELETE "${common[@]}" \
+      --provisioning-model=SPOT --instance-termination-action=DELETE "${common_kwok[@]}" \
       || echo "some kwok hosts were not created (spot capacity?); run up again" >&2
     for n in "${missing[@]}"; do ledger "start\t$n\t$KWOK_TYPE\tSPOT\t$now"; done
   fi
