@@ -319,6 +319,33 @@ us-central1-a, PROCS=4, 5,000 nodes and pods, all three stage kinds, then
 Small-fleet overrides used: `CORE_TYPE=c4d-standard-8 KWOK_TYPE=c4d-standard-4
 KWOK_HOSTS=1 PROCS=4 ARENA_GIB=8 WORKERS=6 SCHED_THREADS=2 TIMEOUT_SECS=900`.
 
+### 64 vCPUs, 50,000 nodes (2026-10-28)
+
+Once the all-regions quota reached 64 (the C4D family row stayed at 24):
+a c4d-standard-16 core and three spot **n2-standard-16** kwok hosts (the
+kwok hosts need no C4D; N2 draws from the regional quota, and it boots
+from pd-balanced, which `up` now picks by family), PROCS=48, with
+`ARENA_GIB=16 WORKERS=12 SCHED_THREADS=4 TIMEOUT_SECS=1200`. About $3.
+
+| stage | nodes Ready | lease renewals | pods Running/s |
+|---|---|---|---|
+| karavel-50000 | 17.4 s | 4,742/s of 4,902 expected | 18,079 |
+| gateway-50000 (stock driver) | 3.6 s | 50,000 / 50,000 | 18,611 |
+| stock-50000 | 19,532 of 50,000 Ready at the 22 min timeout | | not reached |
+
+Stock on the same box and the same fsyncing Hyperdisk: the driver
+created nodes at 310/s, kube-apiserver sat at 4.2 cores with 98
+notable log lines, all etcd client calls timing out ("context deadline
+exceeded", "retrying of unary invoker failed") while etcd itself used
+0.2 cores and 770 MB. The disk's fdatasync p99.9 of 6–43 ms is what
+etcd's WAL sees; k8s-1M ran etcd in memory. `ETCD_FSYNC=false` is the
+knob for that comparison and has not been run yet. The gateway peaked at
+1.9 cores and 991 MiB; the in-process harness at 0.7 cores and 3.1 GiB.
+
+Two more script bugs from this run: `run-driver` chained the stock stage
+before the gateway stage had released its lock (`stage.sh` now waits up
+to 120 s for it), and the kwok-host boot disk type.
+
 ## Unverified
 
 Checked against the docs but not by running:

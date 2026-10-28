@@ -82,7 +82,7 @@ mapfile -t HOSTS < <(hosts)
 [ ${#HOSTS[@]} -gt 0 ] || { echo "no kwok hosts in $HOSTS_FILE" >&2; exit 2; }
 
 exec 9>"$ROOT/target/.stage.lock"
-flock -n 9 || { echo "another stage is running (lock $ROOT/target/.stage.lock)" >&2; exit 3; }
+flock -w 120 9 || { echo "another stage is running (lock $ROOT/target/.stage.lock)" >&2; exit 3; }
 
 ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 rm -rf "$OUT"; mkdir -p "$OUT"
