@@ -346,6 +346,46 @@ Two more script bugs from this run: `run-driver` chained the stock stage
 before the gateway stage had released its lock (`stage.sh` now waits up
 to 120 s for it), and the kwok-host boot disk type.
 
+### 64 vCPUs, 100,000 nodes (2026-10-28, later)
+
+The C4D row reached 36, so: c4d-standard-32 core (stocked out in zones a
+and b that day, found in c) and two spot n2-standard-16 kwok hosts,
+PROCS=32, `ARENA_GIB=32 WORKERS=24 SCHED_THREADS=6 TIMEOUT_SECS=1800`.
+About $4.
+
+| stage | nodes Ready | lease renewals | pods Running/s |
+|---|---|---|---|
+| karavel-100000 (three runs) | 17.8 / 17.9 / 18.1 s | 9,894 / 9,877 / 9,843 of 9,804 | 10,328 / 10,413 / 15,411 |
+| gateway-100000 (stock driver) | 9.2 s | 100,000 / 100,000 | 16,399 |
+| stock-100000, `ETCD_FSYNC=false` | 71 s | 100,000 / 100,000 | 156 (all after 640 s) |
+
+- **The stock numbers from before this run were invalid**: `stage.sh`
+  exports `GOMAXPROCS=4` for the kwok fleet and the stock control plane
+  inherited it, so kube-apiserver and kube-scheduler ran on 4 cores
+  (both peaked at 4.1–4.2). `control-plane.sh` now unsets it. With all
+  32 cores, kube-apiserver peaked at 25.5 cores and 13.4 GiB, the
+  scheduler at 8 cores; the kwok fleet's Lease PUTs saw 4.07M errors
+  (429s) against 2.94M successes, and etcd logged "apply request took
+  too long" throughout. That is the stock side at 100k on 32 cores with
+  the knobs in `hack/stock/control-plane.sh`; the fsync-on run from
+  earlier in the day timed out at 19.5k/50k Ready and is not
+  comparable to anything.
+- **Karavel's pod rate is the open question.** Three runs on the same
+  fleet gave 10.3k, 10.4k and 15.4k pods/s against the 17k bar, with
+  pod creation itself (`pod create (store, /s)`: 10.5k / 10.5k /
+  16.0k) tracking it one to one and gateway CPU per pod at 1,379 /
+  1,379 / 463 µs. The scheduler's filter+score stayed at ~110 µs per
+  attempt (60 µs at 50k) and the bind round trip at 10–12 ms, so it is
+  not the scheduler; something per pod varied between runs. The box
+  never passed 10.5 cores of 32. Needs a profile:
+  `hack/cloud/perf-stage.sh` (shipped with the bundle) is armed on the
+  core before `run-karavel` and records the pod phase; the one attempt
+  this day fired on the previous stage's directory and got nothing
+  (fixed: it now waits for a stage started after it was armed).
+- `wait` read the previous run's `done` file and reported the old
+  summary while the new stage was starting; `start_stage` now removes
+  the old results directory first.
+
 ## Unverified
 
 Checked against the docs but not by running:

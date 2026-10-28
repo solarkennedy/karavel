@@ -267,7 +267,7 @@ bundle() { # the repo layout stage.sh expects, under target/gcp/bundle
   # Keep the symbol table (backtraces), drop the debug info (size).
   strip --strip-debug -o "$B/target/release/karavel-bench" target/release/karavel-bench
   cp target/tools/stock-driver "$B/target/tools/"
-  cp hack/cloud/kwok-fleet.sh hack/cloud/stage.sh "$B/hack/cloud/"
+  cp hack/cloud/kwok-fleet.sh hack/cloud/stage.sh hack/cloud/perf-stage.sh "$B/hack/cloud/"
   cp hack/stock/control-plane.sh "$B/hack/stock/"
   cp hack/fetch-tools.sh "$B/hack/"
   cp crates/karavel-bench/kwok-stages/*.yaml "$B/crates/karavel-bench/kwok-stages/"
