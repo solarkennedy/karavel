@@ -13,6 +13,9 @@
 # ETCD_DATA (<run-dir>/etcd), and the KNOBS below.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+# stage.sh exports GOMAXPROCS=4 for the kwok fleet; the stock control
+# plane gets upstream's default (all cores), as on any real box.
+unset GOMAXPROCS
 TOOLS=${TOOLS:-target/tools}
 KB=${KARAVEL_BENCH:-target/release/karavel-bench}
 

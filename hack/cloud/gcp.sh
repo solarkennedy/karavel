@@ -406,7 +406,9 @@ preflight() {
 start_stage() { # kind nodes -> prints stage name
   local kind=$1 n=$2 name=${STAGE_NAME:-$1-$2} env="" v
   for v in $STAGE_VARS; do [ -n "${!v+x}" ] && env+="$v=$(printf %q "${!v}") "; done
-  S core "mkdir -p ~/results && cd ~/karavel && { $env nohup setsid hack/cloud/stage.sh $kind $n $name > ~/results/$name.out 2>&1 < /dev/null & echo \$! > ~/results/$name.pid; }" </dev/null >&2
+  # The previous run's `done` file would satisfy `wait` before the new
+  # stage has replaced the directory: clear it first.
+  S core "mkdir -p ~/results && rm -rf ~/results/$name ~/results/$name.out && cd ~/karavel && { $env nohup setsid hack/cloud/stage.sh $kind $n $name > ~/results/$name.out 2>&1 < /dev/null & echo \$! > ~/results/$name.pid; }" </dev/null >&2
   say "stage $name started on core${env:+ with $env}"
   echo "$name"
 }
