@@ -260,7 +260,10 @@ bundle() { # the repo layout stage.sh expects, under target/gcp/bundle
   local B=$STATE/bundle
   rm -rf "$B"; mkdir -p "$B/hack/cloud" "$B/hack/stock" "$B/target/release" "$B/target/tools" "$B/crates/karavel-bench/kwok-stages"
   say "building karavel-bench (release) and stock-driver"
-  cargo build --release -p karavel-bench >/dev/null
+  # Frame pointers so perf -g on the core gives call graphs (DWARF unwinding
+# of the stripped binary gave one frame per sample there). Put the same
+# flag in your .cargo/config.toml (gitignored) to share the build cache.
+RUSTFLAGS="${RUSTFLAGS:-} -C force-frame-pointers=yes" cargo build --release -p karavel-bench >/dev/null
   if [ ! -x target/tools/stock-driver ] || [ -n "$(find hack/stock/driver -newer target/tools/stock-driver -name '*.go' -o -newer target/tools/stock-driver -name go.mod)" ]; then
     (cd hack/stock/driver && CGO_ENABLED=0 go build -o ../../../target/tools/stock-driver .)
   fi

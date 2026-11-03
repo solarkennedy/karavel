@@ -386,6 +386,77 @@ About $4.
   summary while the new stage was starting; `start_stage` now removes
   the old results directory first.
 
+### 64 vCPUs, 100,000 nodes: the pod-rate variance, found (2026-11-02)
+
+Same fleet (c4d-standard-32, this day only in stock in us-central1-f;
+two spot n2-standard-16), same knobs. Quotas unchanged: all-regions 64,
+C4D 36; the 192 and 64 requests were denied, 128 and 48 hit the CLI's
+daily cap. Thirteen Karavel 100k runs, about $5.
+
+**Two modes, not noise.** Every run lands in one of two states: ~10.7k
+pods/s with the box at 9–9.5 cores and ~280 CPU-seconds, or 14.7–16.4k
+pods/s at 3 cores and ~105 CPU-seconds. The first stage after a reboot
+of the core was the slow one six times out of six; later stages were
+usually fast but not always. Request mix (`gateway totals`) is identical
+in both.
+
+**What the profiles say.** `perf-stage.sh` now waits out the heartbeat
+window so it samples the pod phase (the first captures were the lease
+phase). The scheduler costs the same number of samples in both modes;
+the whole difference is in the 24 gateway workers, in the pod status
+PATCH kwok sends once per pod, and inside that in prost-reflect's
+dynamic JSON↔protobuf conversion: `FieldDescriptor::kind`, `is_map`,
+`has`, `get_field_by_json_name` are 3–5× the samples, `malloc` is 1.0×
+(so the same number of conversions, each slower), and `perf annotate`
+puts the time on compares right after loads: cache misses. Cause, in
+prost-reflect 0.16.5: `Kind::new` clones the pool's `Arc` on every
+field-type lookup, and `ArcInner` puts the strong/weak counters in the
+same cache line as the first lookup tables of `DescriptorPoolInner`, so
+24 threads' atomic increments invalidate the line every thread reads
+per field. Whether that bites depends on how the threads land across
+the core's two L3 domains (EPYC 9B45: 0-7,16-23 and 8-15,24-31).
+
+**Proof.** Pinning the harness to one L3 domain (`taskset -a -cp
+0-7,16-23`) on an unpatched build: 15.8k pods/s, 293 µs gateway CPU per
+pod, 81 CPU-seconds, status-PATCH samples 6× fewer than a slow run.
+
+**Fix.** `vendor/prost-reflect` (0.16.5 via `[patch.crates-io]`) with
+`#[repr(align(128))]` on `DescriptorPoolInner`, which moves the tables
+off the counters' line. With it, cold and warm are the same run:
+
+| run | pods Running/s | gateway CPU µs/pod | harness CPU s | box peak cores |
+|---|---|---|---|---|
+| unpatched, slow mode (6 cold + 1 warm) | 10.6–10.9k | 1,270–1,330 | 271–298 | 8.8–9.6 |
+| unpatched, fast mode (5 warm) | 14.7–16.4k | 421–437 | 104–110 | 2.8–3.2 |
+| unpatched, pinned to one L3 | 15.8k | 293 | 81 | 2.4 |
+| patched, first run after reboot | 16.4k | 429 | 106 | 2.9 |
+| patched, second run | 16.3k | 426 | 109 | 3.2 |
+
+The pinned run is still better than the patched one: the `Arc` clones
+themselves still bounce a line between domains. The next step there is
+to stop cloning (an internal non-cloning `kind` in the vendored crate,
+or generated prost types in the hot path); that also lifts the harness's
+own ceiling, which is now the bar: `pod create (store, /s)` is one
+thread doing the same dynamic conversion at 17–19k/s, and the 17k pass
+criterion is measured against it. Below 192 cores this is now the thing
+to fix; at 192 vCPUs (8+ L3 domains) the unpatched behaviour would have
+been the headline.
+
+**Profiling on the core, what finally worked.** The release build now
+carries frame pointers (`bundle` in gcp.sh sets `-C force-frame-pointers=yes`;
+put the same in your gitignored `.cargo/config.toml` to share the cache), because `perf record
+--call-graph dwarf` on the shipped (debug-stripped) binary returned one
+frame per sample on the 7.0 GCP kernel (`children == self` throughout).
+`perf-stage.sh` arms before `run-karavel`, waits for the next stage's
+pid file, for "nodes Ready", then for the heartbeat window, and writes
+`/tmp/perf-{sym,comm,children,callers}.txt`. `gcp.sh ssh` does not pass
+stdin, so ship helpers with `scp -F target/gcp/ssh_config`, and start
+them with `setsid nohup … < /dev/null & disown` (plain `nohup … &` from
+the ssh command died with the session). `setup` reships the bundle when
+any shipped script changes, which overwrites a hand-installed binary:
+install after `setup`. A reboot takes ~15 s to actually drop ssh; wait
+for the connection to fail before waiting for it to return.
+
 ## Unverified
 
 Checked against the docs but not by running:

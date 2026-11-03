@@ -28,3 +28,9 @@ thiserror = "2"
 debug = 1
 lto = "thin"
 codegen-units = 4
+
+[patch.crates-io]
+# vendor/prost-reflect: 0.16.5 with DescriptorPoolInner cache-line aligned
+# (see the comment there); the hot JSON<->proto path false-shares the
+# pool's Arc counters with its tables otherwise.
+prost-reflect = { path = "vendor/prost-reflect" }
