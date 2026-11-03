@@ -21,7 +21,8 @@
 #   HOSTS_FILE (hack/cloud/kwok-hosts, one ssh host per line), PROCS (224),
 #   ADVERTISE_IP (first address of `hostname -I`), DATA (/data),
 #   RESULTS ($HOME/results), PODS (= nodes), PODS_PER_NODE (32),
-#   WORKERS (32), SCHED_THREADS (8), HEARTBEAT_SECS (60), TIMEOUT_SECS
+#   WORKERS (32), SCHED_THREADS (8), CREATE_THREADS (4, harness threads
+#   creating nodes and pods), HEARTBEAT_SECS (60), TIMEOUT_SECS
 #   (3600, per phase), FSYNC (true), CAPACITY (2 x (nodes + pods)),
 #   ARENA_GIB (512), SNAPSHOT_LOG_MIB (1024), DRIVER_CONCURRENCY (256),
 #   DRIVER_QPS (20000), SAMPLE_SECS (15), KWOK_CPU_SECS (30), KEEP (0: stop
@@ -41,6 +42,7 @@ DATA=${DATA:-/data}
 RESULTS=${RESULTS:-$HOME/results}
 WORKERS=${WORKERS:-32}
 SCHED_THREADS=${SCHED_THREADS:-8}
+CREATE_THREADS=${CREATE_THREADS:-4}
 HEARTBEAT_SECS=${HEARTBEAT_SECS:-60}
 TIMEOUT_SECS=${TIMEOUT_SECS:-3600}
 PODS_PER_NODE=${PODS_PER_NODE:-32}
@@ -102,7 +104,7 @@ mkdir -p "$DATA"
   echo "core: $(hostname) $IP, $(nproc) cpus, $(awk '/MemTotal/{printf "%.0f GiB", $2/1048576}' /proc/meminfo), $(uname -r)"
   echo "kwok hosts (${#HOSTS[@]}): ${HOSTS[*]}"
   echo "procs: $PROCS  GOMAXPROCS: $GOMAXPROCS  lease: ${LEASE_SECONDS}s  pods/node: $PODS_PER_NODE"
-  echo "workers: $WORKERS  sched-threads: $SCHED_THREADS  heartbeat: ${HEARTBEAT_SECS}s  timeout: ${TIMEOUT_SECS}s/phase  fsync: $FSYNC"
+  echo "workers: $WORKERS  sched-threads: $SCHED_THREADS  create-threads: $CREATE_THREADS  heartbeat: ${HEARTBEAT_SECS}s  timeout: ${TIMEOUT_SECS}s/phase  fsync: $FSYNC"
   echo "capacity: $CAPACITY  arena: ${ARENA_GIB}GiB  snapshot-log: ${SNAPSHOT_LOG_MIB}MiB"
   echo "driver: concurrency $DRIVER_CONCURRENCY  qps $DRIVER_QPS"
   echo "data: $DATA ($(df -h --output=source,fstype,size "$DATA" | tail -1 | tr -s ' '))"
@@ -228,7 +230,7 @@ karavel)
   timeout -k 30 "$WATCHDOG" "$KB" cluster --external --tls --scheduler \
     --nodes "$N" --pods "$PODS" --procs "$PROCS" --pods-per-node "$PODS_PER_NODE" \
     --listen 0.0.0.0:6443 --advertise "$IP:6443" --lease-seconds "$LEASE_SECONDS" \
-    --workers "$WORKERS" --sched-threads "$SCHED_THREADS" \
+    --workers "$WORKERS" --sched-threads "$SCHED_THREADS" --create-threads "$CREATE_THREADS" \
     --data-dir "$DATA/karavel" --fsync "$FSYNC" \
     --capacity "$CAPACITY" --arena-gib "$ARENA_GIB" --snapshot-log-mib "$SNAPSHOT_LOG_MIB" \
     --heartbeat-secs "$HEARTBEAT_SECS" --timeout-secs "$TIMEOUT_SECS" --run-dir "$RUN" \

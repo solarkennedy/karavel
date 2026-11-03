@@ -444,6 +444,17 @@ criterion is measured against it. Below 192 cores this is now the thing
 to fix; at 192 vCPUs (8+ L3 domains) the unpatched behaviour would have
 been the headline.
 
+**The harness ceiling, lifted (2026-11-03, unmeasured on the cloud).**
+`karavel-bench cluster` now creates nodes and pods on `--create-threads`
+threads (default 4; stage.sh passes `CREATE_THREADS`, default 4): the
+4096-object batches are dealt round-robin to the threads, each of which
+builds the JSON, encodes and calls `create_many` as before, so the
+applier sees several batches in flight instead of one. The applier's own
+ordering and fsync cadence are unchanged. From this change on, `pod
+create (store, /s)` is a multi-threaded number and not comparable with
+the single-thread figures above; the next 100k run says what the
+gateway absorbs when the harness is not the limit.
+
 **Profiling on the core, what finally worked.** The release build now
 carries frame pointers (`bundle` in gcp.sh sets `-C force-frame-pointers=yes`;
 put the same in your gitignored `.cargo/config.toml` to share the cache), because `perf record

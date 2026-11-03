@@ -71,6 +71,11 @@ pub struct ClusterArgs {
     /// Scheduler proposer threads (with --scheduler).
     #[arg(long, default_value_t = 2)]
     pub sched_threads: usize,
+    /// Threads the harness creates nodes and pods on. One thread encodes
+    /// about 18k pods/s, which is below what the gateway absorbs, so the
+    /// pod rate would otherwise measure the harness.
+    #[arg(long, default_value_t = 4)]
+    pub create_threads: usize,
     #[arg(long, default_value_t = 600)]
     pub timeout_secs: u64,
     /// GOMAXPROCS for each kwok process (k8s-1M used 4).
@@ -102,6 +107,40 @@ pub struct ClusterArgs {
     pub advertise: Option<String>,
     #[command(flatten)]
     pub store: crate::StoreSize,
+}
+
+/// Create `n` objects of kind `k` in 4096-object batches spread over
+/// `threads` threads (chunk c goes to thread c % threads), so the JSON
+/// building and the proto encoding run in parallel and the applier sees
+/// several batches in flight; its own ordering is unchanged. Panics on the
+/// first failed create, as the sequential loop did.
+fn create_parallel(
+    store: &Store,
+    k: usize,
+    ns: &str,
+    n: usize,
+    threads: usize,
+    make: impl Fn(usize) -> serde_json::Value + Sync,
+) {
+    let threads = threads.max(1);
+    let chunks: Vec<(usize, usize)> = (0..n)
+        .step_by(4096)
+        .map(|lo| (lo, (lo + 4096).min(n)))
+        .collect();
+    std::thread::scope(|sc| {
+        for t in 0..threads {
+            let chunks = &chunks;
+            let make = &make;
+            sc.spawn(move || {
+                for &(lo, hi) in chunks.iter().skip(t).step_by(threads) {
+                    let items = (lo..hi).map(make).collect();
+                    for r in store.create_many(k, ns, items) {
+                        r.unwrap();
+                    }
+                }
+            });
+        }
+    });
 }
 
 pub(crate) fn node_json(i: usize, group: usize, pods_per_node: u32) -> serde_json::Value {
@@ -361,15 +400,9 @@ pub fn run(a: ClusterArgs) {
     }
 
     let t = Instant::now();
-    for chunk in (0..a.nodes).collect::<Vec<_>>().chunks(4096) {
-        let items = chunk
-            .iter()
-            .map(|&i| node_json(i, i % a.procs, a.pods_per_node))
-            .collect();
-        for r in store.create_many(NODE, "", items) {
-            r.unwrap();
-        }
-    }
+    create_parallel(&store, NODE, "", a.nodes, a.create_threads, |i| {
+        node_json(i, i % a.procs, a.pods_per_node)
+    });
     let node_create = t.elapsed();
     eprintln!(
         "created {} nodes in {:.2}s ({:.0}/s); gateway on {scheme}://{addr}; kubeconfig {}",
@@ -457,18 +490,10 @@ pub fn run(a: ClusterArgs) {
     let counter = store.clone();
     let sampler = Sampler::start(move || counter.stats.pods_running.load(Relaxed));
     let t = Instant::now();
-    for chunk in (0..pods).collect::<Vec<_>>().chunks(4096) {
-        let items = chunk
-            .iter()
-            .map(|&i| {
-                let node = format!("kwok-node-{}", i % a.nodes);
-                pod_json(i, (!a.scheduler).then_some(node.as_str()))
-            })
-            .collect();
-        for r in store.create_many(POD, "default", items) {
-            r.unwrap();
-        }
-    }
+    create_parallel(&store, POD, "default", pods, a.create_threads, |i| {
+        let node = format!("kwok-node-{}", i % a.nodes);
+        pod_json(i, (!a.scheduler).then_some(node.as_str()))
+    });
     let pod_create = t.elapsed();
     let running = wait_for(
         &store,
