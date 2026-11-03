@@ -431,8 +431,10 @@ off the counters' line. With it, cold and warm are the same run:
 | unpatched, pinned to one L3 | 15.8k | 293 | 81 | 2.4 |
 | patched, first run after reboot | 16.4k | 429 | 106 | 2.9 |
 | patched, second run | 16.3k | 426 | 109 | 3.2 |
+| patched, laptop build of 38ed02a, after reboot | 15.6k | 420 | 102 | 2.8 |
 
-The pinned run is still better than the patched one: the `Arc` clones
+The last row is a separate build of the same commit (the bundle `setup`
+ships), so the fix is not an artifact of one binary. The pinned run is still better than the patched one: the `Arc` clones
 themselves still bounce a line between domains. The next step there is
 to stop cloning (an internal non-cloning `kind` in the vendored crate,
 or generated prost types in the hot path); that also lifts the harness's
