@@ -455,6 +455,17 @@ create (store, /s)` is a multi-threaded number and not comparable with
 the single-thread figures above; the next 100k run says what the
 gateway absorbs when the harness is not the limit.
 
+**The `Arc` clones, stopped bouncing (2026-11-03, unmeasured on the
+cloud).** `proto.rs` now keeps one `DescriptorPool` per thread
+(`thread_local!`, the 870 KiB descriptor set decoded once per thread)
+instead of one in a `OnceLock`. Every handle prost-reflect hands out
+clones the pool's `Arc`, so with one pool the counters were written by
+all 24 workers across both L3 domains; with a pool per thread each
+thread's counters live on its own lines and nothing crosses a domain.
+This is what the pinned run (293 µs/pod against 420–429) should become
+without pinning; the next 100k run measures it, together with the
+harness threads above.
+
 **Profiling on the core, what finally worked.** The release build now
 carries frame pointers (`bundle` in gcp.sh sets `-C force-frame-pointers=yes`;
 put the same in your gitignored `.cargo/config.toml` to share the cache), because `perf record

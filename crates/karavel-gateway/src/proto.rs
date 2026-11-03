@@ -12,7 +12,6 @@ use prost_reflect::{
     DescriptorPool, DynamicMessage, Kind, MessageDescriptor, ReflectMessage, Value as PV,
 };
 use serde_json::{Map, Value};
-use std::sync::OnceLock;
 
 pub const CONTENT_TYPE: &str = "application/vnd.kubernetes.protobuf";
 /// What a protobuf watch stream is served as (`watch.go`): length-delimited
@@ -94,8 +93,7 @@ pub fn open_envelope(body: &[u8]) -> Result<(String, String, Vec<u8>), String> {
     let raw = body
         .strip_prefix(MAGIC)
         .ok_or_else(|| "missing k8s protobuf magic".to_string())?;
-    let unknown = pool()
-        .get_message_by_name("k8s.io.apimachinery.pkg.runtime.Unknown")
+    let unknown = with_pool(|p| p.get_message_by_name("k8s.io.apimachinery.pkg.runtime.Unknown"))
         .ok_or("no Unknown descriptor")?;
     let env = DynamicMessage::decode(unknown, raw).map_err(|e| format!("envelope: {e}"))?;
     let tm = env.get_field_by_name("typeMeta").ok_or("no typeMeta")?;
@@ -115,11 +113,20 @@ pub fn open_envelope(body: &[u8]) -> Result<(String, String, Vec<u8>), String> {
     Ok((api_version, kind, inner.to_vec()))
 }
 
-fn pool() -> &'static DescriptorPool {
-    static POOL: OnceLock<DescriptorPool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        DescriptorPool::decode(karavel_k8s_proto::DESCRIPTORS).expect("vendored descriptors")
-    })
+/// The descriptor pool, one copy per thread. Every descriptor handle
+/// prost-reflect hands out (`get_message_by_name`, `get_field_by_name`,
+/// `kind`) clones the pool's `Arc`, so with one process-wide pool its
+/// counters are written by every encoding thread and the line bounces
+/// between the core's L3 domains (hack/cloud/README.md, the 100k pod-rate
+/// variance; pinning the gateway to one domain was 30% less CPU per pod).
+/// A pool per thread keeps each thread's counters on its own lines. The
+/// descriptor set is under 1 MiB, decoded once per thread.
+fn with_pool<R>(f: impl FnOnce(&DescriptorPool) -> R) -> R {
+    thread_local! {
+        static POOL: DescriptorPool =
+            DescriptorPool::decode(karavel_k8s_proto::DESCRIPTORS).expect("vendored descriptors");
+    }
+    POOL.with(f)
 }
 
 fn message_for(api_version: &str, kind: &str) -> Option<MessageDescriptor> {
@@ -138,7 +145,9 @@ fn message_for(api_version: &str, kind: &str) -> Option<MessageDescriptor> {
             | "ListOptions"
             | "Status"
     ) {
-        return pool().get_message_by_name(&format!("k8s.io.apimachinery.pkg.apis.meta.v1.{kind}"));
+        return with_pool(|p| {
+            p.get_message_by_name(&format!("k8s.io.apimachinery.pkg.apis.meta.v1.{kind}"))
+        });
     }
     let pkg = match group {
         "core" | "" => "k8s.io.api.core".to_string(),
@@ -147,7 +156,7 @@ fn message_for(api_version: &str, kind: &str) -> Option<MessageDescriptor> {
             g.trim_end_matches(".k8s.io").replace('.', "_")
         ),
     };
-    pool().get_message_by_name(&format!("{pkg}.{version}.{kind}"))
+    with_pool(|p| p.get_message_by_name(&format!("{pkg}.{version}.{kind}")))
 }
 
 /// Decode a protobuf request body into the object's JSON.
