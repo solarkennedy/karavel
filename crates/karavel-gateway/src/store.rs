@@ -1463,6 +1463,8 @@ impl Store {
                 }
             };
             pod.spec.get_or_insert_with(Default::default).node_name = Some(b.node.clone());
+            // The Binding subresource sets PodScheduled=True upstream.
+            set_pod_scheduled(&mut pod, true, "", "");
             let (reply, rx) = oneshot::channel();
             let op = Op::Put {
                 key,
@@ -1488,6 +1490,63 @@ impl Store {
                     }
                     r
                 }
+            })
+            .collect()
+    }
+
+    /// `PodScheduled=False` (Unschedulable) on pods the scheduler found
+    /// no node for, each at its expected version; returns the new
+    /// versions. Blocking, from the scheduler's thread.
+    pub fn mark_unschedulable(
+        &self,
+        pods: &[(crate::sched::PodKey, u64)],
+        message: &str,
+    ) -> Vec<Result<u64, ApplyError>> {
+        let mut queued = Vec::with_capacity(pods.len());
+        for ((ns, name), expected) in pods {
+            let key = Self::key(POD, ns, name);
+            let cur = {
+                let _g = self.reader.pin();
+                match self.reader.entry(&key) {
+                    Some(e) => self.reader.copy(&e).map(|bytes| (bytes, e.rv)),
+                    None => None,
+                }
+            };
+            let Some((bytes, rv)) = cur else {
+                queued.push(Err(ApplyError::NotFound));
+                continue;
+            };
+            if rv != *expected {
+                queued.push(Err(ApplyError::Conflict { current: rv }));
+                continue;
+            }
+            let mut pod = match core::Pod::decode(bytes.as_ref()) {
+                Ok(p) => p,
+                Err(_) => {
+                    queued.push(Err(ApplyError::Decode("pod")));
+                    continue;
+                }
+            };
+            set_pod_scheduled(&mut pod, false, "Unschedulable", message);
+            let (reply, rx) = oneshot::channel();
+            let op = Op::Put {
+                key,
+                expected_rv: Some(rv),
+                bytes: pod.encode_to_vec().into(),
+            };
+            if self.queue().send(Pending { op, reply }).is_err() {
+                queued.push(Err(ApplyError::Decode("applier stopped")));
+            } else {
+                queued.push(Ok(rx));
+            }
+        }
+        queued
+            .into_iter()
+            .map(|q| match q {
+                Err(e) => Err(e),
+                Ok(rx) => rx
+                    .blocking_recv()
+                    .unwrap_or(Err(ApplyError::Decode("applier stopped"))),
             })
             .collect()
     }
@@ -2998,6 +3057,44 @@ impl Store {
             return self.lease_watch(ns, &Filter::default(), after, None);
         }
         self.watch(k, ns, &Filter::default(), after)
+    }
+}
+
+/// Set the `PodScheduled` condition on a pod message, replacing any
+/// present; `reason`/`message` only when `false` (Unschedulable).
+pub(crate) fn set_pod_scheduled(pod: &mut core::Pod, scheduled: bool, reason: &str, message: &str) {
+    let status = pod.status.get_or_insert_with(Default::default);
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let want = if scheduled { "True" } else { "False" };
+    let cond = core::PodCondition {
+        r#type: Some("PodScheduled".into()),
+        status: Some(want.into()),
+        reason: (!reason.is_empty()).then(|| reason.to_string()),
+        message: (!message.is_empty()).then(|| message.to_string()),
+        last_transition_time: Some(meta::Time {
+            seconds: Some(now),
+            nanos: Some(0),
+        }),
+        ..Default::default()
+    };
+    match status
+        .conditions
+        .iter_mut()
+        .find(|c| c.r#type.as_deref() == Some("PodScheduled"))
+    {
+        Some(c) => {
+            if c.status.as_deref() == Some(want) {
+                // Unchanged status keeps its transition time.
+                c.reason = cond.reason;
+                c.message = cond.message;
+            } else {
+                *c = cond;
+            }
+        }
+        None => status.conditions.push(cond),
     }
 }
 

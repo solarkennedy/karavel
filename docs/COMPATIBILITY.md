@@ -80,10 +80,12 @@ stock kubelet v1.37.1 with the following known holes (`phase0/kubelet`,
   Ready condition. Topology spread and inter-pod affinity are implemented
   in the scheduler (`phase0/sched`) but not yet built from live pods, so
   such pods are placed without those constraints; a pod naming another
-  `schedulerName` is left alone. A binding writes `spec.nodeName` only:
-  no `PodScheduled` condition, no `Binding` subresource, no scheduling
-  events. A node without `Ready=True` is skipped outright rather than via
-  the not-ready taint.
+  `schedulerName` is left alone. A binding writes `spec.nodeName` and the
+  `PodScheduled=True` condition (what the Binding subresource sets
+  upstream); a pod no node fits gets `PodScheduled=False`, reason
+  `Unschedulable`, on its first attempt (2026-11-09). No `Binding`
+  subresource, no scheduling events. A node without `Ready=True` is
+  skipped outright rather than via the not-ready taint.
 - The node lifecycle controller runs in the gateway's process
   (`karavel-gateway::lifecycle`, 2026-10-25): liveness is read from Lease
   renewals (never the log), a node silent for the grace period (50 s)

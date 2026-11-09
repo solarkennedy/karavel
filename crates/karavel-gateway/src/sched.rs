@@ -102,7 +102,7 @@ impl LiveScheduler {
     }
 }
 
-type PodKey = (Arc<str>, Arc<str>);
+pub(crate) type PodKey = (Arc<str>, Arc<str>);
 
 struct Pending {
     rv: u64,
@@ -533,6 +533,9 @@ impl Live {
         let rs = sched.run(&reqs, &binder);
         let outcome = binder.outcome.into_inner().unwrap();
         let mut unschedulable = 0u64;
+        // Pods found unschedulable on their first attempt get the
+        // PodScheduled=False condition upstream's scheduler sets, once.
+        let mut marks: Vec<(PodKey, u64)> = Vec::new();
         for (i, k) in keys.iter().enumerate() {
             match outcome[i] {
                 Some(Ok(slot)) => {
@@ -560,6 +563,20 @@ impl Live {
                     p.attempts += 1;
                     p.next_try = Instant::now() + self.opts.retry_after;
                     unschedulable += 1;
+                    if p.attempts == 1 {
+                        marks.push((k.clone(), p.rv));
+                    }
+                }
+            }
+        }
+        if !marks.is_empty() {
+            let n = self.nodes.len();
+            let message = format!("0/{n} nodes are available: no node fits the pod's constraints.");
+            let results = self.store.mark_unschedulable(&marks, &message);
+            for ((k, _), r) in marks.iter().zip(results) {
+                // The pod moved on under us; the next intake refines it.
+                if let (Ok(rv), Some(p)) = (r, self.pending.get_mut(k)) {
+                    p.rv = rv;
                 }
             }
         }
@@ -645,7 +662,7 @@ impl Binder for StoreBinder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     fn node(name: &str, zone: &str, pods: u32) -> serde_json::Value {
         json!({
@@ -760,6 +777,30 @@ mod tests {
         assert_eq!(bound("notol"), "", "untolerated taint");
         assert_eq!(bound("huge"), "", "does not fit");
         assert_eq!(sched.stats.unschedulable.load(Relaxed), 2);
+        // The conditions upstream sets: PodScheduled=True from the bind,
+        // PodScheduled=False/Unschedulable on the pods without a node.
+        let cond = |name: &str| -> (String, String) {
+            let v: Value =
+                serde_json::from_slice(&store.get(POD, "default", name).unwrap().json()).unwrap();
+            let c = v["status"]["conditions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|c| c["type"] == "PodScheduled")
+                .unwrap_or_else(|| panic!("{name}: no PodScheduled condition in {v}"));
+            (
+                c["status"].as_str().unwrap_or("").to_string(),
+                c["reason"].as_str().unwrap_or("").to_string(),
+            )
+        };
+        assert_eq!(cond("p1"), ("True".into(), String::new()));
+        let t0 = Instant::now();
+        while cond("huge").0 != "False" && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(cond("huge"), ("False".into(), "Unschedulable".into()));
+        assert_eq!(cond("notol"), ("False".into(), "Unschedulable".into()));
         // Deleting a pod frees its node; a new node makes the pinned-out
         // pod schedulable.
         let rt = tokio::runtime::Builder::new_current_thread()
