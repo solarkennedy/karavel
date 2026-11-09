@@ -156,10 +156,19 @@ fn node_spec(n: &core::Node, ready: bool) -> NodeSpec {
         q("memory").and_then(quantity::bytes).unwrap_or(0),
         q("pods").and_then(quantity::count).unwrap_or(0),
     );
+    let name = md.name.unwrap_or_default();
+    // `metadata.name` as a label, so a required term's `matchFields`
+    // (what the DaemonSet controller pins its pods with) is one more
+    // label term.
+    let labels = md
+        .labels
+        .into_iter()
+        .chain(std::iter::once(("metadata.name".to_string(), name.clone())))
+        .collect();
     NodeSpec {
-        name: md.name.unwrap_or_default(),
+        name,
         allocatable,
-        labels: md.labels.into_iter().collect(),
+        labels,
         taints: spec
             .taints
             .iter()
@@ -368,6 +377,19 @@ impl Live {
                     if e.operator.as_deref() == Some("In") {
                         let k = e.key.clone().unwrap_or_default();
                         required.push(e.values.iter().map(|v| (k.clone(), v.clone())).collect());
+                    }
+                }
+                // Upstream supports `metadata.name` alone here.
+                for e in &term.match_fields {
+                    if e.operator.as_deref() == Some("In")
+                        && e.key.as_deref() == Some("metadata.name")
+                    {
+                        required.push(
+                            e.values
+                                .iter()
+                                .map(|v| ("metadata.name".to_string(), v.clone()))
+                                .collect(),
+                        );
                     }
                 }
             }
@@ -766,6 +788,23 @@ mod tests {
         }
         assert!(on_a <= 2, "n-a had one cpu free, got {on_a} pods");
         assert_eq!(bound("west"), "n-b");
+        let mut pinned = pod("pinned", "100m", None, true);
+        pinned["spec"]["affinity"] = json!({"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
+            "nodeSelectorTerms": [{"matchFields": [{"key": "metadata.name", "operator": "In", "values": ["n-b"]}]}]}}});
+        store.create(POD, "default", pinned).unwrap();
+        let t0 = Instant::now();
+        while bound("pinned").is_empty() && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(bound("pinned"), "n-b", "matchFields metadata.name");
+        // Gone again, so the capacity arithmetic below holds.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(store.delete(POD, "default", "pinned", Some(0)))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
         cpu_b += 500;
         assert!(cpu_a <= 4000 && cpu_b <= 4000);
         // Both are retried every second; under a loaded test host the
@@ -813,7 +852,7 @@ mod tests {
         let mut big = pod("big", "100", None, true);
         big["spec"]["containers"][0]["resources"]["requests"]["cpu"] = json!("1");
         store.create(POD, "default", big).unwrap();
-        wait(&store, || store.stats.pods_bound.load(Relaxed) >= 7);
+        wait(&store, || store.stats.pods_bound.load(Relaxed) >= 8); // the pinned pod was the 7th
         assert!(!bound("big").is_empty());
         assert_eq!(sched.stats.dropped.load(Relaxed), 0);
         sched.stop();
