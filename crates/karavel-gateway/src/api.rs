@@ -373,6 +373,29 @@ fn node_identity(headers: &HeaderMap, cert: Option<&CertPrincipal>) -> bool {
     }
 }
 
+/// The kubelet-shaped certificate identity of the request, if any: the
+/// node authorizer applies to it (`nodeauth.rs`).
+fn node_subject(cert: Option<&CertPrincipal>) -> Option<&str> {
+    let c = cert?;
+    crate::nodeauth::node_of(&c.name, c.node)
+}
+
+/// Authorize a node's request; `None` when allowed or not a node's.
+fn node_forbids(
+    store: &Store,
+    cert: Option<&CertPrincipal>,
+    r: &crate::nodeauth::Req,
+) -> Option<Response<Body>> {
+    let node = node_subject(cert)?;
+    match crate::nodeauth::authorize(store, node, r) {
+        Ok(()) => None,
+        Err(e) => {
+            store.stats.forbidden.fetch_add(1, Relaxed);
+            Some(error(e))
+        }
+    }
+}
+
 fn is_true(s: &Option<String>) -> bool {
     matches!(s.as_deref(), Some("true") | Some("1"))
 }
@@ -519,6 +542,25 @@ async fn collection(
                 Ok(f) => f,
                 Err(e) => return error(e),
             };
+            if let Some(r) = node_forbids(
+                &store,
+                cert.as_deref(),
+                &crate::nodeauth::Req {
+                    kind: k,
+                    verb: if is_true(&q.watch) {
+                        crate::nodeauth::Verb::Watch
+                    } else {
+                        crate::nodeauth::Verb::List
+                    },
+                    status: false,
+                    ns: ns.as_deref().unwrap_or(""),
+                    name: "",
+                    filter: Some(&filter),
+                    body: None,
+                },
+            ) {
+                return r;
+            }
             if is_true(&q.watch) {
                 watch(
                     store,
@@ -543,6 +585,33 @@ async fn collection(
                 Err(e) => return error(e),
             };
             let urlns = ns.as_deref().unwrap_or("");
+            if node_subject(cert.as_deref()).is_some() {
+                // The authorizer needs the object: decode a protobuf body
+                // for the check alone (a node creates few objects).
+                let decoded = match &payload {
+                    Payload::Json(v) => Some(v.clone()),
+                    Payload::Proto {
+                        api_version,
+                        kind,
+                        raw,
+                    } => crate::proto::decode_object(api_version, kind, raw).ok(),
+                };
+                if let Some(r) = node_forbids(
+                    &store,
+                    cert.as_deref(),
+                    &crate::nodeauth::Req {
+                        kind: k,
+                        verb: crate::nodeauth::Verb::Create,
+                        status: false,
+                        ns: urlns,
+                        name: "",
+                        filter: None,
+                        body: decoded.as_ref(),
+                    },
+                ) {
+                    return r;
+                }
+            }
             let created = match payload {
                 Payload::Proto { raw, .. } if k == POD || k == NODE => {
                     store.create_proto(k, urlns, &raw).await
@@ -581,6 +650,21 @@ async fn collection(
                 Ok(f) => f,
                 Err(e) => return error(e),
             };
+            if let Some(r) = node_forbids(
+                &store,
+                cert.as_deref(),
+                &crate::nodeauth::Req {
+                    kind: k,
+                    verb: crate::nodeauth::Verb::DeleteCollection,
+                    status: false,
+                    ns: ns.as_deref().unwrap_or(""),
+                    name: "",
+                    filter: Some(&filter),
+                    body: None,
+                },
+            ) {
+                return r;
+            }
             let grace = q
                 .grace_period_seconds
                 .or_else(|| grace_period("", &headers, &body));
@@ -911,6 +995,31 @@ async fn item_or_status(
     let ns = params.get("ns").map(String::as_str).unwrap_or("");
     let name = params.get("name").map(String::as_str).unwrap_or("");
     let kind = &KINDS[k];
+    {
+        use crate::nodeauth::Verb;
+        let verb = match method {
+            Method::GET => Verb::Get,
+            Method::PUT => Verb::Update,
+            Method::PATCH => Verb::Patch,
+            Method::DELETE => Verb::Delete,
+            _ => Verb::Get,
+        };
+        if let Some(r) = node_forbids(
+            &store,
+            cert.as_deref(),
+            &crate::nodeauth::Req {
+                kind: k,
+                verb,
+                status: status_only,
+                ns,
+                name,
+                filter: None,
+                body: None,
+            },
+        ) {
+            return r;
+        }
+    }
     match method {
         Method::GET => match store.get(k, ns, name) {
             Some(o) => respond(&headers, StatusCode::OK, k, &o),

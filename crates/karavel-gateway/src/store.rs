@@ -418,7 +418,7 @@ impl Filter {
 
     /// One exact term the indexes can serve: `spec.nodeName=X`,
     /// `metadata.name=X`, or a `key=value` label.
-    fn exact_field(&self, field: Field) -> Option<&str> {
+    pub(crate) fn exact_field(&self, field: Field) -> Option<&str> {
         self.fields.as_ref().and_then(|fs| {
             fs.0.iter()
                 .find(|r| r.field == field && !r.negate && !r.value.is_empty())
@@ -642,6 +642,8 @@ pub struct Stats {
     pub pods_running: AtomicU64,
     pub events_created: AtomicU64,
     pub unknown_routes: AtomicU64,
+    /// Node requests the node authorizer refused.
+    pub forbidden: AtomicU64,
     /// Requests that carried a bearer token.
     pub authed: AtomicU64,
     /// Distinct unhandled `METHOD /path`s, logged once each.

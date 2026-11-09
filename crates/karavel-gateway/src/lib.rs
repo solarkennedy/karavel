@@ -10,6 +10,7 @@ pub mod api;
 pub mod defaults;
 pub mod etcd;
 pub mod lifecycle;
+pub mod nodeauth;
 pub mod proto;
 pub mod proxy;
 pub mod sched;

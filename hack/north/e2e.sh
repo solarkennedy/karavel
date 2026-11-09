@@ -58,6 +58,8 @@ echo "$BACKEND: $ready/$NODES nodes Ready; running e2e with filter: $FILTER"
 # The framework reads the kubeconfig's certificate paths against its own
 # working directory, so give it absolute ones.
 sed "s#: \(ca.pem\|client-[a-z-]*.pem\)#: $PWD/$RUN/apiserver/\1#" "$RUN/apiserver/kubeconfig-admin" > "$RUN/apiserver/kubeconfig-e2e"
+# The suite shells out to kubectl (sig-cli, and a few others).
+export PATH="$PWD/target/tools:$PATH"
 t0=$(date +%s)
 "$E2E/ginkgo" --procs="$E2E_PROCS" --no-color --timeout="$TIMEOUT" --label-filter="$FILTER" \
   --junit-report="$RUN/report/junit.xml" --output-dir="$RUN/report" --poll-progress-after=0 \

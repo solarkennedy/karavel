@@ -103,6 +103,13 @@ segs=$(echo "$tok" | tr -cd '.' | wc -c)
 denied=$($GN create token default -n default --bound-object-kind Pod --bound-object-name probe-1 --bound-object-uid "$other" 2>&1 | grep -c -i forbidden || true)
 echo "$(since) TokenRequest as system:node:kwok-node-0 through the gateway: own pod -> JWT with $((segs + 1)) segments; another node's pod -> forbidden=$denied (Node authorizer)"
 [ "$segs" -eq 2 ] && [ "$denied" -eq 1 ] || { echo "$tok" | head -3; exit 1; }
+# The gateway's own node authorizer on the paths it serves itself.
+own=$($GN get pods -n default --field-selector spec.nodeName=kwok-node-0 --no-headers 2>/dev/null | wc -l)
+bare=$($GN get pods -n default 2>&1 | grep -c -i forbidden || true)
+other_node=$($GN patch node kwok-node-1 -p '{"metadata":{"labels":{"x":"y"}}}' 2>&1 | grep -c -i forbidden || true)
+own_node=$($GN patch node kwok-node-0 -p '{"metadata":{"labels":{"x":"y"}}}' 2>&1 | grep -c "patched" || true)
+echo "$(since) node authorizer at the gateway: own pods listed $own; bare pod list forbidden=$bare; patch other node forbidden=$other_node; patch own node ok=$own_node"
+[ "$own" -ge 1 ] && [ "$bare" -eq 1 ] && [ "$other_node" -eq 1 ] && [ "$own_node" -eq 1 ] || exit 1
 $K delete pod -n default probe-0 probe-1 --wait=false > /dev/null
 
 $K scale deployment web -n default --replicas=5 > /dev/null
