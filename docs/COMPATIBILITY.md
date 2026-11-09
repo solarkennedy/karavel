@@ -91,14 +91,36 @@ stock kubelet v1.37.1 with the following known holes (`phase0/kubelet`,
   NoSchedule/NoExecute taints, pods are evicted (graceful delete) when
   their NoExecute toleration runs out (`defaults::pod` adds the
   DefaultTolerationSeconds 300 s tolerations), and the taints are removed
-  once the node renews and reports `Ready=True` again. Not done: the
+  once the node renews and reports `Ready=True` again. The
+  `node.kubernetes.io/not-ready` taints follow the node's own `Ready`
+  report from a node watch (2026-11-08: `True` removes them, which is
+  what lets a Node the apiserver's TaintNodesByCondition plugin tainted
+  at creation schedule anything; `False` adds them). Not done: the
   eviction rate limit (`--node-eviction-rate`), the zone-wide
-  partial-disruption and large-cluster modes, the `not-ready` taint on
-  `Ready=False`, setting the pressure conditions to Unknown, and the pod
-  GC that force-deletes pods on nodes that never come back. The sweep
+  partial-disruption and large-cluster modes, setting the pressure
+  conditions to Unknown, and the pod GC that force-deletes pods on nodes
+  that never come back. The sweep
   walks the Lease map under its lock every 5 s; at 1M nodes that is a few
   milliseconds of stalled renewals per sweep, the timer wheel of §4 is
   the fix if it shows.
+- **The north door's seam** (`karavel-gateway::etcd`, 2026-11-08: the
+  stock kube-apiserver over the etcd v3 API served from the store;
+  `phase1/north-door`) departs from etcd in ways the apiserver's watch
+  cache does not notice and a bare etcd client would: a list at an older
+  revision (`WithRev`, continued pages) is served at the current one;
+  the previous value on an update event is the current value (read by
+  the apiserver only for deletes and for watches with a filter it could
+  not push down, which the watch cache never opens: `--watch-cache=false`
+  is unsupported); a delete's previous value is the metadata the store
+  kept when the arena slot is already recycled, or for opaque kinds the
+  last value the seam remembered, for a minute; `version` is 1 or 2 and
+  `create_revision` is exact only for creates; etcd lease TTLs (Events)
+  are a sweep in the seam's memory, not persisted; every kind the gateway
+  does not serve is one opaque kind keyed by the etcd key, listed by a
+  scan with a prefix filter (control-plane objects, not a tenant's
+  million custom resources). Objects created through the north door keep
+  the uid and creationTimestamp the apiserver gave them; the store sets
+  them only when absent.
 - CSR bootstrap, `TokenReview`, `SubjectAccessReview`: not served and not
   yet proxied; the node authorizer is not enforced.
 - ServiceAccount token requests return a placeholder token.

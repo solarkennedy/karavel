@@ -224,6 +224,13 @@ Replication, when it is built, goes over TCP first behind the `Transport`
 trait; `crates/karavel-rdma` is an empty placeholder. The monolith half
 of the thesis is what the numbers above are about.
 
+## Afterwards
+
+Phase 1 started the same day the climb was closed: the north door is the
+stock kube-apiserver over an etcd-shaped seam in the gateway, and the
+controller manager's pods schedule and run through Karavel
+(`phase1/north-door-2026-11-08.md`).
+
 ## Reproducing
 
 - Laptop or any Linux box: `cargo build --release -p karavel-bench`

@@ -110,6 +110,16 @@ Built on `k8s.io/apiserver`'s generic registry with a custom
 `storage.Interface` implementation pointed at the arena — the same seam kine
 uses to redirect etcd to SQL.
 
+2026-11-08, as built (`phase1/north-door`): the north door is the **stock
+`kube-apiserver` binary**, and the seam is one level down from the plan: the
+gateway serves the etcd v3 API on a unix socket from its store
+(`karavel-gateway::etcd`), the seam kine actually sits at. No Go is written;
+`kubectl` and an unmodified `kube-controller-manager` ran on the first day.
+The paragraphs below describe the planned custom storage layer; what they say
+about scale and the client relationship still holds, with the apiserver's own
+watch cache in place of "disabled" (it is the apiserver's copy of the world
+for the hundreds of north clients, and it is off the scale path).
+
 This buys the expensive semantic surface wholesale: server-side apply, strategic
 merge patch, multi-version conversion and defaulting, admission, field
 selectors, OpenAPI discovery. Reimplementing server-side apply alone would be a
@@ -1161,7 +1171,14 @@ architecture survives either result because RDMA is confined behind one trait.
 in-core scheduler, Go north door, `kubectl` works, and **upstream
 `kube-controller-manager` running unmodified as a Tier A client** — which is the
 phase's real compatibility test. **Deliberately no HA.** Do not write a Raft
-until one node is correct.
+until one node is correct. 2026-11-08: started and the compatibility test
+passes at small scale (`phase1/north-door`): the stock apiserver over the
+gateway's etcd-shaped seam, the controller manager's Deployment, ReplicaSet
+and garbage collector controllers driving pods that Karavel schedules and
+kwok runs, durable across a restart. What remains of the phase is breadth
+(the north-door calls the gateway still answers with placeholders proxied
+to the apiserver, the seam's open items) and the e2e conformance question
+of §12.
 
 **Phase 1b — the Karavel SDK.** Arena read mapping plus a batched write ring for
 Go, and one controller ported to Tier B (ReplicaSet, since it is the pod

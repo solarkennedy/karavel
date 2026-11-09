@@ -68,7 +68,7 @@ Karavel keeps the API and replaces the engine:
 | Component | Language | Role |
 |---|---|---|
 | `karavel-core` | Rust | Log, arena, index, scheduler, lifecycle, transport |
-| `karavel-api` | Go | Kubernetes north door on `k8s.io/apiserver` |
+| north door | stock | Unmodified `kube-apiserver` over the gateway's etcd-shaped seam (`karavel-gateway::etcd`, a unix socket); `kube-controller-manager` unmodified against it |
 | `karavel-gateway` | Rust | South door: the kubelet-facing Kubernetes API subset, served from the arena; proxies the rest |
 | nodes | stock | Unmodified `kubelet` and `kwok`; no Karavel agent |
 
@@ -83,7 +83,7 @@ crates/karavel-core        the engine: log, arena, indexes, scheduler, liveness
 crates/karavel-gateway     the south door: kubelet-facing API subset
 crates/karavel-rdma        UCP wrapper behind the Transport trait (Phase 2)
 crates/karavel-bench       scheduler_perf, k8s-1M and Phase 0 harness
-api/                       the north door, Go, on k8s.io/apiserver (Phase 1)
+hack/north/                the north door: stock kube-apiserver and controller manager over the gateway (Phase 1)
 docs/                      architecture and reviews
 research/                  cloud RDMA survey, RPC landscape, kwok and scheduler_perf references
 ```
@@ -137,6 +137,17 @@ on the same box and fleet bound 156 pods/s with etcd fsync off and did
 not register 50k nodes with it on. The soak runs against a remote kwok
 fleet too (`karavel-bench soak --external`, `stage.sh soak`). No
 replication yet.
+
+**Phase 1 started 2026-11-08: the north door exists.** The gateway serves
+the etcd v3 API on a unix socket from its store, and the **stock
+`kube-apiserver`** runs on it (`--etcd-servers=unix://etcd.sock`), with
+the stock `kube-controller-manager` behind it: `kubectl` creates nodes
+and a Deployment, the controller manager makes the ReplicaSet and pods,
+Karavel's scheduler binds them, kwok reports them Running, half a second
+after the Deployment is applied; scale-down and delete go back through
+the garbage collector; everything survives a restart from the durable
+log (`hack/north/smoke.sh`, [`docs/phase1/`](docs/phase1/)). No Go was
+written: the apiserver is the north door, the seam is the one k3s uses.
 
 - [`docs/RESULTS.md`](docs/RESULTS.md) — the closing write-up: the pass
   table scored at 100k nodes, the stock comparison, what the 1M run
