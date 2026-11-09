@@ -5,6 +5,14 @@ A Kubernetes-compatible control plane over a monolithic, RDMA-native engine.
 > The monolith is where the speed comes from. RDMA is what makes the monolith's
 > high availability nearly free.
 
+**Status 2026-11-08: Phase 0 is closed** at 100,000 nodes; the 1M run is
+blocked on cloud quota. [`docs/RESULTS.md`](docs/RESULTS.md) is the
+closing write-up and scores the pass table. The second sentence of the
+thesis did not survive it: under etcd's durability guarantee a quorum
+commit waits on fsync, so RDMA replication would cut about 1 ms from a
+2 ms commit and nothing on the k8s-1M path. Replication, when built, goes
+over TCP first (`research/Karavel sidecar architecture plan.md`).
+
 ## Goal: the k8s-1M problem
 
 Karavel exists to solve the problem posed by
@@ -84,7 +92,8 @@ Toolchain is pinned in `rust-toolchain.toml`; `protoc` must be on `PATH`.
 
 ## Status
 
-**Phase 0 in progress.** The scheduler exists and runs upstream
+**Phase 0 closed 2026-11-08; the climb reached 100k nodes**
+(`docs/RESULTS.md`). The scheduler exists and runs upstream
 `scheduler_perf` workloads from upstream's own files
 (`cargo run --release -p karavel-bench -- perf --labels performance`). A
 first cut of `karavel-gateway` serves stock kwok v0.8.0 unchanged over
@@ -121,8 +130,17 @@ per watcher, the two watcher-count costs found while predicting the 1M run
 `hack/stock/control-plane.sh` runs the pinned stock control plane and
 `hack/stock/driver` (client-go) drives the k8s-1M shape against either
 it or the gateway, measuring from the outside; `hack/cloud/README.md` is
-the runbook for the server-box run. No replication yet.
+the runbook for the server-box run, which went to 100k nodes on a 32-vCPU
+core: nodes and Leases pass, 15.6–16.4k pods/s against the 17k bar, with
+the cause found and fixed but not measured there since; stock Kubernetes
+on the same box and fleet bound 156 pods/s with etcd fsync off and did
+not register 50k nodes with it on. The soak runs against a remote kwok
+fleet too (`karavel-bench soak --external`, `stage.sh soak`). No
+replication yet.
 
+- [`docs/RESULTS.md`](docs/RESULTS.md) — the closing write-up: the pass
+  table scored at 100k nodes, the stock comparison, what the 1M run
+  still needs
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the design, its open
   questions, and the alternatives that were rejected and why
 - [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) — what Karavel leaves
@@ -132,6 +150,6 @@ the runbook for the server-box run. No replication yet.
 
 Benchmarks, at three layers: upstream `scheduler_perf` workloads verbatim for
 the scheduler, SIG Scalability's ClusterLoader2 and its SLOs for the control
-plane, and the k8s-1M run itself. Next step is Phase 0: the scheduler against
-`scheduler_perf` at 1M nodes, the state machine and heartbeat path at k8s-1M
-rates, then the RDMA delta.
+plane, and the k8s-1M run itself. Next step is the 1M stage itself, when
+the quota allows (`docs/RESULTS.md` lists what it still needs), then
+Phase 1 (`docs/ARCHITECTURE.md` §11).

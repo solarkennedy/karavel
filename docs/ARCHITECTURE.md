@@ -1,7 +1,9 @@
 # Karavel Architecture
 
 Status: **design draft**, 2026-10-21, revised the same day against the k8s-1M
-goal (`docs/REVIEW-2026-10-21-k8s-1m.md`). Nothing implemented.
+goal (`docs/REVIEW-2026-10-21-k8s-1m.md`). Phase 0 (§11) was built and
+measured through 2026-11-08 and is closed; `RESULTS.md` scores it against
+§6's pass table. Dated notes in the text mark what measurement changed.
 
 ## 1. Thesis
 
@@ -33,6 +35,12 @@ soft state, watches as log cursors, and above all the in-process scheduler.
 
 **This thesis is a hypothesis, not a conclusion.** Phase 0 exists to measure it
 before the rest is built. See §11.
+
+2026-11-08: the monolith half held up (`RESULTS.md`). The RDMA half did not
+survive §4's durability decision: with fsync on the commit path, RDMA takes a
+~2 ms quorum commit to ~1 ms and nothing on the k8s-1M path changes, so
+replication is TCP first and RDMA is an experiment behind the trait, not the
+HA story (`research/Karavel sidecar architecture plan.md`).
 
 ## 2. Non-goals
 
@@ -689,6 +697,14 @@ NAS. The kwok fleet is the cost item, not the control plane: 0.6–1.6 ms
 of kwok CPU per request puts 100k renewals/s plus pod status at 150–300
 kwok cores, the 7 × 32 k8s-1M used.
 
+2026-11-08, measured on the cloud up to 100k nodes (`RESULTS.md`): nodes
+and Leases pass at every size run; 18.1k pods/s at 50k and 15.6–16.4k at
+100k against the 17k bar, the 100k shortfall traced to the gateway's
+dynamic conversion path and fixed after the last fleet; control plane 2.8
+cores at 100k; kwok 9.4 cores per 100k nodes, so ~95 at 1M. The 1M stage
+was not run (quota); the scheduler's thread count at 1M is the next
+thing it would show (`RESULTS.md`, "What the 1M run would still need").
+
 ## 6a. Built-in controllers
 
 **Something has to feed pods to the scheduler.** An engine that binds 100k
@@ -1099,7 +1115,9 @@ this order:
    per request so a Rust lease flooder stands in for scale; gateway cost is
    ~30 µs per renewal at 2 GHz, 117k renewals/s on 3.5 cores (`docs/phase0`).
 4. **The replication hop** over TCP vs. SoftRoCE vs. real hardware. Measures
-   the *RDMA* delta. Can slip without affecting the goal.
+   the *RDMA* delta. Can slip without affecting the goal. Not run: §1's
+   2026-11-08 note says why the delta is bounded by fsync, and
+   `research/Karavel sidecar architecture plan.md` works it through.
 5. **Determinism across replicas** (added 2026-10-24). Everything above is
    one process on one box, and the whole replication story rests on
    `apply()` being a pure function of the log (§4). That is cheap to test
@@ -1150,8 +1168,8 @@ Go, and one controller ported to Tier B (ReplicaSet, since it is the pod
 production path) measured against its Tier A baseline. This is the phase that
 proves the migration path exists before the project depends on it.
 
-**Phase 2 — replication.** openraft over the `Transport` trait, TCP backend,
-then UCX. Followers serve reads.
+**Phase 2 — replication.** openraft over the `Transport` trait, TCP backend;
+UCX only if a measurement asks for it (§1, 2026-11-08). Followers serve reads.
 
 **Phase 2b — the south door at scale.** `karavel-gateway` serving the full
 kubelet whitelist, stock kwok at 1M nodes against a replicated core. This is

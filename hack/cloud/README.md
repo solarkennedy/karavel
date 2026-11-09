@@ -8,7 +8,10 @@ back to nothing billing; `hack/cloud/stage.sh` (one stage, run on the
 core box) and `hack/cloud/kwok-fleet.sh` (the fleet) need only Linux
 hosts reachable by ssh, so they also run off GCP.
 
-Status 2026-10-25: **nothing here has run on GCP.** What has been checked:
+Status 2026-11-08: the lifecycle and every stage kind have run on GCP up
+to 100,000 nodes (the dated sections below; `docs/RESULTS.md` has the
+scored result); the 1M shape has not, for want of quota. What was checked
+before the first cloud session:
 
 - The pieces (external kwok mode, the fleet script, the plain release
   build) were tested with the laptop as the core box and the Synology as
@@ -182,6 +185,7 @@ the 7 hosts, and leaves `~/results/<stage>` on the core:
 | `run-gateway <n>` | `karavel-bench gateway --scheduler`, kubeconfigs for kwok-0..223 and admin | `stock-driver` on the core (client-go, protobuf, watches) |
 | `run-stock <n>` | `hack/stock/control-plane.sh`: etcd 3.6.16 (fsync, 8 GiB quota, `/data/etcd`), kube-apiserver, kube-scheduler, kube-controller-manager v1.37.1 | the same `stock-driver` |
 | `run-driver <n>` | `run-gateway` then `run-stock` | |
+| `run-soak <n>` | `karavel-bench soak --external`: nodes created in-process, pods churned at `SOAK_CHURN`/s with `SOAK_RESIDENT` resident, the gateway stopped, recovered from the log and restarted every `SOAK_RESTART_SECS` for `SOAK_SECS`, the soak's invariants (placement, stuck pods, replica rebuilt from the log, conflicts) checked every `SOAK_CHECK_SECS` | the soak's own pass/fail (its exit code and `pass` line); the fleet renewing across every restart is the k8s-1M restart row |
 
 Knobs are identical for every kind and recorded in each stage's
 `meta.txt`: `PROCS` 224, `GOMAXPROCS` 4, `LEASE_SECONDS` 40,
@@ -247,7 +251,7 @@ stock stage, `up` starts it again and `setup` remounts `/data`.
 | 1M pods Running at ≥ 17k pods/s | harness: `pods Running/s over run`, `pod create→Running` p50/p99; driver: the same rows, measured from outside |
 | placement | `karavel-bench soak`'s checks, or `kubectl` with the admin kubeconfig (`KEEP=1`) |
 | ≤ 192 control-plane cores | `gateway / kwok cores (window)` plus the scheduler threads; `karavel-bench peak cores` in the summary (whole process) |
-| core restart mid-run | `karavel-bench soak --external` (to do: the soak does not have the external mode yet) |
+| core restart mid-run | `run-soak <n>`: the soak's `pass` line and `checks / restarts`; added 2026-11-08, run on the laptop with a stand-in `ssh` only |
 
 Also read: the kwok fleet section (avg/peak kwok cores; a host whose
 process count dropped or that went UNREACHABLE spoils the stage), and
@@ -500,4 +504,12 @@ Checked against the docs but not by running:
 - Prices for the -lssd machine types.
 - Whether 512 GiB arena and 2 × (nodes + pods) index capacity are
   enough at 1M, and how the gateway's single applier and the kwok fleet
-  behave past 50k: that is what the climb is for.
+  behave past 100k: that is what the climb is for.
+- The `soak` stage kind against a remote fleet: on 2026-11-08
+  `karavel-bench soak --external` ran with kwok started locally by
+  `hack/stock/kwok-local.sh`, and `stage.sh soak 300` ran end to end on
+  the laptop with the stand-in `ssh` (fleet start, samplers, two
+  restarts, four checks, pass, `summary.md`); no kwok host was remote.
+- The two 2026-11-03 changes (`--create-threads`, one descriptor pool
+  per thread) under load on the core; the laptop check is in
+  `docs/RESULTS.md`.
