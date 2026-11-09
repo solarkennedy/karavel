@@ -1027,7 +1027,7 @@ impl Watch for Shim {
                         }
                         // Each watch task drains its events first, then
                         // notifies; a full channel means one is pending.
-                        for (_, (_, _, ptx)) in &watches {
+                        for (_, _, ptx) in watches.values() {
                             let _ = ptx.try_send(());
                         }
                     }
