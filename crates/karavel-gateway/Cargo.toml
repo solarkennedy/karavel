@@ -6,11 +6,12 @@ license.workspace = true
 
 [dependencies]
 karavel-k8s-proto = { workspace = true }
+tonic = { version = "0.13", default-features = false, features = ["codegen", "prost", "transport", "server", "router"] }
 futures-util = { version = "0.3", default-features = false }
 karavel-core = { workspace = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "query"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
-tokio-stream = "0.1"
+tokio-stream = { version = "0.1", features = ["net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 json-patch = "4"
@@ -27,3 +28,6 @@ prost-reflect = "0.16"
 prost = { workspace = true }
 base64 = "0.22"
 rustc-hash = "2"
+
+[build-dependencies]
+tonic-build = { version = "0.13", default-features = false, features = ["prost", "transport"] }

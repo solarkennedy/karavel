@@ -26,6 +26,10 @@ use std::time::Instant;
 pub const KIND_POD: u8 = 1;
 pub const KIND_NODE: u8 = 2;
 pub const KIND_OTHER: u8 = 3;
+/// Bytes the machine never decodes (the north door's catch-all: objects
+/// the gateway has no kind for, in whatever encoding the apiserver chose,
+/// JSON for custom resources); no labels, no node, no readiness.
+pub const KIND_OPAQUE: u8 = 4;
 
 fn derive(interner: &Interner, p: &partial::Partial<'_>, buf: &mut String) -> Derived {
     let mut labels = Vec::with_capacity(p.labels.len());
@@ -46,6 +50,7 @@ pub fn layout_of(kind: u8) -> Layout {
     match kind {
         KIND_POD => Layout::Pod,
         KIND_NODE => Layout::Node,
+        KIND_OPAQUE => Layout::Opaque,
         _ => Layout::Generic,
     }
 }

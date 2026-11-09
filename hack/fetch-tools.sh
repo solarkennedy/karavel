@@ -21,7 +21,8 @@ echo "$(curl -fsSL "https://dl.k8s.io/release/$K8S_VERSION/bin/linux/$ARCH/kubel
 fetch "https://github.com/kubernetes-sigs/kwok/releases/download/$KWOK_VERSION/kwok-linux-$ARCH" "$OUT/kwok" "$KWOK_VERSION"
 # The stock control plane for the comparison run (hack/stock).
 ETCD_VERSION="${ETCD_VERSION:-v3.6.16}"
-for b in kube-apiserver kube-scheduler kube-controller-manager; do
+# kubectl for the north door (hack/north).
+for b in kube-apiserver kube-scheduler kube-controller-manager kubectl; do
   fetch "https://dl.k8s.io/release/$K8S_VERSION/bin/linux/$ARCH/$b" "$OUT/$b" "$K8S_VERSION"
 done
 if [ ! -x "$OUT/etcd" ] || [ "$(cat "$OUT/etcd.version" 2>/dev/null)" != "$ETCD_VERSION" ]; then
@@ -33,4 +34,5 @@ fi
 "$OUT/kubelet" --version
 "$OUT/kwok" --version
 "$OUT/kube-apiserver" --version
+"$OUT/kubectl" version --client | head -1
 "$OUT/etcd" --version | head -1

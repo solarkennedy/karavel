@@ -74,10 +74,15 @@ pub enum Layout {
     Node,
     /// Anything with ObjectMeta at tag 1 and nothing else indexed.
     Generic,
+    /// Not decoded at all: an empty `Partial`, whatever the bytes are.
+    Opaque,
 }
 
 pub fn decode<'a>(layout: Layout, mut buf: &'a [u8]) -> Result<Partial<'a>, DecodeError> {
     let mut p = Partial::default();
+    if layout == Layout::Opaque {
+        return Ok(p);
+    }
     while !buf.is_empty() {
         let (tag, wt) = decode_key(&mut buf).map_err(|_| DecodeError("key"))?;
         match (tag, wt) {

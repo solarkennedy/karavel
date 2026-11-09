@@ -23,7 +23,8 @@ use karavel_core::state::machine::MachineStats;
 use karavel_core::state::partial::{self, Layout};
 use karavel_core::state::{
     ApplyError, ArenaOpts, Entry, Key, Log, LogHandle, LogOpts, LogStats, Machine, MachineOpts, Op,
-    Reader, Record, RecoveryReport, SnapshotReport, KIND_NODE, KIND_POD, OP_DELETE, OP_PUT,
+    Reader, Record, RecoveryReport, SnapshotReport, KIND_NODE, KIND_OPAQUE, KIND_POD, OP_DELETE,
+    OP_PUT,
 };
 use karavel_k8s_proto::k8s::io::api::core::v1 as core;
 use karavel_k8s_proto::k8s::io::apimachinery::pkg::apis::meta::v1 as meta;
@@ -60,6 +61,10 @@ pub const CSIDRIVER: usize = 10;
 pub const CSINODE: usize = 11;
 pub const PODCERTIFICATEREQUEST: usize = 12;
 pub const RESOURCESLICE: usize = 13;
+/// The north door's catch-all (`etcd.rs`): everything the apiserver
+/// stores that the gateway has no kind for, as opaque bytes keyed by the
+/// etcd key. Not served by the API (empty prefix), never decoded.
+pub const OPAQUE: usize = 14;
 
 pub const KINDS: &[KindInfo] = &[
     KindInfo {
@@ -160,6 +165,13 @@ pub const KINDS: &[KindInfo] = &[
         api_version: "resource.k8s.io/v1",
         kind: "ResourceSlice",
         plural: "resourceslices",
+        namespaced: false,
+    },
+    KindInfo {
+        prefix: "",
+        api_version: "karavel.internal/v1",
+        kind: "Opaque",
+        plural: "opaque",
         namespaced: false,
     },
 ];
@@ -286,9 +298,19 @@ impl Obj {
     /// envelope; `None` for JSON-only objects.
     pub fn proto(&self) -> Option<Bytes> {
         match &self.repr {
+            Repr::Proto(b) if self.kind == OPAQUE => Some(b.clone()),
             Repr::Proto(b) => Some(Bytes::from(proto::with_rv(b, self.rv))),
             Repr::Json => None,
         }
+    }
+
+    /// An object of the opaque kind: bytes as stored, name as keyed.
+    fn new_opaque(name: &str, rv: u64, bytes: Bytes) -> Arc<Obj> {
+        let meta = Meta {
+            name: name.to_string(),
+            ..Meta::default()
+        };
+        Obj::new_proto(OPAQUE, rv, meta, bytes, None)
     }
 }
 
@@ -420,6 +442,7 @@ pub fn kind_code(k: usize) -> u8 {
     match k {
         POD => KIND_POD,
         NODE => KIND_NODE,
+        OPAQUE => KIND_OPAQUE,
         _ => 16 + k as u8,
     }
 }
@@ -428,6 +451,7 @@ pub fn kind_index(code: u8) -> Option<usize> {
     match code {
         KIND_POD => Some(POD),
         KIND_NODE => Some(NODE),
+        KIND_OPAQUE => Some(OPAQUE),
         c if c >= 16 && ((c - 16) as usize) < KINDS.len() => Some((c - 16) as usize),
         _ => None,
     }
@@ -1048,6 +1072,9 @@ impl Store {
     /// is on the scale path.
     fn meta_from_proto(k: usize, bytes: &[u8]) -> Result<Meta, ApiError> {
         let kind = &KINDS[k];
+        if k == OPAQUE {
+            return Ok(Meta::default());
+        }
         if k == SERVICE || k == RESOURCESLICE {
             let v = proto::decode_object(kind.api_version, kind.kind, bytes)
                 .map_err(|e| ApiError::internal(format!("decode {}: {e}", kind.kind)))?;
@@ -1183,9 +1210,20 @@ impl Store {
         if k == POD {
             crate::defaults::pod(&mut v);
         }
-        let uid = self.uid.fetch_add(1, Relaxed);
-        v["metadata"]["uid"] = Value::String(format!("{}-4000-8000-{uid:012x}", self.uid_prefix));
-        v["metadata"]["creationTimestamp"] = Value::String(rfc3339_now());
+        // A uid or timestamp already set is the north door's (the
+        // apiserver generated them and checks the uid in preconditions).
+        if v["metadata"]["uid"].as_str().unwrap_or("").is_empty() {
+            let uid = self.uid.fetch_add(1, Relaxed);
+            v["metadata"]["uid"] =
+                Value::String(format!("{}-4000-8000-{uid:012x}", self.uid_prefix));
+        }
+        if v["metadata"]["creationTimestamp"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+        {
+            v["metadata"]["creationTimestamp"] = Value::String(rfc3339_now());
+        }
         Ok((Self::key(k, &ns, &name), v))
     }
 
@@ -1224,16 +1262,20 @@ impl Store {
         } else {
             md.namespace = None;
         }
-        let uid = self.uid.fetch_add(1, Relaxed);
-        md.uid = Some(format!("{}-4000-8000-{uid:012x}", self.uid_prefix));
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        md.creation_timestamp = Some(meta::Time {
-            seconds: Some(now),
-            nanos: Some(0),
-        });
+        if md.uid.as_deref().unwrap_or("").is_empty() {
+            let uid = self.uid.fetch_add(1, Relaxed);
+            md.uid = Some(format!("{}-4000-8000-{uid:012x}", self.uid_prefix));
+        }
+        if md.creation_timestamp.is_none() {
+            let now = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            md.creation_timestamp = Some(meta::Time {
+                seconds: Some(now),
+                nanos: Some(0),
+            });
+        }
         md.resource_version = None;
         Ok(())
     }
@@ -1862,7 +1904,7 @@ impl Store {
                     Some(o) => o,
                     None => {
                         let bytes = self.reader.arena.copy_checked(rec.offset, rec.seq)?;
-                        let o = Self::from_bytes(k, Bytes::from(bytes), rec.index).ok()?;
+                        let o = self.obj_from_record(k, rec, Bytes::from(bytes))?;
                         let mut c = self.decoded.lock().unwrap();
                         if c.len() >= 1 << 16 {
                             c.clear();
@@ -1880,7 +1922,7 @@ impl Store {
             OP_DELETE => {
                 let kind = &KINDS[k];
                 let obj = match self.reader.arena.copy_checked(rec.offset, rec.seq) {
-                    Some(b) => Self::from_bytes(k, Bytes::from(b), rec.index).ok()?,
+                    Some(b) => self.obj_from_record(k, rec, Bytes::from(b))?,
                     None => {
                         // Last state gone; the key alone is what a client
                         // needs to drop the object.
@@ -1907,6 +1949,16 @@ impl Store {
             }
             _ => None,
         }
+    }
+
+    /// The object a ring record's bytes describe; the opaque kind has no
+    /// decodable name, so it takes the record's.
+    fn obj_from_record(&self, k: usize, rec: &Record, bytes: Bytes) -> Option<Arc<Obj>> {
+        if k == OPAQUE {
+            let name = self.reader.interner.resolve(rec.name_id)?;
+            return Some(Obj::new_opaque(&name, rec.index, bytes));
+        }
+        Self::from_bytes(k, bytes, rec.index).ok()
     }
 
     // ---- Pod events routed to the node's holder -------------------
@@ -2627,6 +2679,240 @@ impl WatchRx {
     /// may overlap it, so its events are delivered as they come.
     pub fn ordered(&self) -> bool {
         !matches!(self, WatchRx::Queue(_))
+    }
+}
+
+// ---- The north door's seam (`etcd.rs`) --------------------------------
+//
+// Raw access for the etcd-shaped server: bytes in, bytes out, versions as
+// the applier assigns them, no JSON and no defaulting (the apiserver has
+// done both). Leases go through the soft-state path with a conversion.
+
+/// One object as the seam sees it.
+pub(crate) struct Raw {
+    pub ns: String,
+    pub name: String,
+    /// The stored message with the version merged in (`Obj::proto`), a
+    /// Lease encoded from its JSON, or the opaque kind's bytes verbatim.
+    pub bytes: Bytes,
+    pub rv: u64,
+}
+
+impl Store {
+    /// The soft version space Leases live in (`leases.rv`), which is not
+    /// the log's.
+    pub(crate) fn lease_rv(&self) -> u64 {
+        self.leases.rv.load(Relaxed)
+    }
+
+    /// The stored message, or for an object that only has JSON (Leases;
+    /// a Deleted event whose slot was recycled before the cursor read it,
+    /// which then carries the key alone) the JSON encoded: the apiserver
+    /// needs *an* object of the kind for every event, metadata will do
+    /// for a delete. The opaque kind cannot be encoded: `None`.
+    pub(crate) fn raw_of(obj: &Obj) -> Option<Bytes> {
+        if let Some(b) = obj.proto() {
+            return Some(b);
+        }
+        if obj.kind == OPAQUE {
+            return None;
+        }
+        let kind = &KINDS[obj.kind];
+        let v: Value = serde_json::from_slice(&obj.json()).ok()?;
+        proto::encode(kind.api_version, kind.kind, &v)
+            .ok()
+            .map(Bytes::from)
+    }
+
+    fn raw_item(obj: &Obj) -> Option<Raw> {
+        Some(Raw {
+            ns: obj.meta.namespace.clone(),
+            name: obj.meta.name.clone(),
+            bytes: Self::raw_of(obj)?,
+            rv: obj.rv,
+        })
+    }
+
+    pub(crate) fn raw_get(&self, k: usize, ns: &str, name: &str) -> Option<Raw> {
+        if k == OPAQUE {
+            let key = Self::key(k, ns, name);
+            let (bytes, rv) = {
+                let _g = self.reader.pin();
+                let e = self.reader.entry(&key)?;
+                (self.reader.copy(&e)?, e.rv)
+            };
+            return Some(Raw {
+                ns: String::new(),
+                name: name.to_string(),
+                bytes,
+                rv,
+            });
+        }
+        Self::raw_item(&*self.get(k, ns, name)?)
+    }
+
+    /// Every object of the kind (in `ns` if given) with the version the
+    /// list is consistent with. The opaque kind is keyed by name alone
+    /// (an etcd key suffix); `name_prefix` narrows it.
+    pub(crate) fn raw_list(
+        &self,
+        k: usize,
+        ns: Option<&str>,
+        name_prefix: &str,
+    ) -> (u64, Vec<Raw>) {
+        if k == OPAQUE {
+            let code = kind_code(k);
+            let _g = self.reader.pin();
+            let rv = self.reader.index();
+            let mut out = Vec::new();
+            self.reader.scan_entries(|ik, e| {
+                if ik.kind != code {
+                    return;
+                }
+                let Some(name) = self.reader.interner.resolve(ik.name) else {
+                    return;
+                };
+                if !name.starts_with(name_prefix) {
+                    return;
+                }
+                if let Some(b) = self.reader.copy(&e) {
+                    out.push(Raw {
+                        ns: String::new(),
+                        name: name.to_string(),
+                        bytes: b,
+                        rv: e.rv,
+                    });
+                }
+            });
+            return (rv, out);
+        }
+        let (rv, items) = self.list(k, ns, &Filter::default());
+        (rv, items.iter().filter_map(|o| Self::raw_item(o)).collect())
+    }
+
+    /// Put with the applier's version check: `None` unconditional,
+    /// `Some(0)` must not exist, `Some(rv)` must be at that version.
+    /// Returns the new version.
+    pub(crate) async fn raw_put(
+        &self,
+        k: usize,
+        ns: &str,
+        name: &str,
+        bytes: Bytes,
+        expected: Option<u64>,
+    ) -> Result<u64, ApplyError> {
+        if k == LEASE {
+            return self.raw_put_lease(ns, name, &bytes, expected).await;
+        }
+        let key = Self::key(k, ns, name);
+        let existed = match expected {
+            Some(e) => e != 0,
+            None => self.reader.rv(&key).is_some(),
+        };
+        let rv = self
+            .submit(Op::Put {
+                key,
+                expected_rv: expected,
+                bytes,
+            })
+            .await?;
+        if !existed {
+            self.counts[k].fetch_add(1, Relaxed);
+        }
+        Ok(rv)
+    }
+
+    fn lease_apply_err(&self, ns: &str, name: &str, e: ApiError) -> ApplyError {
+        let current = self.lease_get(ns, name).map(|o| o.rv).unwrap_or(0);
+        match e.reason {
+            "AlreadyExists" => ApplyError::AlreadyExists { current },
+            "Conflict" => ApplyError::Conflict { current },
+            "NotFound" => ApplyError::NotFound,
+            _ => ApplyError::Decode("lease"),
+        }
+    }
+
+    async fn raw_put_lease(
+        &self,
+        ns: &str,
+        name: &str,
+        bytes: &[u8],
+        expected: Option<u64>,
+    ) -> Result<u64, ApplyError> {
+        let mut v = proto::decode_object("coordination.k8s.io/v1", "Lease", bytes)
+            .map_err(|_| ApplyError::Decode("lease"))?;
+        v["metadata"]["name"] = Value::String(name.to_string());
+        v["metadata"]["namespace"] = Value::String(ns.to_string());
+        let r = match expected {
+            Some(0) => self.lease_create_as(ns, v, None).await,
+            e => {
+                v["metadata"]["resourceVersion"] = match e {
+                    Some(rv) => Value::String(rv.to_string()),
+                    None => Value::Null,
+                };
+                self.lease_update(ns, name, v, false, None)
+            }
+        };
+        r.map(|o| o.rv)
+            .map_err(|e| self.lease_apply_err(ns, name, e))
+    }
+
+    /// Delete with the version check; returns the deletion's version.
+    pub(crate) async fn raw_delete(
+        &self,
+        k: usize,
+        ns: &str,
+        name: &str,
+        expected: Option<u64>,
+    ) -> Result<u64, ApplyError> {
+        if k == LEASE {
+            if let Some(e) = expected {
+                let cur = self.lease_get(ns, name).ok_or(ApplyError::NotFound)?.rv;
+                if cur != e {
+                    return Err(ApplyError::Conflict { current: cur });
+                }
+            }
+            return self
+                .lease_delete(ns, name)
+                .await
+                .map(|o| o.rv)
+                .map_err(|e| self.lease_apply_err(ns, name, e));
+        }
+        let rv = self
+            .submit(Op::Delete {
+                key: Self::key(k, ns, name),
+                expected_rv: expected,
+            })
+            .await?;
+        self.counts[k].fetch_sub(1, Relaxed);
+        self.pending_ready
+            .lock()
+            .unwrap()
+            .remove(&Self::skey(k, ns, name));
+        Ok(rv)
+    }
+
+    /// Events of a kind after `after` (a version in the kind's space), no
+    /// replay at 0; `410 Gone` as an error if the history is gone.
+    pub(crate) fn raw_watch(
+        self: &Arc<Self>,
+        k: usize,
+        ns: Option<&str>,
+        after: u64,
+    ) -> Result<(Vec<Arc<Event>>, WatchRx), ApiError> {
+        let after = if after == 0 {
+            if k == LEASE {
+                self.lease_rv()
+            } else {
+                self.current_rv()
+            }
+        } else {
+            after
+        };
+        if k == LEASE {
+            return self.lease_watch(ns, &Filter::default(), after, None);
+        }
+        self.watch(k, ns, &Filter::default(), after)
     }
 }
 

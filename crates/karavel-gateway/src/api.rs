@@ -66,13 +66,21 @@ pub fn router(store: Arc<Store>) -> Router {
             "/api/v1/namespaces/{ns}/serviceaccounts/{name}/token",
             axum::routing::post(sa_token),
         );
-    let mut prefixes: Vec<&'static str> = KINDS.iter().map(|k| k.prefix).collect();
+    // The opaque kind (the north door's catch-all) has no prefix and no
+    // routes: it is not part of the API this server speaks.
+    let served = || {
+        KINDS
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| !k.prefix.is_empty())
+    };
+    let mut prefixes: Vec<&'static str> = served().map(|(_, k)| k.prefix).collect();
     prefixes.sort();
     prefixes.dedup();
     for p in prefixes {
         r = r.route(p, get(move || async move { group_resources(p) }));
     }
-    for (i, k) in KINDS.iter().enumerate() {
+    for (i, k) in served() {
         let p = k.prefix;
         let pl = k.plural;
         let sub = if k.namespaced {
@@ -356,7 +364,7 @@ fn group_version(prefix: &str) -> (String, String) {
 
 async fn api_groups() -> Response<Body> {
     let mut groups: Vec<Value> = Vec::new();
-    for k in KINDS {
+    for k in KINDS.iter().filter(|k| !k.prefix.is_empty()) {
         let (g, v) = group_version(k.prefix);
         if g.is_empty() || groups.iter().any(|x| x["name"] == g) {
             continue;

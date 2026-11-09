@@ -4,8 +4,8 @@
 //! prints request statistics until interrupted.
 
 use karavel_gateway::{
-    spawn_server, spawn_tls_server, DevCa, Lifecycle, LifecycleOpts, LiveOpts, LiveScheduler,
-    Store, StoreOpts, TlsConfig, NAMESPACE,
+    spawn_etcd, spawn_server, spawn_tls_server, DevCa, Lifecycle, LifecycleOpts, LiveOpts,
+    LiveScheduler, Store, StoreOpts, TlsConfig, NAMESPACE,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -46,6 +46,11 @@ pub struct GatewayArgs {
     pub scheduler: bool,
     #[arg(long, default_value_t = 2)]
     pub sched_threads: usize,
+    /// Serve the etcd v3 API on this unix socket from the same store, for
+    /// a stock kube-apiserver (`--etcd-servers=unix://<path>`): the north
+    /// door (hack/north/control-plane.sh).
+    #[arg(long)]
+    pub etcd_socket: Option<PathBuf>,
     #[command(flatten)]
     pub store: crate::StoreSize,
 }
@@ -97,6 +102,11 @@ pub fn run(a: GatewayArgs) {
     } else {
         spawn_server(addr, store.clone(), a.workers)
     };
+    let _etcd = a.etcd_socket.as_ref().map(|p| {
+        let h = spawn_etcd(p, store.clone(), 2);
+        println!("etcd API on unix://{}", p.display());
+        h
+    });
     for (i, cn) in a.client.iter().enumerate() {
         // Node identities (kwok processes, kubelets) get the node
         // organization, which scopes their Lease watches; anything else
@@ -146,6 +156,24 @@ pub fn run(a: GatewayArgs) {
         );
         for u in s.unknown.lock().unwrap().iter() {
             println!("  unhandled: {u}");
+        }
+        if let Some((sc, lc)) = &_controllers {
+            let (s, l) = (&sc.stats, &lc.stats);
+            println!(
+                "  scheduler: nodes={} pending={} scheduled={} unschedulable={} rejected={} dropped={} cycles={} | lifecycle: unknown={} evicted={} restored={} not_ready_removed={} not_ready_added={}",
+                s.nodes.load(Relaxed),
+                s.pending.load(Relaxed),
+                s.scheduled.load(Relaxed),
+                s.unschedulable.load(Relaxed),
+                s.rejected.load(Relaxed),
+                s.dropped.load(Relaxed),
+                s.cycles.load(Relaxed),
+                l.unknown_now.load(Relaxed),
+                l.evicted.load(Relaxed),
+                l.restored.load(Relaxed),
+                l.not_ready_removed.load(Relaxed),
+                l.not_ready_added.load(Relaxed),
+            );
         }
         if let Some(l) = crate::log_line(&store) {
             println!("  {l}");
