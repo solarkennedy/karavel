@@ -16,7 +16,10 @@ rm -rf "$RUN"; mkdir -p "$RUN"
 trap 'echo; echo "--- gateway log tail"; tail -5 "$RUN/logs/gateway.log"; echo "--- apiserver log: errors"; grep -c -E "^E[0-9]{4}" "$RUN/logs/kube-apiserver.log" || true; [ "${KEEP:-0}" = 1 ] || hack/north/control-plane.sh stop "$RUN"' EXIT
 
 t0=$(date +%s.%N)
-hack/north/control-plane.sh start "$RUN" "$PROCS"
+# One kubelet-shaped identity on the gateway, for the forwarded paths.
+EXTRA_CLIENTS=system:node:kwok-node-0 hack/north/control-plane.sh start "$RUN" "$PROCS"
+G="target/tools/kubectl --kubeconfig $PWD/$RUN/gateway/kubeconfig-$PROCS"   # admin, at the gateway
+GN="target/tools/kubectl --kubeconfig $PWD/$RUN/gateway/kubeconfig-$((PROCS + 1))"   # system:node:kwok-node-0
 since() { printf '%6.1fs' "$(echo "$(date +%s.%N) - $t0" | bc)"; }
 echo "$(since) control plane up"
 
@@ -79,6 +82,28 @@ $K get deployment web -n default --no-headers
 $K get replicasets -n default --no-headers | head -3
 echo "pods per node (top 3): $($K get pods -n default -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | sort | uniq -c | sort -rn | head -3 | awk '{printf "%s=%s ", $2, $1}')"
 [ "$running" -ge "$R" ] || { $K get pods -n default | head; exit 1; }
+
+# The gateway as the one endpoint a node needs: pods are served from the
+# store, Deployments and discovery are forwarded to the apiserver, and
+# the apiserver's Node authorizer sees the kubelet's own identity.
+gw_pods=$($G get pods -n default --no-headers 2>/dev/null | wc -l)
+gw_deploy=$($G get deployment web -n default -o jsonpath='{.status.readyReplicas}' 2>/dev/null)
+gw_groups=$($G api-resources --no-headers 2>/dev/null | wc -l)
+echo "$(since) via the gateway: $gw_pods pods (local), deployment web ready=$gw_deploy (forwarded), $gw_groups api-resources (forwarded discovery)"
+[ "$gw_pods" -ge "$R" ] && [ "$gw_deploy" = "$R" ] && [ "$gw_groups" -gt 40 ] || exit 1
+# Two pods pinned to known nodes, so the node identity's own pod and another node's pod are definite.
+for n in 0 1; do
+  $K run probe-$n -n default --image=busybox --overrides="{\"spec\":{\"nodeName\":\"kwok-node-$n\",\"tolerations\":[{\"operator\":\"Exists\"}]}}" > /dev/null
+done
+for _ in $(seq 1 60); do [ "$($K get pods -n default probe-0 probe-1 --no-headers 2>/dev/null | awk '$3=="Running"' | wc -l)" -eq 2 ] && break; sleep 0.5; done
+mine=$($K get pod -n default probe-0 -o jsonpath='{.metadata.uid}')
+other=$($K get pod -n default probe-1 -o jsonpath='{.metadata.uid}')
+tok=$($GN create token default -n default --bound-object-kind Pod --bound-object-name probe-0 --bound-object-uid "$mine" 2>&1 || true)
+segs=$(echo "$tok" | tr -cd '.' | wc -c)
+denied=$($GN create token default -n default --bound-object-kind Pod --bound-object-name probe-1 --bound-object-uid "$other" 2>&1 | grep -c -i forbidden || true)
+echo "$(since) TokenRequest as system:node:kwok-node-0 through the gateway: own pod -> JWT with $((segs + 1)) segments; another node's pod -> forbidden=$denied (Node authorizer)"
+[ "$segs" -eq 2 ] && [ "$denied" -eq 1 ] || { echo "$tok" | head -3; exit 1; }
+$K delete pod -n default probe-0 probe-1 --wait=false > /dev/null
 
 $K scale deployment web -n default --replicas=5 > /dev/null
 for _ in $(seq 1 120); do

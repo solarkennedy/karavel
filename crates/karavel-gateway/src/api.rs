@@ -30,6 +30,22 @@ pub struct CertPrincipal {
     pub name: Arc<str>,
     /// In the `system:nodes` organization: a kubelet or a kwok process.
     pub node: bool,
+    /// The certificate's organizations: the caller's groups.
+    pub groups: Arc<[String]>,
+}
+
+/// Router state: the store, and the north-door proxy when the gateway
+/// fronts a kube-apiserver.
+#[derive(Clone)]
+pub struct AppState {
+    pub store: Arc<Store>,
+    pub proxy: Option<Arc<crate::proxy::Proxy>>,
+}
+
+impl axum::extract::FromRef<AppState> for Arc<Store> {
+    fn from_ref(s: &AppState) -> Arc<Store> {
+        s.store.clone()
+    }
 }
 
 /// Bearer-token requests seen, for the harness (process-wide is fine).
@@ -54,18 +70,25 @@ pub struct ListQuery {
     grace_period_seconds: Option<i64>,
 }
 
-pub fn router(store: Arc<Store>) -> Router {
+pub fn router(store: Arc<Store>, proxy: Option<Arc<crate::proxy::Proxy>>) -> Router {
     let mut r = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(|| async { "ok" }))
-        .route("/livez", get(|| async { "ok" }))
-        .route("/version", get(version))
-        .route("/api", get(api_versions))
-        .route("/apis", get(api_groups))
-        .route(
-            "/api/v1/namespaces/{ns}/serviceaccounts/{name}/token",
-            axum::routing::post(sa_token),
-        );
+        .route("/livez", get(|| async { "ok" }));
+    // With a north door behind the gateway, discovery and everything the
+    // gateway does not serve come from the apiserver, which knows the
+    // whole API; alone, the gateway describes its own subset and answers
+    // a TokenRequest with a placeholder so projected tokens mount.
+    if proxy.is_none() {
+        r = r
+            .route("/version", get(version))
+            .route("/api", get(api_versions))
+            .route("/apis", get(api_groups))
+            .route(
+                "/api/v1/namespaces/{ns}/serviceaccounts/{name}/token",
+                axum::routing::post(sa_token),
+            );
+    }
     // The opaque kind (the north door's catch-all) has no prefix and no
     // routes: it is not part of the API this server speaks.
     let served = || {
@@ -77,8 +100,10 @@ pub fn router(store: Arc<Store>) -> Router {
     let mut prefixes: Vec<&'static str> = served().map(|(_, k)| k.prefix).collect();
     prefixes.sort();
     prefixes.dedup();
-    for p in prefixes {
-        r = r.route(p, get(move || async move { group_resources(p) }));
+    if proxy.is_none() {
+        for p in prefixes {
+            r = r.route(p, get(move || async move { group_resources(p) }));
+        }
     }
     for (i, k) in served() {
         let p = k.prefix;
@@ -100,7 +125,24 @@ pub fn router(store: Arc<Store>) -> Router {
         };
         r = r.merge(sub.layer(Extension(KindIdx(i))));
     }
-    r.fallback(unknown).with_state(store)
+    let r = if proxy.is_some() {
+        r.fallback(forward)
+    } else {
+        r.fallback(unknown)
+    };
+    r.with_state(AppState { store, proxy })
+}
+
+/// Everything the gateway does not serve goes to the apiserver as the
+/// caller (`proxy.rs`).
+async fn forward(
+    State(st): State<AppState>,
+    cert: Option<Extension<CertPrincipal>>,
+    req: axum::http::Request<Body>,
+) -> Response<Body> {
+    st.store.stats.requests.fetch_add(1, Relaxed);
+    let proxy = st.proxy.as_ref().expect("forward only routes with a proxy");
+    proxy.forward(req, cert.as_ref().map(|c| &c.0)).await
 }
 
 /// A running server. `stop` tears the runtime down at once, connections
@@ -165,7 +207,9 @@ pub fn spawn_server(addr: std::net::SocketAddr, store: Arc<Store>, workers: usiz
     std_listener.set_nonblocking(true).expect("nonblocking");
     ServerHandle::new("gateway", workers, async move {
         let listener = tokio::net::TcpListener::from_std(std_listener).expect("listener");
-        axum::serve(listener, router(store)).await.expect("serve");
+        axum::serve(listener, router(store, None))
+            .await
+            .expect("serve");
     })
 }
 

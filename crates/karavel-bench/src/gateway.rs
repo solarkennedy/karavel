@@ -4,8 +4,8 @@
 //! prints request statistics until interrupted.
 
 use karavel_gateway::{
-    spawn_etcd, spawn_server, spawn_tls_server, DevCa, Lifecycle, LifecycleOpts, LiveOpts,
-    LiveScheduler, Store, StoreOpts, TlsConfig, NAMESPACE,
+    spawn_etcd, spawn_server, spawn_tls_server_with, DevCa, Lifecycle, LifecycleOpts, LiveOpts,
+    LiveScheduler, Proxy, ProxyConfig, Store, StoreOpts, TlsConfig, NAMESPACE,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -51,6 +51,19 @@ pub struct GatewayArgs {
     /// door (hack/north/control-plane.sh).
     #[arg(long)]
     pub etcd_socket: Option<PathBuf>,
+    /// Front a kube-apiserver at this URL: what the gateway does not serve
+    /// is forwarded there as the caller, with the gateway's front-proxy
+    /// client certificate (--apiserver-cert/--apiserver-key, trusted by
+    /// the apiserver's --requestheader-client-ca-file) and the apiserver's
+    /// CA (--apiserver-ca) to verify it.
+    #[arg(long)]
+    pub apiserver: Option<String>,
+    #[arg(long)]
+    pub apiserver_ca: Option<PathBuf>,
+    #[arg(long)]
+    pub apiserver_cert: Option<PathBuf>,
+    #[arg(long)]
+    pub apiserver_key: Option<PathBuf>,
     #[command(flatten)]
     pub store: crate::StoreSize,
 }
@@ -87,9 +100,24 @@ pub fn run(a: GatewayArgs) {
     });
     let ca = DevCa::load_or_create(&dir);
     let scheme = if a.tls { "https" } else { "http" };
+    let proxy = a.apiserver.as_ref().map(|url| {
+        let read = |p: &Option<PathBuf>, what: &str| {
+            std::fs::read(
+                p.as_ref()
+                    .unwrap_or_else(|| panic!("--apiserver needs --{what}")),
+            )
+            .unwrap_or_else(|e| panic!("--{what}: {e}"))
+        };
+        Arc::new(Proxy::new(&ProxyConfig {
+            url: url.clone(),
+            ca_pem: read(&a.apiserver_ca, "apiserver-ca"),
+            cert_pem: read(&a.apiserver_cert, "apiserver-cert"),
+            key_pem: read(&a.apiserver_key, "apiserver-key"),
+        }))
+    });
     let _server = if a.tls {
         let (cert_pem, key_pem) = ca.server(advertise);
-        spawn_tls_server(
+        spawn_tls_server_with(
             addr,
             store.clone(),
             a.workers,
@@ -98,6 +126,7 @@ pub fn run(a: GatewayArgs) {
                 key_pem,
                 client_ca_pem: Some(ca.ca_pem()),
             },
+            proxy.clone(),
         )
     } else {
         spawn_server(addr, store.clone(), a.workers)
@@ -107,6 +136,9 @@ pub fn run(a: GatewayArgs) {
         println!("etcd API on unix://{}", p.display());
         h
     });
+    if let Some(url) = &a.apiserver {
+        println!("north door at {url}: unserved routes forwarded as the caller");
+    }
     for (i, cn) in a.client.iter().enumerate() {
         // Node identities (kwok processes, kubelets) get the node
         // organization, which scopes their Lease watches; anything else
@@ -139,7 +171,7 @@ pub fn run(a: GatewayArgs) {
         std::thread::sleep(Duration::from_secs(a.stats_secs));
         let s = &store.stats;
         println!(
-            "requests={} lists={} watches={} watch_events={} lease_writes={} node_status_patches={} pod_status_patches={} events={} conflicts={} protobuf_bodies={} protobuf_responses={} identities={} unknown_routes={}",
+            "requests={} lists={} watches={} watch_events={} lease_writes={} node_status_patches={} pod_status_patches={} events={} conflicts={} protobuf_bodies={} protobuf_responses={} identities={} unknown_routes={} proxied={} proxy_errors={}",
             s.requests.load(Relaxed),
             s.lists.load(Relaxed),
             s.watches.load(Relaxed),
@@ -153,6 +185,8 @@ pub fn run(a: GatewayArgs) {
             karavel_gateway::api::PROTOBUF_RESPONSES.load(Relaxed),
             karavel_gateway::api::AUTHED.load(Relaxed),
             s.unknown_routes.load(Relaxed),
+            karavel_gateway::proxy::PROXIED.load(Relaxed),
+            karavel_gateway::proxy::PROXY_ERRORS.load(Relaxed),
         );
         for u in s.unknown.lock().unwrap().iter() {
             println!("  unhandled: {u}");

@@ -8,14 +8,18 @@
 # scheduler and node lifecycle controller. No etcd, no kube-scheduler.
 #
 # Ports: the gateway (nodes) on 6443, the apiserver (kubectl, controllers)
-# on 6444; each has its own dev CA.
+# on 6444; each has its own dev CA. What the gateway does not serve it
+# forwards to the apiserver as the caller (front-proxy request headers),
+# so a node needs only the gateway. The apiserver runs its stock admission
+# set plus NodeRestriction, with Node,RBAC authorization.
 #
 # Usage: hack/north/control-plane.sh start <run-dir> [kwok-procs]
 #        hack/north/control-plane.sh stop <run-dir>
 #        hack/north/control-plane.sh status <run-dir>
 # Env: TOOLS (target/tools), KARAVEL_BENCH (target/release/karavel-bench),
 # DATA (unset: in-memory store; a directory: durable log there),
-# CONTROLLERS (the kube-controller-manager set; default below), WORKERS (4).
+# CONTROLLERS (the kube-controller-manager set; default below), WORKERS (4),
+# EXTRA_CLIENTS (more gateway identities, comma separated).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 unset GOMAXPROCS
@@ -42,26 +46,38 @@ start)
   RUN=$1; PROCS=${2:-0}
   kill_stale
   for _ in $(seq 1 20); do ss -ltn 2>/dev/null | grep -q -E ':(6443|6444) ' || break; sleep 0.5; done
-  mkdir -p "$RUN/logs" "$RUN/apiserver"
+  mkdir -p "$RUN/logs" "$RUN/apiserver" "$RUN/front-proxy"
   RUN=$(cd "$RUN" && pwd)
+  # Gateway client identities: kwok-0..N-1 (kubeconfig-<g>), admin
+  # (kubeconfig-<N>), then EXTRA_CLIENTS (kubeconfig-<N+1>...), e.g.
+  # system:node:<name> for a kubelet-shaped caller.
   CLIENTS=admin
   [ "$PROCS" -gt 0 ] && CLIENTS=$(seq -s, -f 'kwok-%g' 0 $((PROCS - 1))),admin
+  [ -n "${EXTRA_CLIENTS:-}" ] && CLIENTS="$CLIENTS,$EXTRA_CLIENTS"
 
-  # 1. The gateway, with the etcd seam on $RUN/etcd.sock.
+  # 1. The apiserver's own CA, serving cert, admin and controller-manager
+  # identities; and the front-proxy CA with the gateway's client identity,
+  # which the apiserver trusts to assert X-Remote-User/-Group.
+  "$KB" certs --dir "$RUN/apiserver" --advertise "127.0.0.1:6444" \
+    --client "admin@system:masters,system:kube-controller-manager@system:kube-controller-manager" > /dev/null
+  "$KB" certs --dir "$RUN/front-proxy" --advertise "127.0.0.1:6444" \
+    --client "front-proxy-client@karavel" > /dev/null
+  [ -f "$RUN/apiserver/sa.key" ] || openssl genrsa -out "$RUN/apiserver/sa.key" 2048 2>/dev/null
+  openssl rsa -in "$RUN/apiserver/sa.key" -pubout -out "$RUN/apiserver/sa.pub" 2>/dev/null
+
+  # 2. The gateway, with the etcd seam on $RUN/etcd.sock and everything it
+  # does not serve forwarded to the apiserver as the caller.
   nohup "$KB" gateway --scheduler --tls true --listen 0.0.0.0:6443 --advertise 127.0.0.1:6443 \
     --workers "$WORKERS" --client "$CLIENTS" --run-dir "$RUN/gateway" \
     --etcd-socket "$RUN/etcd.sock" ${DATA:+--data-dir "$DATA"} --stats-secs 30 \
+    --apiserver https://127.0.0.1:6444 --apiserver-ca "$RUN/apiserver/ca.pem" \
+    --apiserver-cert "$RUN/front-proxy/client-front-proxy-client.pem" \
+    --apiserver-key "$RUN/front-proxy/client-front-proxy-client-key.pem" \
     > "$RUN/logs/gateway.log" 2>&1 &
   echo $! > "$RUN/gateway.pid"
   for _ in $(seq 1 60); do grep -q '^gateway serving' "$RUN/logs/gateway.log" 2>/dev/null && break; sleep 0.5; done
   grep -q '^gateway serving' "$RUN/logs/gateway.log" || { echo "gateway did not start; see $RUN/logs/gateway.log" >&2; exit 1; }
   [ -S "$RUN/etcd.sock" ] || { echo "no etcd socket at $RUN/etcd.sock" >&2; exit 1; }
-
-  # 2. The apiserver's own CA, serving cert, admin and controller-manager identities.
-  "$KB" certs --dir "$RUN/apiserver" --advertise "127.0.0.1:6444" \
-    --client "admin@system:masters,system:kube-controller-manager@system:kube-controller-manager" > /dev/null
-  [ -f "$RUN/apiserver/sa.key" ] || openssl genrsa -out "$RUN/apiserver/sa.key" 2048 2>/dev/null
-  openssl rsa -in "$RUN/apiserver/sa.key" -pubout -out "$RUN/apiserver/sa.pub" 2>/dev/null
 
   # 3. Stock kube-apiserver. The socket path is relative and the working
   # directory is $RUN: the apiserver's preflight dials `unix://<host>` and
@@ -74,12 +90,14 @@ start)
     --bind-address=127.0.0.1 --secure-port=6444 --advertise-address="$IP" \
     --tls-cert-file="$RUN/apiserver/server.pem" --tls-private-key-file="$RUN/apiserver/server-key.pem" \
     --client-ca-file="$RUN/apiserver/ca.pem" \
-    --authorization-mode=AlwaysAllow \
+    --requestheader-client-ca-file="$RUN/front-proxy/ca.pem" --requestheader-allowed-names=front-proxy-client \
+    --requestheader-username-headers=X-Remote-User --requestheader-group-headers=X-Remote-Group \
+    --requestheader-extra-headers-prefix=X-Remote-Extra- \
+    --authorization-mode=Node,RBAC \
     --service-account-key-file="$RUN/apiserver/sa.pub" --service-account-signing-key-file="$RUN/apiserver/sa.key" \
     --service-account-issuer=https://kubernetes.default.svc \
     --service-cluster-ip-range=10.96.0.0/12 \
-    --enable-admission-plugins=NamespaceLifecycle,DefaultTolerationSeconds,TaintNodesByCondition,DefaultStorageClass \
-    --disable-admission-plugins=ServiceAccount \
+    --enable-admission-plugins=NodeRestriction \
     --enable-priority-and-fairness=false \
     --profiling=false \
     > "$RUN/logs/kube-apiserver.log" 2>&1 &
@@ -101,7 +119,7 @@ start)
     --controllers="$CONTROLLERS" \
     --service-account-private-key-file="$RUN/apiserver/sa.key" --root-ca-file="$RUN/apiserver/ca.pem" \
     --kube-api-qps=1000 --kube-api-burst=2000 \
-    --leader-elect=false --secure-port=0 --use-service-account-credentials=false \
+    --leader-elect=false --secure-port=0 --use-service-account-credentials=true \
     > "$RUN/logs/kube-controller-manager.log" 2>&1 &
   echo $! > "$RUN/kube-controller-manager.pid"
 

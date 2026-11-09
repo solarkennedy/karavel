@@ -71,6 +71,18 @@ pub fn is_node_cert(der: &[u8]) -> bool {
     node
 }
 
+/// The leaf certificate's organizations, which Kubernetes reads as the
+/// identity's groups.
+pub fn organizations(der: &[u8]) -> Vec<String> {
+    let Ok((_, cert)) = x509_parser::parse_x509_certificate(der) else {
+        return Vec::new();
+    };
+    cert.subject()
+        .iter_organization()
+        .filter_map(|o| o.as_str().ok().map(str::to_string))
+        .collect()
+}
+
 /// Common name of the leaf certificate, e.g. `system:node:kwok-node-0`.
 pub fn common_name(der: &[u8]) -> Option<String> {
     let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
@@ -83,9 +95,14 @@ pub fn common_name(der: &[u8]) -> Option<String> {
     cn
 }
 
-pub async fn serve_tls(listener: tokio::net::TcpListener, store: Arc<Store>, tls: &TlsConfig) {
+pub async fn serve_tls(
+    listener: tokio::net::TcpListener,
+    store: Arc<Store>,
+    tls: &TlsConfig,
+    proxy: Option<Arc<crate::proxy::Proxy>>,
+) {
     let acceptor = TlsAcceptor::from(server_config(tls));
-    let app = router(store);
+    let app = router(store, proxy);
     loop {
         let Ok((tcp, _)) = listener.accept().await else {
             continue;
@@ -107,6 +124,7 @@ pub async fn serve_tls(listener: tokio::net::TcpListener, store: Arc<Store>, tls
                     common_name(c.as_ref()).map(|cn| CertPrincipal {
                         name: Arc::from(cn),
                         node: is_node_cert(c.as_ref()),
+                        groups: Arc::from(organizations(c.as_ref())),
                     })
                 });
             let svc = hyper::service::service_fn(
@@ -132,13 +150,25 @@ pub fn spawn_tls_server(
     workers: usize,
     tls: TlsConfig,
 ) -> crate::api::ServerHandle {
+    spawn_tls_server_with(addr, store, workers, tls, None)
+}
+
+/// As `spawn_tls_server`, fronting a kube-apiserver: what the gateway
+/// does not serve is forwarded through `proxy` as the caller.
+pub fn spawn_tls_server_with(
+    addr: SocketAddr,
+    store: Arc<Store>,
+    workers: usize,
+    tls: TlsConfig,
+    proxy: Option<Arc<crate::proxy::Proxy>>,
+) -> crate::api::ServerHandle {
     // Bind here so a port in use fails the caller, not a thread.
     let std_listener =
         std::net::TcpListener::bind(addr).unwrap_or_else(|e| panic!("bind {addr}: {e}"));
     std_listener.set_nonblocking(true).expect("nonblocking");
     crate::api::ServerHandle::new("gateway-tls", workers, async move {
         let listener = tokio::net::TcpListener::from_std(std_listener).expect("listener");
-        serve_tls(listener, store, &tls).await;
+        serve_tls(listener, store, &tls, proxy).await;
     })
 }
 
