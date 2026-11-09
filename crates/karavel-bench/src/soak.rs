@@ -85,11 +85,19 @@ pub struct SoakArgs {
     pub client: Vec<String>,
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub fsync: bool,
-    /// Take a snapshot and drop the replayed frames once this many MiB of
-    /// frames have been written since the last one. Small values exercise
-    /// the snapshot path on every restart.
-    #[arg(long, default_value_t = 1024)]
-    pub snapshot_log_mib: u64,
+    /// Store sizing (`--capacity`, `--arena-gib`, `--snapshot-log-mib`);
+    /// a small `--snapshot-log-mib` exercises the snapshot path on every
+    /// restart.
+    #[command(flatten)]
+    pub store: crate::StoreSize,
+    /// Do not spawn kwok: the fleet runs elsewhere against the advertised
+    /// address with the kubeconfigs written to the run dir
+    /// (`hack/cloud/kwok-fleet.sh start <run-dir> <procs> <hosts>`, as for
+    /// `cluster --external`). The churn, the checks and the restarts are
+    /// unchanged; kwok CPU is not reported and `--kill-kwok-at-secs` is
+    /// unavailable.
+    #[arg(long, default_value_t = false)]
+    pub external: bool,
     /// Node lifecycle: seconds without a Lease renewal before a node is
     /// marked Unknown (upstream --node-monitor-grace-period, 50).
     #[arg(long, default_value_t = 50)]
@@ -125,8 +133,7 @@ fn start_gateway(
     let store = Arc::new(Store::with_opts(StoreOpts {
         data_dir: Some(a.data_dir.clone()),
         fsync: a.fsync,
-        snapshot_log_bytes: a.snapshot_log_mib << 20,
-        ..StoreOpts::default()
+        ..a.store.opts(a.nodes + a.resident)
     }));
     let mut o = LiveOpts::default();
     o.cfg.threads = a.sched_threads.max(1);
@@ -173,16 +180,24 @@ fn start_gateway(
     }
 }
 
-fn kubeconfig(run_dir: &Path, name: &str, advertise: &str, cert: &Path, key: &Path) -> PathBuf {
-    let dir = std::fs::canonicalize(run_dir).unwrap();
-    let path = run_dir.join(format!("kubeconfig-{name}"));
+/// `kubeconfig-<file>` in the run dir. Certificate paths are relative to
+/// the file (client-go resolves them against its directory), so the run
+/// dir can be shipped to the kwok hosts as `kwok-fleet.sh` does.
+fn kubeconfig(
+    run_dir: &Path,
+    file: &str,
+    name: &str,
+    advertise: &str,
+    cert: &Path,
+    key: &Path,
+) -> PathBuf {
+    let path = run_dir.join(format!("kubeconfig-{file}"));
     std::fs::write(
         &path,
         format!(
-            "apiVersion: v1\nkind: Config\ncurrent-context: karavel\nclusters:\n- name: karavel\n  cluster:\n    server: https://{advertise}\n    certificate-authority: {}\ncontexts:\n- name: karavel\n  context:\n    cluster: karavel\n    user: {name}\nusers:\n- name: {name}\n  user:\n    client-certificate: {}\n    client-key: {}\n",
-            dir.join("ca.pem").display(),
-            cert.display(),
-            key.display()
+            "apiVersion: v1\nkind: Config\ncurrent-context: karavel\nclusters:\n- name: karavel\n  cluster:\n    server: https://{advertise}\n    certificate-authority: ca.pem\ncontexts:\n- name: karavel\n  context:\n    cluster: karavel\n    user: {name}\nusers:\n- name: {name}\n  user:\n    client-certificate: {}\n    client-key: {}\n",
+            cert.file_name().unwrap().to_string_lossy(),
+            key.file_name().unwrap().to_string_lossy()
         ),
     )
     .unwrap();
@@ -514,8 +529,10 @@ pub fn run(a: SoakArgs) {
     // Client identities: kwok groups and whatever external kubelets.
     let mut idents: Vec<String> = (0..a.procs).map(|g| format!("kwok-{g}")).collect();
     idents.extend(a.client.iter().cloned());
+    // kubeconfig-<g> for kwok group g (the name `kwok-fleet.sh` and the
+    // cluster harness use), kubeconfig-<cn> for the other clients.
     let mut kubeconfigs = Vec::new();
-    for cn in &idents {
+    for (i, cn) in idents.iter().enumerate() {
         let file = cn.replace(':', "_");
         let (c, k) = ca.client(cn, "system:nodes");
         let cert = std::fs::canonicalize(&a.run_dir)
@@ -526,7 +543,8 @@ pub fn run(a: SoakArgs) {
             .join(format!("client-{file}-key.pem"));
         std::fs::write(&cert, c).unwrap();
         std::fs::write(&key, k).unwrap();
-        kubeconfigs.push(kubeconfig(&a.run_dir, &file, &a.advertise, &cert, &key));
+        let kc = if i < a.procs { i.to_string() } else { file };
+        kubeconfigs.push(kubeconfig(&a.run_dir, &kc, cn, &a.advertise, &cert, &key));
     }
 
     let soak_start = Instant::now();
@@ -550,12 +568,27 @@ pub fn run(a: SoakArgs) {
             }
         }
     }
-    let mut children: Vec<Child> = (0..a.procs)
-        .map(|g| spawn_kwok(&a, &stages, &kubeconfigs[g], g))
-        .collect();
+    let mut children: Vec<Child> = if a.external {
+        assert!(
+            a.kill_kwok_at_secs.is_none(),
+            "--kill-kwok-at-secs needs kwok spawned here, not --external"
+        );
+        println!(
+            "external kwok: start {} process(es) against https://{advertise} with {}/kubeconfig-<g>, e.g. hack/cloud/kwok-fleet.sh start {} {} <hosts>",
+            a.procs,
+            a.run_dir.display(),
+            a.run_dir.display(),
+            a.procs
+        );
+        Vec::new()
+    } else {
+        (0..a.procs)
+            .map(|g| spawn_kwok(&a, &stages, &kubeconfigs[g], g))
+            .collect()
+    };
     println!(
-        "soak: {} nodes, {} kwok procs, resident {} pods, churn {}/s, {}s, check every {}s, restart every {}s; serving {} (advertised {}); clients: {}",
-        a.nodes, a.procs, a.resident, a.churn_per_sec, a.duration_secs, a.check_every_secs,
+        "soak: {} nodes, {} kwok procs{}, resident {} pods, churn {}/s, {}s, check every {}s, restart every {}s; serving {} (advertised {}); clients: {}",
+        a.nodes, a.procs, if a.external { " (external)" } else { "" }, a.resident, a.churn_per_sec, a.duration_secs, a.check_every_secs,
         a.restart_every_secs, addr, advertise, idents.join(",")
     );
 
@@ -846,7 +879,11 @@ pub fn run(a: SoakArgs) {
     println!(
         "{:<34} {:>12}",
         "gateway / kwok CPU seconds",
-        format!("{:.0} / {:.0}", gw_cpu(), children_cpu(&children))
+        if a.external {
+            format!("{:.0} / n/a (external)", gw_cpu())
+        } else {
+            format!("{:.0} / {:.0}", gw_cpu(), children_cpu(&children))
+        }
     );
     println!(
         "{:<34} {:>12}",

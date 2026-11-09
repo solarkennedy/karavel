@@ -8,6 +8,7 @@
 # Usage: hack/cloud/stage.sh karavel <nodes> [name]  # cluster harness, --external (harness-measured)
 #        hack/cloud/stage.sh gateway <nodes> [name]  # karavel-bench gateway + stock-driver
 #        hack/cloud/stage.sh stock   <nodes> [name]  # stock control plane + stock-driver
+#        hack/cloud/stage.sh soak    <nodes> [name]  # soak harness, --external: churn, checks, restarts
 #        hack/cloud/stage.sh stop                    # stop whatever a stage left running
 #
 # Each stage starts from an empty data dir, runs the kwok fleet on every
@@ -28,7 +29,10 @@
 #   DRIVER_QPS (20000), SAMPLE_SECS (15), KWOK_CPU_SECS (30), KEEP (0: stop
 #   everything at the end; 1 leaves it running), plus kwok-fleet.sh's
 #   GOMAXPROCS (4) / LEASE_SECONDS (40) / KWOK_V / SSH_OPTS and
-#   control-plane.sh's KNOBS for the stock side.
+#   control-plane.sh's KNOBS for the stock side. The soak kind adds
+#   SOAK_SECS (3600), SOAK_RESIDENT (16 x nodes, capped at PODS),
+#   SOAK_CHURN (pods/s, 1000), SOAK_CHECK_SECS (120), SOAK_RESTART_SECS
+#   (900), SOAK_GRACE_SECS (50): the k8s-1M "core restart mid-run" row.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
@@ -54,6 +58,11 @@ DRIVER_QPS=${DRIVER_QPS:-20000}
 SAMPLE_SECS=${SAMPLE_SECS:-15}
 KWOK_CPU_SECS=${KWOK_CPU_SECS:-30}
 KEEP=${KEEP:-0}
+SOAK_SECS=${SOAK_SECS:-3600}
+SOAK_CHURN=${SOAK_CHURN:-1000}
+SOAK_CHECK_SECS=${SOAK_CHECK_SECS:-120}
+SOAK_RESTART_SECS=${SOAK_RESTART_SECS:-900}
+SOAK_GRACE_SECS=${SOAK_GRACE_SECS:-50}
 export LEASE_SECONDS=${LEASE_SECONDS:-40}
 export GOMAXPROCS=${GOMAXPROCS:-4}
 
@@ -71,12 +80,13 @@ stop_all() {
 
 case "${1:-}" in
 stop) stop_all; exit 0;;
-karavel|gateway|stock) ;;
+karavel|gateway|stock|soak) ;;
 *) sed -n '/^# Usage/,/^#$/p' "$0" >&2; exit 2;;
 esac
 
 KIND=$1; N=$2; NAME=${3:-$KIND-$N}
 PODS=${PODS:-$N}
+SOAK_RESIDENT=${SOAK_RESIDENT:-$(( 16 * N < PODS ? 16 * N : PODS ))}
 CAPACITY=${CAPACITY:-$(( 2 * (N + PODS) + 4096 ))}
 IP=${ADVERTISE_IP:-$(hostname -I | awk '{print $1}')}
 OUT=$RESULTS/$NAME
@@ -91,7 +101,7 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$OUT/stage.log"; }
 
 stop_all >/dev/null 2>&1 || true
-rm -rf "${DATA:?}/karavel" "${DATA:?}/etcd" "$ROOT/target/run-karavel" "$ROOT/target/run-gateway" "$ROOT/target/run-stock"
+rm -rf "${DATA:?}/karavel" "${DATA:?}/etcd" "$ROOT/target/run-karavel" "$ROOT/target/run-gateway" "$ROOT/target/run-stock" "$ROOT/target/run-soak"
 mkdir -p "$DATA"
 
 {
@@ -107,6 +117,7 @@ mkdir -p "$DATA"
   echo "workers: $WORKERS  sched-threads: $SCHED_THREADS  create-threads: $CREATE_THREADS  heartbeat: ${HEARTBEAT_SECS}s  timeout: ${TIMEOUT_SECS}s/phase  fsync: $FSYNC"
   echo "capacity: $CAPACITY  arena: ${ARENA_GIB}GiB  snapshot-log: ${SNAPSHOT_LOG_MIB}MiB"
   echo "driver: concurrency $DRIVER_CONCURRENCY  qps $DRIVER_QPS"
+  [ "$KIND" = soak ] && echo "soak: ${SOAK_SECS}s  resident $SOAK_RESIDENT  churn ${SOAK_CHURN}/s  check ${SOAK_CHECK_SECS}s  restart ${SOAK_RESTART_SECS}s  grace ${SOAK_GRACE_SECS}s"
   echo "data: $DATA ($(df -h --output=source,fstype,size "$DATA" | tail -1 | tr -s ' '))"
   echo "nofile: $(ulimit -n)"
 } > "$OUT/meta.txt"
@@ -192,6 +203,7 @@ trap finish EXIT
 # Watchdog for everything that could hang without a timeout of its own
 # (client-go creates against a wedged apiserver).
 WATCHDOG=$(( 2 * TIMEOUT_SECS + HEARTBEAT_SECS + 1800 ))
+[ "$KIND" = soak ] && WATCHDOG=$(( SOAK_SECS + TIMEOUT_SECS + 1800 ))
 
 fleet_start() {
   log "starting kwok fleet: $PROCS process(es) on ${#HOSTS[@]} host(s)"
@@ -246,6 +258,30 @@ karavel)
   kwok_cpu & PIDS+=($!)
   set +e; wait "$HPID"; rc=$?; set -e
   log "harness exited rc=$rc"
+  exit $rc
+  ;;
+soak)
+  # The soak's own pass/fail (placement, stuck pods, replica agreement,
+  # conflicts) is its exit code; the fleet keeps renewing across every
+  # restart, which is the k8s-1M row this stage is for.
+  RUN=$ROOT/target/run-soak
+  sampler "" & PIDS+=($!)
+  timeout -k 30 "$WATCHDOG" "$KB" soak --external \
+    --nodes "$N" --procs "$PROCS" --pods-per-node "$PODS_PER_NODE" \
+    --resident "$SOAK_RESIDENT" --churn-per-sec "$SOAK_CHURN" --duration-secs "$SOAK_SECS" \
+    --check-every-secs "$SOAK_CHECK_SECS" --restart-every-secs "$SOAK_RESTART_SECS" --grace-secs "$SOAK_GRACE_SECS" \
+    --listen 0.0.0.0:6443 --advertise "$IP:6443" --lease-seconds "$LEASE_SECONDS" \
+    --workers "$WORKERS" --sched-threads "$SCHED_THREADS" \
+    --data-dir "$DATA/karavel" --fsync "$FSYNC" \
+    --capacity "$CAPACITY" --arena-gib "$ARENA_GIB" --snapshot-log-mib "$SNAPSHOT_LOG_MIB" \
+    --run-dir "$RUN" > "$OUT/soak.log" 2>&1 &
+  HPID=$!
+  wait_file "$RUN/kubeconfig-$((PROCS - 1))" "$HPID" 300 || { log "soak did not write kubeconfigs"; wait "$HPID"; exit 1; }
+  sleep 1
+  fleet_start "$RUN"
+  kwok_cpu & PIDS+=($!)
+  set +e; wait "$HPID"; rc=$?; set -e
+  log "soak exited rc=$rc"
   exit $rc
   ;;
 gateway)

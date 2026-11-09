@@ -13,6 +13,7 @@
 #   run-karavel <n>    cluster harness, --external: Karavel measured by the harness
 #   run-gateway <n>    karavel-bench gateway --scheduler, measured by stock-driver
 #   run-stock <n>      stock control plane (etcd, kube-*), measured by stock-driver
+#   run-soak <n>       soak harness, --external: churn, invariant checks, core restarts (SOAK_* knobs)
 #   run-driver <n>     run-gateway then run-stock: the comparison, one driver for both
 #   climb              each of $CLIMB (100000 250000 1000000): run-karavel, run-gateway, run-stock
 #   wait <stage>       follow a running stage until it ends, then collect it
@@ -423,7 +424,7 @@ cmd_wait() {
     line=$(S core "n=$name; d=~/results/\$n
       if [ -e \$d/done ]; then echo DONE \$(cat \$d/rc 2>/dev/null)
       elif ! kill -0 \$(cat ~/results/\$n.pid 2>/dev/null) 2>/dev/null; then echo DEAD; tail -5 ~/results/\$n.out
-      else tail -n 1 \$d/stage.log 2>/dev/null; for f in harness.log driver.log; do [ -f \$d/\$f ] && tail -n 1 \$d/\$f; done; fi" </dev/null 2>/dev/null) || line="(core unreachable, retrying)"
+      else tail -n 1 \$d/stage.log 2>/dev/null; for f in harness.log driver.log soak.log; do [ -f \$d/\$f ] && tail -n 1 \$d/\$f; done; fi" </dev/null 2>/dev/null) || line="(core unreachable, retrying)"
     case "$line" in
     DONE*) echo "$name ended, rc ${line#DONE }"; break;;
     DEAD*) echo "$line"; die "stage $name died without finishing (see above)";;
@@ -448,6 +449,17 @@ NOTABLE='database space exceeded|out of memory|panic|fatal|too many requests|dea
 
 pass_table() { # stage dir: the measurable rows of ARCHITECTURE.md's k8s-1M pass table
   local d=$1 f
+  if [ -f "$d/soak.log" ]; then
+    # The soak's criteria are its own checks; the restart row of the pass table.
+    awk '
+      /^pass / {p=$NF}
+      /^checks \/ restarts/ {c=$(NF-2); r=$NF}
+      /^failures / {fl=$NF}
+      END {
+        print "| criterion | here | pass |"; print "|---|---|---|"
+        printf "| core restart mid-run: invariants hold across restarts | %s checks, %s restarts, %s failures | %s |\n", c, r, fl, (p=="yes"?"yes":(p==""?"not finished":"NO")) }' "$d/soak.log"
+    return 0
+  fi
   if [ -f "$d/harness.log" ]; then f=$d/harness.log; elif [ -f "$d/driver.txt" ]; then f=$d/driver.txt; else return 0; fi
   local nodes; nodes=$(awk '/^nodes:/{print $2}' "$d/meta.txt")
   awk -v nodes="$nodes" '
@@ -482,6 +494,12 @@ summarize() { # stage dir -> summary.md
       echo; echo "## Harness (karavel-bench cluster --external)"; echo; echo '```'
       sed -n '/^kwok against karavel-gateway/,$p' "$d/harness.log"
       grep -E '^timeout|panicked|^recovered' "$d/harness.log" || true
+      echo '```'
+    fi
+    if [ -f "$d/soak.log" ]; then
+      echo; echo "## Soak (karavel-bench soak --external)"; echo; echo '```'
+      grep -E '^soak:|^recovered|^  check |^  RESTART |^  CHAOS|^timeout|panicked' "$d/soak.log" | tail -n 40
+      sed -n '/^pods created \/ deleted/,$p' "$d/soak.log"
       echo '```'
     fi
     if [ -f "$d/driver.txt" ]; then
@@ -725,6 +743,7 @@ disk-check|fio) cmd_disk_check;;
 run-karavel) run_stage karavel "${1:?nodes}";;
 run-gateway) run_stage gateway "${1:?nodes}";;
 run-stock) run_stage stock "${1:?nodes}";;
+run-soak) run_stage soak "${1:?nodes}";;
 run-driver) run_stage gateway "${1:?nodes}"; run_stage stock "$1";;
 climb) cmd_climb;;
 wait) cmd_wait "${1:?stage}";;
