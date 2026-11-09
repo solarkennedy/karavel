@@ -83,7 +83,7 @@ start)
     for g in $(seq 0 $((PROCS - 1))); do ln -sf "kubeconfig-kwok-$g" "$RUN/apiserver/kubeconfig-$g"; done
     mkdir -p "$RUN/etcd"
     (cd "$RUN" && nohup "$OLDPWD/$TOOLS/etcd" --name north --data-dir "$RUN/etcd" \
-      --listen-client-urls unix://etcd.sock --advertise-client-urls unix://etcd.sock \
+      --listen-client-urls unix://etcd.sock --advertise-client-urls http://127.0.0.1:2379 \
       --listen-peer-urls http://127.0.0.1:2380 --quota-backend-bytes 8589934592 --auto-compaction-retention 10m \
       > "$RUN/logs/etcd.log" 2>&1 &
      echo $! > "$RUN/etcd.pid")

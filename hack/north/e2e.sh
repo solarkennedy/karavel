@@ -70,10 +70,13 @@ t0=$(date +%s)
 echo "$BACKEND: e2e finished in $(( $(date +%s) - t0 )) s"
 grep -E "^Ran [0-9]+ of|Passed \|" "$RUN/logs/e2e.log" | tail -2
 # One line per failed test, sorted, for diffing the two backends.
-python3 - "$RUN/report/junit.xml" > "$RUN/report/failed.txt" <<'PY'
+python3 - "$RUN"/report/junit*.xml > "$RUN/report/failed.txt" <<'PY'
 import sys, xml.etree.ElementTree as ET
-root = ET.parse(sys.argv[1]).getroot()
-failed = sorted({tc.get("name") for tc in root.iter("testcase") if tc.find("failure") is not None})
+failed = set()
+for f in sys.argv[1:]:
+    root = ET.parse(f).getroot()
+    failed |= {tc.get("name") for tc in root.iter("testcase") if tc.find("failure") is not None}
+failed = sorted(failed)
 print("\n".join(failed))
 PY
 echo "$BACKEND: $(grep -c . "$RUN/report/failed.txt") failed; list in $RUN/report/failed.txt"

@@ -1586,6 +1586,28 @@ impl Store {
             }
             let current: Value = serde_json::from_slice(&old.json()).expect("stored json");
             let next = f(current)?;
+            if deletion_due(&next) {
+                // The last finalizer of a terminating object was cleared:
+                // the update removes it, as upstream's registry does.
+                match self
+                    .submit(Op::Delete {
+                        key: key.clone(),
+                        expected_rv: Some(old.rv),
+                    })
+                    .await
+                {
+                    Ok(rv) => {
+                        self.counts[k].fetch_sub(1, Relaxed);
+                        self.pending_ready.lock().unwrap().remove(&skey);
+                        return Ok(Self::encode_obj(k, next, rv, None, None));
+                    }
+                    Err(ApplyError::Conflict { .. }) if sent_rv.is_none() && attempt < 8 => {
+                        attempt += 1;
+                        continue;
+                    }
+                    Err(e) => return Err(Self::api_err(kind, name, e)),
+                }
+            }
             let bytes = Self::to_bytes(kind, &next)?;
             let op = Op::Put {
                 key: key.clone(),
@@ -1784,6 +1806,24 @@ impl Store {
                     })
                     .await;
             }
+        }
+        // Finalizers keep the object, as upstream: it is marked deleted
+        // (deletionTimestamp, grace 0) and removed by the update that
+        // clears the last finalizer (`modify`), or by the apiserver when
+        // that update comes through the north door.
+        let old = self
+            .get(k, ns, name)
+            .ok_or_else(|| ApiError::not_found(&format!("{} \"{}\"", kind.plural, name)))?;
+        if has_finalizers(&old) {
+            return self
+                .modify(k, ns, name, None, |mut v| {
+                    if v["metadata"]["deletionTimestamp"].is_null() {
+                        v["metadata"]["deletionTimestamp"] = Value::String(rfc3339_now());
+                    }
+                    v["metadata"]["deletionGracePeriodSeconds"] = Value::from(0);
+                    Ok(v)
+                })
+                .await;
         }
         let key = Self::key(k, ns, name);
         let mut attempt = 0;
@@ -2961,6 +3001,27 @@ impl Store {
     }
 }
 
+/// Whether the stored object carries finalizers.
+fn has_finalizers(obj: &Obj) -> bool {
+    serde_json::from_slice::<Value>(&obj.json())
+        .ok()
+        .and_then(|v| {
+            v["metadata"]["finalizers"]
+                .as_array()
+                .map(|a| !a.is_empty())
+        })
+        .unwrap_or(false)
+}
+
+/// Upstream's rule for removing an object on update: it is terminating,
+/// its grace period is over (0), and no finalizer remains.
+fn deletion_due(v: &Value) -> bool {
+    let m = &v["metadata"];
+    !m["deletionTimestamp"].is_null()
+        && m["deletionGracePeriodSeconds"].as_i64() == Some(0)
+        && m["finalizers"].as_array().is_none_or(|a| a.is_empty())
+}
+
 pub fn rfc3339_now() -> String {
     let secs = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -3815,5 +3876,48 @@ mod tests {
                 .err(),
             Some(ListAtErr::Future)
         );
+    }
+
+    #[test]
+    fn finalizers_keep_a_deleted_object() {
+        let s = Arc::new(Store::new());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        s.create(
+            POD,
+            "default",
+            json!({"metadata": {"name": "p", "namespace": "default", "finalizers": ["example.com/keep"]},
+                   "spec": {"nodeName": "n1", "containers": [{"name": "c", "image": "x"}]}}),
+        )
+        .unwrap();
+        // kwok's grace-0 delete of a terminating pod: kept, marked.
+        let kept = rt.block_on(s.delete(POD, "default", "p", Some(0))).unwrap();
+        let v: Value = serde_json::from_slice(&kept.json()).unwrap();
+        assert!(v["metadata"]["deletionTimestamp"].is_string(), "{v}");
+        assert_eq!(v["metadata"]["deletionGracePeriodSeconds"], 0);
+        assert!(s.get(POD, "default", "p").is_some());
+        // Clearing the finalizer removes it.
+        rt.block_on(s.patch(
+            POD,
+            "default",
+            "p",
+            "application/merge-patch+json",
+            br#"{"metadata":{"finalizers":null}}"#,
+            false,
+        ))
+        .unwrap();
+        assert!(s.get(POD, "default", "p").is_none());
+        // Without finalizers a grace-0 delete removes at once.
+        s.create(
+            CONFIGMAP,
+            "default",
+            json!({"metadata": {"name": "cm", "namespace": "default"}}),
+        )
+        .unwrap();
+        rt.block_on(s.delete(CONFIGMAP, "default", "cm", None))
+            .unwrap();
+        assert!(s.get(CONFIGMAP, "default", "cm").is_none());
     }
 }
