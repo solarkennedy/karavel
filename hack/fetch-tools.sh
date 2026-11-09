@@ -2,7 +2,7 @@
 # Fetch the pinned stock node binaries Karavel is tested against into
 # target/tools: kubelet from the Kubernetes release and kwok from its
 # GitHub release. Both are used unmodified (ARCHITECTURE.md §6b).
-# Usage: hack/fetch-tools.sh
+# Usage: hack/fetch-tools.sh [e2e]   (e2e: also the conformance suite's e2e.test and ginkgo, ~130 MB)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 K8S_VERSION="${K8S_VERSION:-v1.37.1}"
@@ -30,6 +30,19 @@ if [ ! -x "$OUT/etcd" ] || [ "$(cat "$OUT/etcd.version" 2>/dev/null)" != "$ETCD_
   curl -fsSL "https://github.com/etcd-io/etcd/releases/download/$ETCD_VERSION/etcd-$ETCD_VERSION-linux-$ARCH.tar.gz" \
     | tar -xzf - -C "$OUT" --strip-components=1 "etcd-$ETCD_VERSION-linux-$ARCH/etcd" "etcd-$ETCD_VERSION-linux-$ARCH/etcdctl"
   echo "$ETCD_VERSION" > "$OUT/etcd.version"
+fi
+# The conformance suite (hack/north/e2e.sh), on request: e2e.test and ginkgo
+# from the release's test bundle.
+if [ "${1:-}" = e2e ]; then
+  E2E=$OUT/e2e
+  if [ ! -x "$E2E/kubernetes/test/bin/e2e.test" ] || [ "$(cat "$E2E/VERSION" 2>/dev/null)" != "$K8S_VERSION" ]; then
+    echo "fetching e2e.test $K8S_VERSION"
+    mkdir -p "$E2E"
+    curl -fsSL "https://dl.k8s.io/$K8S_VERSION/kubernetes-test-linux-$ARCH.tar.gz" \
+      | tar -xzf - -C "$E2E" kubernetes/test/bin/e2e.test kubernetes/test/bin/ginkgo
+    echo "$K8S_VERSION" > "$E2E/VERSION"
+  fi
+  "$E2E/kubernetes/test/bin/e2e.test" --version
 fi
 "$OUT/kubelet" --version
 "$OUT/kwok" --version

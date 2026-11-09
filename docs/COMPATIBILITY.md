@@ -106,24 +106,52 @@ stock kubelet v1.37.1 with the following known holes (`phase0/kubelet`,
 - **The north door's seam** (`karavel-gateway::etcd`, 2026-11-08: the
   stock kube-apiserver over the etcd v3 API served from the store;
   `phase1/north-door`) departs from etcd in ways the apiserver's watch
-  cache does not notice and a bare etcd client would: a list at an older
-  revision (`WithRev`, continued pages) is served at the current one;
-  the previous value on an update event is the current value (read by
-  the apiserver only for deletes and for watches with a filter it could
-  not push down, which the watch cache never opens: `--watch-cache=false`
-  is unsupported); a delete's previous value is the metadata the store
+  cache does not notice and a bare etcd client would: a list at a
+  revision (`WithRev`: continued pages, the cache consistency check,
+  `Exact`) is exact when a snapshot the keeper retained is quiet for the
+  kind around that revision (snapshots once a second while the log
+  moves and at every revision a caller learned, kept a minute, 128 at
+  most, dropped 500k records back), otherwise it is etcd's "required
+  revision has been compacted", which the apiserver turns into the
+  `410` and inconsistent-continue token clients handle; the previous
+  value on an update event is the current value (read by the apiserver
+  only for deletes and for watches with a filter it could not push
+  down, which the watch cache never opens: `--watch-cache=false` is
+  unsupported); a delete's previous value is the metadata the store
   kept when the arena slot is already recycled, or for opaque kinds the
   last value the seam remembered, for a minute; `version` is 1 or 2 and
   `create_revision` is exact only for creates; etcd lease TTLs (Events)
-  are a sweep in the seam's memory, not persisted; every kind the gateway
-  does not serve is one opaque kind keyed by the etcd key, listed by a
-  scan with a prefix filter (control-plane objects, not a tenant's
-  million custom resources). Objects created through the north door keep
+  are a sweep in the seam's memory while it runs, and the lifecycle
+  controller deletes Events last written more than an hour ago
+  (`--event-ttl`'s default) on either door, so a restart loses nothing
+  but the exact per-lease deadline; every kind the gateway does not
+  serve is one opaque kind keyed by the etcd key, listed as every kind
+  is, by a scan of the table with a prefix filter (control-plane
+  objects, not a tenant's million custom resources; an ordered index is
+  the fix if it shows). Objects created through the north door keep
   the uid and creationTimestamp the apiserver gave them; the store sets
-  them only when absent.
-- CSR bootstrap, `TokenReview`, `SubjectAccessReview`: not served and not
-  yet proxied; the node authorizer is not enforced.
-- ServiceAccount token requests return a placeholder token.
+  them only when absent. etcd's `RangeStream` is not implemented; the
+  apiserver falls back to paged `Range`.
+- **One endpoint for a node** (2026-11-09): with a north door configured
+  (`karavel-bench gateway --apiserver`), everything the gateway does not
+  serve (TokenRequest, CSRs, `SubjectAccessReview`, discovery, the whole
+  rest of the API) is forwarded to the apiserver as the caller through
+  the front-proxy headers the apiserver trusts from kube-aggregator, so
+  Node, RBAC and the admission chain apply to the kubelet's own identity
+  there. Without one, the gateway describes its own subset in discovery
+  and answers a TokenRequest with a placeholder token (the Phase 0
+  harnesses). Connection upgrades (exec, attach, port-forward) are not
+  forwarded through the gateway; those are not node paths.
+- **The node authorizer** (`karavel-gateway::nodeauth`, 2026-11-09) is
+  enforced on the paths the gateway serves itself for `system:node:<name>`
+  certificate identities, after upstream's node authorizer and
+  `system:node` role with NodeRestriction's name checks folded in (the
+  gateway has no admission chain): own Node and Lease and CSINode, pods
+  by `spec.nodeName`, mirror pods, ConfigMaps/Secrets/ServiceAccounts a
+  pod on the node references, Events, ResourceSlices and
+  PodCertificateRequests for the node. kwok's fleet identities (`kwok-<g>`
+  in `system:nodes`, managing many nodes) and the plain-HTTP harness
+  identities (bearer token, `Impersonate-User`) are not restricted.
 - `spec.clusterIP` is the only field selector beyond name, namespace and
   `spec.nodeName`.
 - Watch bookmarks are not sent.
