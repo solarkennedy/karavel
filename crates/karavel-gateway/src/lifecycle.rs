@@ -27,7 +27,9 @@
 //! alone. See COMPATIBILITY.md §3.
 
 use crate::selector::FieldSelector;
-use crate::store::{rfc3339_now, EventType, Filter, Obj, Store, WatchErr, WatchRx, NODE, POD};
+use crate::store::{
+    rfc3339_now, EventType, Filter, Obj, Store, WatchErr, WatchRx, EVENT, NODE, POD,
+};
 use futures_util::future::join_all;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -45,6 +47,10 @@ pub struct LifecycleOpts {
     pub grace: Duration,
     /// Sweep interval (`--node-monitor-period`, upstream default 5 s).
     pub period: Duration,
+    /// How long an Event lives after it was last written (the apiserver's
+    /// `--event-ttl`, default 1 h, which etcd enforces with a lease).
+    /// Events from either door are expired by this, once a minute.
+    pub event_ttl: Duration,
 }
 
 impl Default for LifecycleOpts {
@@ -52,6 +58,7 @@ impl Default for LifecycleOpts {
         LifecycleOpts {
             grace: Duration::from_secs(50),
             period: Duration::from_secs(5),
+            event_ttl: Duration::from_secs(3600),
         }
     }
 }
@@ -72,6 +79,8 @@ pub struct LifecycleStats {
     /// `not-ready` taints removed at `Ready=True` and added at `Ready=False`.
     pub not_ready_removed: AtomicU64,
     pub not_ready_added: AtomicU64,
+    /// Events deleted for age (cumulative).
+    pub events_expired: AtomicU64,
 }
 
 pub struct Lifecycle {
@@ -94,12 +103,17 @@ impl Lifecycle {
                     .expect("lifecycle runtime");
                 let mut state = State::recover(&store);
                 let mut rx = rt.block_on(node_events(&store, &st));
+                let mut last_event_sweep = Instant::now();
                 while !sp.load(Relaxed) {
                     let t0 = Instant::now();
                     rt.block_on(sweep(&store, &opts, &mut state, &st, &sp));
                     st.sweep_ns_last
                         .store(t0.elapsed().as_nanos() as u64, Relaxed);
                     st.sweeps.fetch_add(1, Relaxed);
+                    if t0.duration_since(last_event_sweep) >= Duration::from_secs(60) {
+                        last_event_sweep = t0;
+                        rt.block_on(sweep_events(&store, opts.event_ttl, &st, &sp));
+                    }
                     // Between sweeps: the node watch, for the not-ready taints.
                     let deadline = Instant::now() + opts.period;
                     while !sp.load(Relaxed) {
@@ -350,6 +364,59 @@ fn epoch_secs(ts: &str) -> i64 {
     crate::proto::parse_rfc3339(ts).map(|(s, _)| s).unwrap_or(0)
 }
 
+/// The time an Event was last written, by the newest timestamp it
+/// carries (an update refreshes etcd's lease on it, so the TTL runs from
+/// the last write, not the first).
+fn event_written_at(v: &Value) -> i64 {
+    [
+        &v["metadata"]["creationTimestamp"],
+        &v["firstTimestamp"],
+        &v["lastTimestamp"],
+        &v["eventTime"],
+        &v["series"]["lastObservedTime"],
+    ]
+    .into_iter()
+    .filter_map(|t| t.as_str())
+    .map(epoch_secs)
+    .max()
+    .unwrap_or(0)
+}
+
+/// Delete every Event last written more than `ttl` ago, the way etcd's
+/// lease on the apiserver's Events does; the south door's Events have
+/// nothing else. Public so a harness can drive it.
+pub async fn sweep_events(store: &Store, ttl: Duration, stats: &LifecycleStats, stop: &AtomicBool) {
+    let cutoff = now_secs() - ttl.as_secs() as i64;
+    let (_, events) = store.list(EVENT, None, &Filter::default());
+    let expired: Vec<&Obj> = events
+        .iter()
+        .filter(|e| {
+            serde_json::from_slice::<Value>(&e.json())
+                .map(|v| {
+                    let t = event_written_at(&v);
+                    t > 0 && t < cutoff
+                })
+                .unwrap_or(false)
+        })
+        .map(|e| &**e)
+        .collect();
+    for batch in expired.chunks(256) {
+        if stop.load(Relaxed) {
+            return;
+        }
+        let n = join_all(
+            batch
+                .iter()
+                .map(|e| store.delete(EVENT, &e.meta.namespace, &e.meta.name, None)),
+        )
+        .await
+        .into_iter()
+        .filter(|r| r.is_ok())
+        .count();
+        stats.events_expired.fetch_add(n as u64, Relaxed);
+    }
+}
+
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -584,6 +651,7 @@ mod tests {
         let opts = LifecycleOpts {
             grace: Duration::from_secs(3600),
             period: Duration::from_secs(1),
+            ..LifecycleOpts::default()
         };
         rt.block_on(sweep(&s, &opts, &mut state, &stats, &never));
         assert_eq!(stats.marked_unknown.load(Relaxed), 0);
@@ -599,6 +667,7 @@ mod tests {
         let opts = LifecycleOpts {
             grace: Duration::from_millis(20),
             period: Duration::from_secs(1),
+            ..LifecycleOpts::default()
         };
         rt.block_on(sweep(&s, &opts, &mut state, &stats, &never));
         assert_eq!(stats.marked_unknown.load(Relaxed), 1);
@@ -643,6 +712,7 @@ mod tests {
         let opts = LifecycleOpts {
             grace: Duration::from_secs(3600),
             period: Duration::from_secs(1),
+            ..LifecycleOpts::default()
         };
         rt.block_on(sweep(&s, &opts, &mut state, &stats, &never));
         assert_eq!(stats.restored.load(Relaxed), 1);
@@ -655,9 +725,37 @@ mod tests {
         let opts = LifecycleOpts {
             grace: Duration::ZERO,
             period: Duration::from_secs(1),
+            ..LifecycleOpts::default()
         };
         let mut fresh = State::default();
         rt.block_on(sweep(&s, &opts, &mut fresh, &stats, &never));
         assert_eq!(State::recover(&s).marked.len(), 2);
+    }
+
+    #[test]
+    fn events_expire_by_age() {
+        let s = Store::new();
+        let stats = LifecycleStats::default();
+        let never = AtomicBool::new(false);
+        let rt = rt();
+        s.create(
+            EVENT,
+            "default",
+            json!({"metadata": {"name": "old", "namespace": "default", "creationTimestamp": "2020-01-01T00:00:00Z"},
+                   "lastTimestamp": "2020-01-01T00:10:00Z", "involvedObject": {"kind": "Pod", "name": "p"},
+                   "reason": "Old", "type": "Normal"}),
+        )
+        .unwrap();
+        s.create(
+            EVENT,
+            "default",
+            json!({"metadata": {"name": "fresh", "namespace": "default"},
+                   "involvedObject": {"kind": "Pod", "name": "p"}, "reason": "Fresh", "type": "Normal"}),
+        )
+        .unwrap();
+        rt.block_on(sweep_events(&s, Duration::from_secs(3600), &stats, &never));
+        assert_eq!(stats.events_expired.load(Relaxed), 1);
+        assert!(s.get(EVENT, "default", "old").is_none());
+        assert!(s.get(EVENT, "default", "fresh").is_some());
     }
 }

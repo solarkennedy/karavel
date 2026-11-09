@@ -548,6 +548,20 @@ impl Reader {
         v.snap.index
     }
 
+    /// As `scan_entries`, over an older snapshot the caller took with
+    /// `snapshot()` and has kept valid with a pin held since (a list at a
+    /// revision: the continued pages of a paginated list).
+    pub fn scan_entries_at(&self, snap: Snap, f: impl FnMut(IKey, Entry)) {
+        View {
+            arena: &self.arena,
+            table: self.table,
+            sets: self.sets,
+            rev: self.rev,
+            snap,
+        }
+        .for_each(f)
+    }
+
     /// Ring records for log indexes above `after`, at most `limit`.
     /// `Err(oldest)` when the ring no longer holds them: the caller relists.
     pub fn records_after(

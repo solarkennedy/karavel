@@ -12,6 +12,8 @@ pub mod sets;
 pub mod table;
 
 pub use arena::{ArenaOpts, ArenaShared, ArenaWriter};
+/// The epoch pin `Reader::pin` returns; a retained snapshot keeps one.
+pub use crossbeam_epoch::Guard as EpochGuard;
 pub use index::{Entry, IKey, Key, Snap, View, SET_LABEL, SET_NODE};
 pub use log::{
     recover, snapshot, Log, LogHandle, LogOpts, LogStats, RecoveryReport, SnapshotReport,

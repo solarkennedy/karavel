@@ -22,7 +22,9 @@
 #![allow(clippy::result_large_err)]
 
 use crate::proto;
-use crate::store::{ApiError, Event, EventType, Store, WatchErr, KINDS, LEASE, OPAQUE};
+use crate::store::{
+    ApiError, Event, EventType, Keeper, ListAtErr, Store, WatchErr, KINDS, LEASE, OPAQUE,
+};
 use crate::ServerHandle;
 use bytes::Bytes;
 use karavel_core::state::ApplyError;
@@ -319,6 +321,8 @@ struct OpaqueLast {
 #[derive(Clone)]
 struct Shim {
     store: Arc<Store>,
+    /// Lists at a revision (`store::Keeper`).
+    keeper: Arc<Keeper>,
     leases: Arc<Mutex<Leases>>,
     next_watch: Arc<AtomicI64>,
     opaque_last: Arc<Mutex<OpaqueLast>>,
@@ -343,12 +347,27 @@ impl Shim {
         })
     }
 
-    fn range(&self, r: &RangeRequest) -> Result<RangeResponse, Status> {
+    /// etcd's compacted and future-revision errors, by the messages the
+    /// client library matches on.
+    fn list_at_status(e: ListAtErr) -> Status {
+        match e {
+            ListAtErr::Compacted => {
+                Status::out_of_range("etcdserver: mvcc: required revision has been compacted")
+            }
+            ListAtErr::Future => {
+                Status::out_of_range("etcdserver: mvcc: required revision is a future revision")
+            }
+        }
+    }
+
+    async fn range(&self, r: &RangeRequest) -> Result<RangeResponse, Status> {
         let key = utf8(&r.key)?;
         let end = utf8(&r.range_end)?;
         let mut kvs: Vec<KeyValue> = Vec::new();
         let rev;
         if end.is_empty() {
+            // A point read is served from now; the apiserver pins no
+            // revision on one.
             let l = loc_of(key);
             rev = self.rev(kind_hint(key));
             if let Some(raw) = self.store.raw_get(l.k, &l.ns, &l.name) {
@@ -357,8 +376,22 @@ impl Shim {
             }
         } else {
             let s = scope_of(key, end);
-            let (lrv, items) = self.store.raw_list(s.k, s.ns.as_deref(), &s.name_prefix);
-            rev = lrv;
+            // Leases live in their own soft version space with no
+            // snapshots: served from now whatever the revision asked.
+            let at = (r.revision > 0 && s.k != LEASE).then_some(r.revision as u64);
+            let paged = r.limit > 0 && s.k != LEASE;
+            let (lrv, items) = if at.is_some() || paged {
+                let retain_over = paged.then_some(r.limit as usize);
+                self.keeper
+                    .list(at, s.k, s.ns.as_deref(), &s.name_prefix, retain_over)
+                    .await
+                    .map_err(Self::list_at_status)?
+            } else {
+                self.store.raw_list(s.k, s.ns.as_deref(), &s.name_prefix)
+            };
+            // etcd's header carries the store's revision, not the one
+            // the range was read at.
+            rev = if at.is_some() { self.rev(s.k) } else { lrv };
             for it in items {
                 let k = etcd_key(s.k, &it.ns, &it.name);
                 if in_range(&k, key, end) {
@@ -475,7 +508,7 @@ impl Shim {
     async fn run_op(&self, op: &RequestOp) -> Result<ResponseOp, Status> {
         let r = match &op.request {
             Some(request_op::Request::RequestRange(r)) => {
-                response_op::Response::ResponseRange(self.range(r)?)
+                response_op::Response::ResponseRange(self.range(r).await?)
             }
             Some(request_op::Request::RequestPut(p)) => {
                 let rv = self.put(p, None).await.map_err(apply_status)?;
@@ -669,7 +702,7 @@ fn apply_status(e: ApplyError) -> Status {
 #[tonic::async_trait]
 impl Kv for Shim {
     async fn range(&self, r: Request<RangeRequest>) -> Result<Response<RangeResponse>, Status> {
-        Ok(Response::new(Shim::range(self, r.get_ref())?))
+        Ok(Response::new(Shim::range(self, r.get_ref()).await?))
     }
 
     async fn put(&self, r: Request<PutRequest>) -> Result<Response<PutResponse>, Status> {
@@ -1245,6 +1278,7 @@ pub fn spawn_etcd(path: &Path, store: Arc<Store>, workers: usize) -> ServerHandl
         .unwrap_or_else(|e| panic!("bind {}: {e}", path.display()));
     std_listener.set_nonblocking(true).expect("nonblocking");
     let shim = Shim {
+        keeper: Arc::new(Keeper::spawn(store.snapshot_reader())),
         store,
         leases: Arc::new(Mutex::new(Leases {
             by_id: HashMap::new(),

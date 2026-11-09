@@ -23,8 +23,8 @@ use karavel_core::state::machine::MachineStats;
 use karavel_core::state::partial::{self, Layout};
 use karavel_core::state::{
     ApplyError, ArenaOpts, Entry, Key, Log, LogHandle, LogOpts, LogStats, Machine, MachineOpts, Op,
-    Reader, Record, RecoveryReport, SnapshotReport, KIND_NODE, KIND_OPAQUE, KIND_POD, OP_DELETE,
-    OP_PUT,
+    Reader, Record, RecoveryReport, Snap, SnapshotReport, KIND_NODE, KIND_OPAQUE, KIND_POD,
+    OP_DELETE, OP_PUT,
 };
 use karavel_k8s_proto::k8s::io::api::core::v1 as core;
 use karavel_k8s_proto::k8s::io::apimachinery::pkg::apis::meta::v1 as meta;
@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{broadcast, oneshot, watch};
 
 /// A kind the gateway serves.
@@ -2760,22 +2760,42 @@ impl Store {
         ns: Option<&str>,
         name_prefix: &str,
     ) -> (u64, Vec<Raw>) {
+        if k == LEASE {
+            let (rv, items) = self.list(k, ns, &Filter::default());
+            return (rv, items.iter().filter_map(|o| Self::raw_item(o)).collect());
+        }
+        let _g = self.reader.pin();
+        let snap = self.reader.snapshot();
+        (
+            snap.index,
+            Self::raw_list_at(&self.reader, snap, k, ns, name_prefix),
+        )
+    }
+
+    /// `raw_list` over a snapshot the caller holds a pin for (the current
+    /// one, or one the keeper retained for a list at that revision).
+    /// Not for Leases, which live outside the machine.
+    pub(crate) fn raw_list_at(
+        reader: &Reader,
+        snap: Snap,
+        k: usize,
+        ns: Option<&str>,
+        name_prefix: &str,
+    ) -> Vec<Raw> {
+        let code = kind_code(k);
+        let mut out = Vec::new();
         if k == OPAQUE {
-            let code = kind_code(k);
-            let _g = self.reader.pin();
-            let rv = self.reader.index();
-            let mut out = Vec::new();
-            self.reader.scan_entries(|ik, e| {
+            reader.scan_entries_at(snap, |ik, e| {
                 if ik.kind != code {
                     return;
                 }
-                let Some(name) = self.reader.interner.resolve(ik.name) else {
+                let Some(name) = reader.interner.resolve(ik.name) else {
                     return;
                 };
                 if !name.starts_with(name_prefix) {
                     return;
                 }
-                if let Some(b) = self.reader.copy(&e) {
+                if let Some(b) = reader.copy(&e) {
                     out.push(Raw {
                         ns: String::new(),
                         name: name.to_string(),
@@ -2784,10 +2804,33 @@ impl Store {
                     });
                 }
             });
-            return (rv, out);
+            return out;
         }
-        let (rv, items) = self.list(k, ns, &Filter::default());
-        (rv, items.iter().filter_map(|o| Self::raw_item(o)).collect())
+        let mut raw: Vec<(Bytes, u64)> = Vec::new();
+        reader.scan_entries_at(snap, |ik, e| {
+            if ik.kind == code {
+                if let Some(b) = reader.copy(&e) {
+                    raw.push((b, e.rv));
+                }
+            }
+        });
+        for (b, rv) in raw {
+            let Ok(obj) = Self::from_bytes(k, b, rv) else {
+                continue;
+            };
+            if ns.is_some_and(|n| obj.meta.namespace != n) {
+                continue;
+            }
+            if let Some(r) = Self::raw_item(&obj) {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    /// A read side of its own for the keeper thread.
+    pub(crate) fn snapshot_reader(&self) -> Reader {
+        self.reader.clone()
     }
 
     /// Put with the applier's version check: `None` unconditional,
@@ -2922,6 +2965,143 @@ pub fn rfc3339_now() -> String {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     proto::rfc3339(secs, 0, 0)
+}
+
+/// Why a list at a revision could not be served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListAtErr {
+    /// Older than anything retained: etcd's "compacted".
+    Compacted,
+    /// Newer than the store.
+    Future,
+}
+
+struct KeepReq {
+    /// `None`: the current snapshot.
+    rev: Option<u64>,
+    k: usize,
+    ns: Option<String>,
+    name_prefix: String,
+    /// Retain the current snapshot when the list has more items than
+    /// this (a page was cut, so a continued page will ask for it).
+    retain_over: Option<usize>,
+    reply: tokio::sync::oneshot::Sender<Result<(u64, Vec<Raw>), ListAtErr>>,
+}
+
+struct Retained {
+    snap: Snap,
+    since: Instant,
+    _pin: karavel_core::state::EpochGuard,
+}
+
+/// Lists at a revision, for the north door's seam. A list the apiserver
+/// pages (`limit`) takes its first page from the current snapshot and
+/// the following pages at that revision (etcd's `WithRev`), so the pages
+/// are one consistent list. The machine has no history, but a snapshot
+/// stays readable while an epoch pin taken with it is held, and a pin
+/// cannot cross threads: this thread takes the pins, keeps each cut
+/// list's snapshot for `RETAIN_FOR`, and serves the later pages from it.
+/// Older or unknown revisions are "compacted", which the apiserver turns
+/// into the `410` a client restarts its list from. A pin held delays the
+/// applier's slot reuse for every write since, so the retention is
+/// short and bounded.
+pub(crate) struct Keeper {
+    tx: std::sync::mpsc::Sender<KeepReq>,
+}
+
+const RETAIN_FOR: Duration = Duration::from_secs(60);
+const RETAIN_MAX: usize = 64;
+
+impl Keeper {
+    pub(crate) fn spawn(reader: Reader) -> Keeper {
+        let (tx, rx) = std::sync::mpsc::channel::<KeepReq>();
+        std::thread::Builder::new()
+            .name("snapshot-keeper".into())
+            .spawn(move || {
+                let mut held: Vec<(u64, Retained)> = Vec::new();
+                loop {
+                    let req = match rx.recv_timeout(Duration::from_secs(5)) {
+                        Ok(r) => Some(r),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    };
+                    let now = Instant::now();
+                    held.retain(|(_, r)| now.duration_since(r.since) < RETAIN_FOR);
+                    let Some(req) = req else {
+                        continue;
+                    };
+                    let res = match req.rev {
+                        None => {
+                            let pin = reader.pin();
+                            let snap = reader.snapshot();
+                            let items = Store::raw_list_at(
+                                &reader,
+                                snap,
+                                req.k,
+                                req.ns.as_deref(),
+                                &req.name_prefix,
+                            );
+                            let cut = req.retain_over.is_some_and(|n| items.len() > n);
+                            if cut && !held.iter().any(|(r, _)| *r == snap.index) {
+                                if held.len() >= RETAIN_MAX {
+                                    held.remove(0);
+                                }
+                                held.push((
+                                    snap.index,
+                                    Retained {
+                                        snap,
+                                        since: now,
+                                        _pin: pin,
+                                    },
+                                ));
+                            }
+                            Ok((snap.index, items))
+                        }
+                        Some(rev) => match held.iter().find(|(r, _)| *r == rev) {
+                            Some((_, r)) => Ok((
+                                rev,
+                                Store::raw_list_at(
+                                    &reader,
+                                    r.snap,
+                                    req.k,
+                                    req.ns.as_deref(),
+                                    &req.name_prefix,
+                                ),
+                            )),
+                            None if rev > reader.index() => Err(ListAtErr::Future),
+                            None => Err(ListAtErr::Compacted),
+                        },
+                    };
+                    let _ = req.reply.send(res);
+                }
+            })
+            .expect("snapshot keeper thread");
+        Keeper { tx }
+    }
+
+    /// The list at `rev` (`None`: now, retaining the snapshot if the
+    /// list is longer than `retain_over`), with its revision.
+    pub(crate) async fn list(
+        &self,
+        rev: Option<u64>,
+        k: usize,
+        ns: Option<&str>,
+        name_prefix: &str,
+        retain_over: Option<usize>,
+    ) -> Result<(u64, Vec<Raw>), ListAtErr> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(KeepReq {
+                rev,
+                k,
+                ns: ns.map(str::to_string),
+                name_prefix: name_prefix.to_string(),
+                retain_over,
+                reply,
+            })
+            .map_err(|_| ListAtErr::Compacted)?;
+        rx.await.map_err(|_| ListAtErr::Compacted)?
+    }
 }
 
 #[cfg(test)]

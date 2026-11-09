@@ -16,7 +16,10 @@
 # Usage: hack/north/control-plane.sh start <run-dir> [kwok-procs]
 #        hack/north/control-plane.sh stop <run-dir>
 #        hack/north/control-plane.sh status <run-dir>
-# Env: TOOLS (target/tools), KARAVEL_BENCH (target/release/karavel-bench),
+# Env: BACKEND (karavel, the default: the gateway's seam; stock: a real
+# etcd on the same socket plus kube-scheduler, the baseline for the
+# conformance comparison, every apiserver flag the same),
+# TOOLS (target/tools), KARAVEL_BENCH (target/release/karavel-bench),
 # DATA (unset: in-memory store; a directory: durable log there),
 # CONTROLLERS (the kube-controller-manager set; default below), WORKERS (4),
 # EXTRA_CLIENTS (more gateway identities, comma separated).
@@ -26,15 +29,20 @@ unset GOMAXPROCS
 TOOLS=${TOOLS:-target/tools}
 KB=${KARAVEL_BENCH:-target/release/karavel-bench}
 WORKERS=${WORKERS:-4}
+BACKEND=${BACKEND:-karavel}
 # Everything upstream runs by default except what Karavel does itself
 # (node lifecycle) or what needs a cloud or a CNI.
-CONTROLLERS=${CONTROLLERS:-*,-node-lifecycle-controller,-taint-eviction-controller,-node-ipam-controller}
+if [ "$BACKEND" = stock ]; then
+  CONTROLLERS=${CONTROLLERS:-*,-node-ipam-controller}
+else
+  CONTROLLERS=${CONTROLLERS:-*,-node-lifecycle-controller,-taint-eviction-controller,-node-ipam-controller}
+fi
 
 # Anything left from an earlier run (a run dir removed before `stop`, a
 # killed shell): ours are the only processes with these arguments.
 kill_stale() {
   local p
-  for p in $(pgrep -f 'kube-apiserver --etcd-servers=unix://etcd.sock' ; pgrep -f 'karavel-bench gateway .*--etcd-socket' ; pgrep -f 'kube-controller-manager --kubeconfig=.*/apiserver/kubeconfig-system_kube-controller-manager'); do
+  for p in $(pgrep -f 'kube-apiserver --etcd-servers=unix://etcd.sock' ; pgrep -f 'karavel-bench gateway .*--etcd-socket' ; pgrep -f 'kube-controller-manager --kubeconfig=.*/apiserver/kubeconfig-system_kube-controller-manager' ; pgrep -f 'etcd --name north' ; pgrep -f 'kube-scheduler --config=.*/apiserver/scheduler-config.yaml'); do
     kill -9 "$p" 2>/dev/null || true
   done
   pkill -x kwok 2>/dev/null || true
@@ -65,6 +73,23 @@ start)
   [ -f "$RUN/apiserver/sa.key" ] || openssl genrsa -out "$RUN/apiserver/sa.key" 2048 2>/dev/null
   openssl rsa -in "$RUN/apiserver/sa.key" -pubout -out "$RUN/apiserver/sa.pub" 2>/dev/null
 
+  if [ "$BACKEND" = stock ]; then
+    # 2'. The baseline: a real etcd on the same socket, kwok on the
+    # apiserver (as system:masters: kwok's identities are not node-shaped).
+    KWOK_CLIENTS=""
+    [ "$PROCS" -gt 0 ] && KWOK_CLIENTS=$(seq -s, -f 'kwok-%g@system:masters' 0 $((PROCS - 1)))
+    "$KB" certs --dir "$RUN/apiserver" --advertise "127.0.0.1:6444" \
+      --client "system:kube-scheduler@system:kube-scheduler${KWOK_CLIENTS:+,$KWOK_CLIENTS}" > /dev/null
+    for g in $(seq 0 $((PROCS - 1))); do ln -sf "kubeconfig-kwok-$g" "$RUN/apiserver/kubeconfig-$g"; done
+    mkdir -p "$RUN/etcd"
+    (cd "$RUN" && nohup "$OLDPWD/$TOOLS/etcd" --name north --data-dir "$RUN/etcd" \
+      --listen-client-urls unix://etcd.sock --advertise-client-urls unix://etcd.sock \
+      --listen-peer-urls http://127.0.0.1:2380 --quota-backend-bytes 8589934592 --auto-compaction-retention 10m \
+      > "$RUN/logs/etcd.log" 2>&1 &
+     echo $! > "$RUN/etcd.pid")
+    for _ in $(seq 1 60); do [ -S "$RUN/etcd.sock" ] && break; sleep 0.5; done
+    [ -S "$RUN/etcd.sock" ] || { echo "etcd did not start; see $RUN/logs/etcd.log" >&2; exit 1; }
+  else
   # 2. The gateway, with the etcd seam on $RUN/etcd.sock and everything it
   # does not serve forwarded to the apiserver as the caller.
   nohup "$KB" gateway --scheduler --tls true --listen 0.0.0.0:6443 --advertise 127.0.0.1:6443 \
@@ -78,6 +103,7 @@ start)
   for _ in $(seq 1 60); do grep -q '^gateway serving' "$RUN/logs/gateway.log" 2>/dev/null && break; sleep 0.5; done
   grep -q '^gateway serving' "$RUN/logs/gateway.log" || { echo "gateway did not start; see $RUN/logs/gateway.log" >&2; exit 1; }
   [ -S "$RUN/etcd.sock" ] || { echo "no etcd socket at $RUN/etcd.sock" >&2; exit 1; }
+  fi
 
   # 3. Stock kube-apiserver. The socket path is relative and the working
   # directory is $RUN: the apiserver's preflight dials `unix://<host>` and
@@ -123,6 +149,25 @@ start)
     > "$RUN/logs/kube-controller-manager.log" 2>&1 &
   echo $! > "$RUN/kube-controller-manager.pid"
 
+  if [ "$BACKEND" = stock ]; then
+    # 4'. Stock kube-scheduler, upstream defaults.
+    cat > "$RUN/apiserver/scheduler-config.yaml" <<YAML
+apiVersion: kubescheduler.config.k8s.io/v1
+kind: KubeSchedulerConfiguration
+clientConnection:
+  kubeconfig: $RUN/apiserver/kubeconfig-system_kube-scheduler
+leaderElection:
+  leaderElect: false
+YAML
+    nohup "$TOOLS/kube-scheduler" --config="$RUN/apiserver/scheduler-config.yaml" \
+      --authentication-kubeconfig="$RUN/apiserver/kubeconfig-system_kube-scheduler" \
+      --authorization-kubeconfig="$RUN/apiserver/kubeconfig-system_kube-scheduler" \
+      --secure-port=0 --v=1 > "$RUN/logs/kube-scheduler.log" 2>&1 &
+    echo $! > "$RUN/kube-scheduler.pid"
+    [ "$PROCS" -gt 0 ] && hack/stock/kwok-local.sh start "$RUN/apiserver" "$PROCS" > /dev/null
+    echo "north door (stock baseline) up: kubectl --kubeconfig $RUN/apiserver/kubeconfig-admin (apiserver https://127.0.0.1:6444 over etcd); kwok procs: $PROCS"
+    exit 0
+  fi
   # 5. kwok against the gateway, if asked.
   if [ "$PROCS" -gt 0 ]; then
     hack/stock/kwok-local.sh start "$RUN/gateway" "$PROCS" > /dev/null
@@ -132,8 +177,9 @@ start)
 stop)
   RUN=$1
   hack/stock/kwok-local.sh stop "$RUN/gateway" > /dev/null 2>&1 || true
+  hack/stock/kwok-local.sh stop "$RUN/apiserver" > /dev/null 2>&1 || true
   kill_stale
-  for p in kube-controller-manager kube-apiserver gateway; do
+  for p in kube-controller-manager kube-scheduler kube-apiserver gateway etcd; do
     [ -f "$RUN/$p.pid" ] || continue
     pid=$(cat "$RUN/$p.pid")
     kill "$pid" 2>/dev/null || true
@@ -145,7 +191,8 @@ stop)
   ;;
 status)
   RUN=$1
-  for p in gateway kube-apiserver kube-controller-manager; do
+  for p in gateway etcd kube-apiserver kube-scheduler kube-controller-manager; do
+    [ -f "$RUN/$p.pid" ] || continue
     if [ -f "$RUN/$p.pid" ] && kill -0 "$(cat "$RUN/$p.pid")" 2>/dev/null; then echo "$p: running ($(cat "$RUN/$p.pid"))"; else echo "$p: down"; fi
   done
   ;;
