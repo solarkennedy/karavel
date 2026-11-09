@@ -2984,112 +2984,196 @@ struct KeepReq {
     k: usize,
     ns: Option<String>,
     name_prefix: String,
-    /// Retain the current snapshot when the list has more items than
-    /// this (a page was cut, so a continued page will ask for it).
-    retain_over: Option<usize>,
+    /// Retain the current snapshot: the caller learned its revision and
+    /// may come back for it (a paged list, the apiserver's revision probe).
+    retain: bool,
     reply: tokio::sync::oneshot::Sender<Result<(u64, Vec<Raw>), ListAtErr>>,
 }
 
 struct Retained {
+    index: u64,
     snap: Snap,
     since: Instant,
     _pin: karavel_core::state::EpochGuard,
 }
 
-/// Lists at a revision, for the north door's seam. A list the apiserver
-/// pages (`limit`) takes its first page from the current snapshot and
-/// the following pages at that revision (etcd's `WithRev`), so the pages
-/// are one consistent list. The machine has no history, but a snapshot
-/// stays readable while an epoch pin taken with it is held, and a pin
-/// cannot cross threads: this thread takes the pins, keeps each cut
-/// list's snapshot for `RETAIN_FOR`, and serves the later pages from it.
-/// Older or unknown revisions are "compacted", which the apiserver turns
-/// into the `410` a client restarts its list from. A pin held delays the
-/// applier's slot reuse for every write since, so the retention is
-/// short and bounded.
+/// Lists at a revision, for the north door's seam. etcd keeps every
+/// revision until compaction, and the apiserver reads at recent ones:
+/// the continued pages of a paginated list (`WithRev` of the first
+/// page's revision), its cache consistency check (a list at the cache's
+/// revision), an `Exact` list. The machine has no history, but a
+/// snapshot stays readable while an epoch pin taken with it is held, and
+/// a pin cannot cross threads: this thread takes the pins, keeps a
+/// snapshot once a second while the log moves plus one for every
+/// revision a caller just learned (a paged list, a count), each for
+/// `RETAIN_FOR`, and serves a list of kind `k` at revision `R` from a
+/// retained snapshot `S` when the ring shows no write to `k` between `S`
+/// and `R`, which makes it the exact list at `R`. Anything else is
+/// "compacted", which the apiserver turns into the `410` a client
+/// restarts from. A pin held delays the applier's slot reuse for every
+/// write since, so the retention is bounded in time, count and ring
+/// distance (`RETAIN_RECORDS`): under a flood the window shortens, as
+/// etcd's does under compaction.
 pub(crate) struct Keeper {
     tx: std::sync::mpsc::Sender<KeepReq>,
 }
 
 const RETAIN_FOR: Duration = Duration::from_secs(60);
-const RETAIN_MAX: usize = 64;
+const RETAIN_MAX: usize = 128;
+const RETAIN_RECORDS: u64 = 500_000;
+const PERIODIC: Duration = Duration::from_secs(1);
 
 impl Keeper {
     pub(crate) fn spawn(reader: Reader) -> Keeper {
         let (tx, rx) = std::sync::mpsc::channel::<KeepReq>();
         std::thread::Builder::new()
             .name("snapshot-keeper".into())
-            .spawn(move || {
-                let mut held: Vec<(u64, Retained)> = Vec::new();
-                loop {
-                    let req = match rx.recv_timeout(Duration::from_secs(5)) {
-                        Ok(r) => Some(r),
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-                    };
-                    let now = Instant::now();
-                    held.retain(|(_, r)| now.duration_since(r.since) < RETAIN_FOR);
-                    let Some(req) = req else {
-                        continue;
-                    };
-                    let res = match req.rev {
-                        None => {
-                            let pin = reader.pin();
-                            let snap = reader.snapshot();
-                            let items = Store::raw_list_at(
-                                &reader,
-                                snap,
-                                req.k,
-                                req.ns.as_deref(),
-                                &req.name_prefix,
-                            );
-                            let cut = req.retain_over.is_some_and(|n| items.len() > n);
-                            if cut && !held.iter().any(|(r, _)| *r == snap.index) {
-                                if held.len() >= RETAIN_MAX {
-                                    held.remove(0);
-                                }
-                                held.push((
-                                    snap.index,
-                                    Retained {
-                                        snap,
-                                        since: now,
-                                        _pin: pin,
-                                    },
-                                ));
-                            }
-                            Ok((snap.index, items))
-                        }
-                        Some(rev) => match held.iter().find(|(r, _)| *r == rev) {
-                            Some((_, r)) => Ok((
-                                rev,
-                                Store::raw_list_at(
-                                    &reader,
-                                    r.snap,
-                                    req.k,
-                                    req.ns.as_deref(),
-                                    &req.name_prefix,
-                                ),
-                            )),
-                            None if rev > reader.index() => Err(ListAtErr::Future),
-                            None => Err(ListAtErr::Compacted),
-                        },
-                    };
-                    let _ = req.reply.send(res);
-                }
-            })
+            .spawn(move || Self::run(reader, rx))
             .expect("snapshot keeper thread");
         Keeper { tx }
     }
 
-    /// The list at `rev` (`None`: now, retaining the snapshot if the
-    /// list is longer than `retain_over`), with its revision.
+    fn run(reader: Reader, rx: std::sync::mpsc::Receiver<KeepReq>) {
+        // Ascending by index.
+        let mut held: Vec<Retained> = Vec::new();
+        let mut last_periodic = Instant::now();
+        let take = |held: &mut Vec<Retained>, now: Instant| -> Snap {
+            let pin = reader.pin();
+            let snap = reader.snapshot();
+            if held.last().is_none_or(|r| r.index < snap.index) {
+                held.push(Retained {
+                    index: snap.index,
+                    snap,
+                    since: now,
+                    _pin: pin,
+                });
+            }
+            snap
+        };
+        loop {
+            let req = match rx.recv_timeout(PERIODIC) {
+                Ok(r) => Some(r),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            };
+            let now = Instant::now();
+            let current = reader.index();
+            held.retain(|r| {
+                now.duration_since(r.since) < RETAIN_FOR
+                    && current.saturating_sub(r.index) <= RETAIN_RECORDS
+            });
+            while held.len() >= RETAIN_MAX {
+                held.remove(0);
+            }
+            if now.duration_since(last_periodic) >= PERIODIC
+                && held.last().is_none_or(|r| r.index < current)
+            {
+                last_periodic = now;
+                take(&mut held, now);
+            }
+            let Some(req) = req else {
+                continue;
+            };
+            let res = match req.rev {
+                None => {
+                    // Pin before loading the snapshot, for the scan.
+                    let _pin = reader.pin();
+                    let snap = if req.retain {
+                        take(&mut held, now)
+                    } else {
+                        reader.snapshot()
+                    };
+                    Ok((
+                        snap.index,
+                        Store::raw_list_at(
+                            &reader,
+                            snap,
+                            req.k,
+                            req.ns.as_deref(),
+                            &req.name_prefix,
+                        ),
+                    ))
+                }
+                Some(rev) if rev > current => Err(ListAtErr::Future),
+                Some(rev) => {
+                    // A snapshot on either side of `rev` is the kind's
+                    // state at `rev` if the kind was quiet in between;
+                    // the nearest ones are the likeliest and cheapest to
+                    // check.
+                    let mut near: Vec<&Retained> = held.iter().collect();
+                    near.sort_by_key(|r| r.index.abs_diff(rev));
+                    near.truncate(4);
+                    match near.iter().find(|r| {
+                        let (lo, hi) = (r.index.min(rev), r.index.max(rev));
+                        Self::quiet(&reader, req.k, &req.name_prefix, lo, hi)
+                    }) {
+                        Some(r) => Ok((
+                            rev,
+                            Store::raw_list_at(
+                                &reader,
+                                r.snap,
+                                req.k,
+                                req.ns.as_deref(),
+                                &req.name_prefix,
+                            ),
+                        )),
+                        None => Err(ListAtErr::Compacted),
+                    }
+                }
+            };
+            let _ = req.reply.send(res);
+        }
+    }
+
+    /// Whether no record in `(after, upto]` writes an object of kind `k`
+    /// (for the opaque kind: with a name under `prefix`), so a snapshot
+    /// at either end is the kind's exact state at the other.
+    fn quiet(reader: &Reader, k: usize, prefix: &str, after: u64, upto: u64) -> bool {
+        if after == upto {
+            return true;
+        }
+        let code = kind_code(k);
+        let mut recs = Vec::new();
+        let mut from = after;
+        loop {
+            recs.clear();
+            let Ok(last) = reader.records_after(from, 4096, &mut recs) else {
+                return false;
+            };
+            for r in &recs {
+                if r.index > upto {
+                    return true;
+                }
+                if r.kind != code {
+                    continue;
+                }
+                if k != OPAQUE {
+                    return false;
+                }
+                let under = reader
+                    .interner
+                    .resolve(r.name_id)
+                    .is_some_and(|n| n.starts_with(prefix));
+                if under {
+                    return false;
+                }
+            }
+            if recs.is_empty() || last >= upto {
+                return true;
+            }
+            from = last;
+        }
+    }
+
+    /// The list at `rev` (`None`: now, retaining the snapshot when
+    /// `retain`), with its revision.
     pub(crate) async fn list(
         &self,
         rev: Option<u64>,
         k: usize,
         ns: Option<&str>,
         name_prefix: &str,
-        retain_over: Option<usize>,
+        retain: bool,
     ) -> Result<(u64, Vec<Raw>), ListAtErr> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
@@ -3098,7 +3182,7 @@ impl Keeper {
                 k,
                 ns: ns.map(str::to_string),
                 name_prefix: name_prefix.to_string(),
-                retain_over,
+                retain,
                 reply,
             })
             .map_err(|_| ListAtErr::Compacted)?;
@@ -3664,5 +3748,72 @@ mod tests {
         assert_eq!(s.count(POD), 500);
         assert_eq!(s.list(POD, None, &f).1.len(), 500);
         assert!(s.machine_stats.batches.load(Relaxed) < 50);
+    }
+
+    #[test]
+    fn keeper_serves_recent_revisions_exactly() {
+        let s = Arc::new(Store::new());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let keeper = Keeper::spawn(s.snapshot_reader());
+        let put = |ns: &str, name: &str, v: &str| {
+            rt.block_on(s.raw_put(OPAQUE, ns, name, Bytes::from(v.to_string()), None))
+                .unwrap()
+        };
+        for i in 0..3 {
+            put("", &format!("/registry/widgets/ns/w{i}"), "v1");
+        }
+        // A retained read (a count, a paged list) at R1.
+        let (r1, items) = rt
+            .block_on(keeper.list(None, OPAQUE, None, "/registry/widgets/", true))
+            .unwrap();
+        assert_eq!(items.len(), 3);
+        // Other kinds move on; a widget changes after R2.
+        put("", "/registry/gadgets/ns/g0", "g");
+        let (r2, _) = rt
+            .block_on(keeper.list(None, OPAQUE, None, "/registry/gadgets/", true))
+            .unwrap();
+        let r3 = put("", "/registry/widgets/ns/w0", "v2");
+        // At R1 and at R2 (no widget writes between them) the old value.
+        for r in [r1, r2] {
+            let (_, at) = rt
+                .block_on(keeper.list(Some(r), OPAQUE, None, "/registry/widgets/", false))
+                .unwrap();
+            let w0 = at.iter().find(|i| i.name.ends_with("/w0")).unwrap();
+            assert_eq!(&w0.bytes[..], b"v1", "at {r}");
+        }
+        // At R3 (the write itself) nothing retained is quiet around it
+        // yet; once a snapshot after it exists, the new value.
+        assert_eq!(
+            rt.block_on(keeper.list(Some(r3), OPAQUE, None, "/registry/widgets/", false))
+                .err(),
+            Some(ListAtErr::Compacted)
+        );
+        rt.block_on(keeper.list(None, OPAQUE, None, "/registry/gadgets/", true))
+            .unwrap();
+        let (_, at) = rt
+            .block_on(keeper.list(Some(r3), OPAQUE, None, "/registry/widgets/", false))
+            .unwrap();
+        assert_eq!(
+            &at.iter().find(|i| i.name.ends_with("/w0")).unwrap().bytes[..],
+            b"v2"
+        );
+        // Gadgets at R1: none existed. Before anything retained: compacted.
+        let (_, g) = rt
+            .block_on(keeper.list(Some(r1), OPAQUE, None, "/registry/gadgets/", false))
+            .unwrap();
+        assert!(g.is_empty());
+        assert_eq!(
+            rt.block_on(keeper.list(Some(r1 - 1), OPAQUE, None, "/registry/widgets/", false))
+                .err(),
+            Some(ListAtErr::Compacted)
+        );
+        assert_eq!(
+            rt.block_on(keeper.list(Some(r3 + 1000), OPAQUE, None, "/registry/widgets/", false))
+                .err(),
+            Some(ListAtErr::Future)
+        );
     }
 }

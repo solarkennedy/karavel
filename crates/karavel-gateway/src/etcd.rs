@@ -379,11 +379,13 @@ impl Shim {
             // Leases live in their own soft version space with no
             // snapshots: served from now whatever the revision asked.
             let at = (r.revision > 0 && s.k != LEASE).then_some(r.revision as u64);
-            let paged = r.limit > 0 && s.k != LEASE;
-            let (lrv, items) = if at.is_some() || paged {
-                let retain_over = paged.then_some(r.limit as usize);
+            // A paged list or a count: the apiserver learns a revision it
+            // may read at next (the continued pages, its consistency
+            // check), so the keeper retains the snapshot.
+            let retain = (r.limit > 0 || r.count_only) && s.k != LEASE;
+            let (lrv, items) = if at.is_some() || retain {
                 self.keeper
-                    .list(at, s.k, s.ns.as_deref(), &s.name_prefix, retain_over)
+                    .list(at, s.k, s.ns.as_deref(), &s.name_prefix, retain)
                     .await
                     .map_err(Self::list_at_status)?
             } else {
