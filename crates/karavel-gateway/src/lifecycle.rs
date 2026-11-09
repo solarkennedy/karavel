@@ -15,13 +15,19 @@
 //! Unknown because the gateway was away (§4 "on leader change the new
 //! leader starts a fresh grace period for every node").
 //!
+//! The `node.kubernetes.io/not-ready` taints follow the node's own
+//! `Ready` report, event-driven from a node watch (2026-11-08): the
+//! apiserver's TaintNodesByCondition admission plugin puts one on every
+//! new node and upstream's controller removes it at the first `Ready=True`;
+//! `Ready=False` adds them back. Without this nothing created through the
+//! north door would ever schedule.
+//!
 //! Not upstream's node lifecycle controller: no eviction rate limit, no
-//! zone-wide partial-disruption mode, no `not-ready` taint on
-//! `Ready=False` (kubelet sets False itself; the taint is added), the
-//! pressure conditions are left alone. See COMPATIBILITY.md §3.
+//! zone-wide partial-disruption mode, the pressure conditions are left
+//! alone. See COMPATIBILITY.md §3.
 
 use crate::selector::FieldSelector;
-use crate::store::{rfc3339_now, Filter, Store, NODE, POD};
+use crate::store::{rfc3339_now, EventType, Filter, Obj, Store, WatchErr, WatchRx, NODE, POD};
 use futures_util::future::join_all;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -63,6 +69,9 @@ pub struct LifecycleStats {
     pub unknown_now: AtomicU64,
     /// Nanoseconds spent in the last sweep.
     pub sweep_ns_last: AtomicU64,
+    /// `not-ready` taints removed at `Ready=True` and added at `Ready=False`.
+    pub not_ready_removed: AtomicU64,
+    pub not_ready_added: AtomicU64,
 }
 
 pub struct Lifecycle {
@@ -84,17 +93,39 @@ impl Lifecycle {
                     .build()
                     .expect("lifecycle runtime");
                 let mut state = State::recover(&store);
+                let mut rx = rt.block_on(node_events(&store, &st));
                 while !sp.load(Relaxed) {
                     let t0 = Instant::now();
                     rt.block_on(sweep(&store, &opts, &mut state, &st, &sp));
                     st.sweep_ns_last
                         .store(t0.elapsed().as_nanos() as u64, Relaxed);
                     st.sweeps.fetch_add(1, Relaxed);
-                    let mut waited = Duration::ZERO;
-                    while waited < opts.period && !sp.load(Relaxed) {
-                        let step = Duration::from_millis(100).min(opts.period - waited);
-                        std::thread::sleep(step);
-                        waited += step;
+                    // Between sweeps: the node watch, for the not-ready taints.
+                    let deadline = Instant::now() + opts.period;
+                    while !sp.load(Relaxed) {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let step = Duration::from_millis(100).min(deadline - now);
+                        let got = rt.block_on(async {
+                            tokio::select! {
+                                r = rx.recv() => Some(r),
+                                _ = tokio::time::sleep(step) => None,
+                            }
+                        });
+                        match got {
+                            Some(Ok(ev)) => {
+                                if ev.ty != EventType::Deleted {
+                                    rt.block_on(sync_not_ready(&store, &ev.obj, &st));
+                                }
+                            }
+                            Some(Err(WatchErr::Lagged)) => {
+                                rx = rt.block_on(node_events(&store, &st));
+                            }
+                            Some(Err(WatchErr::Closed)) => return,
+                            None => {}
+                        }
                     }
                 }
             })
@@ -139,7 +170,6 @@ impl State {
     }
 }
 
-#[cfg(test)]
 fn ready_status(v: &Value) -> &str {
     v["status"]["conditions"]
         .as_array()
@@ -191,6 +221,84 @@ fn mark_unknown(mut v: Value) -> Result<Value, crate::store::ApiError> {
         }
     }
     Ok(v)
+}
+
+fn has_taint(v: &Value, key: &str) -> bool {
+    v["spec"]["taints"]
+        .as_array()
+        .is_some_and(|ts| ts.iter().any(|t| t["key"] == key))
+}
+
+/// Add (both effects; `timeAdded` on NoExecute only, as upstream
+/// validates) or remove every `not-ready` taint.
+fn set_not_ready(mut v: Value, add: bool) -> Result<Value, crate::store::ApiError> {
+    if add {
+        let now = rfc3339_now();
+        if !v["spec"]["taints"].is_array() {
+            v["spec"]["taints"] = json!([]);
+        }
+        let taints = v["spec"]["taints"].as_array_mut().unwrap();
+        for effect in ["NoSchedule", "NoExecute"] {
+            if !taints
+                .iter()
+                .any(|t| t["key"] == TAINT_NOT_READY && t["effect"] == effect)
+            {
+                let mut t = json!({"key": TAINT_NOT_READY, "effect": effect});
+                if effect == "NoExecute" {
+                    t["timeAdded"] = json!(now);
+                }
+                taints.push(t);
+            }
+        }
+    } else if let Some(taints) = v["spec"]["taints"].as_array_mut() {
+        taints.retain(|t| t["key"] != TAINT_NOT_READY);
+        if taints.is_empty() {
+            v["spec"].as_object_mut().unwrap().remove("taints");
+        }
+    }
+    Ok(v)
+}
+
+/// A node watch from now with the current nodes replayed, each brought in
+/// line with its own Ready report.
+async fn node_events(store: &Arc<Store>, stats: &LifecycleStats) -> WatchRx {
+    let (replay, rx) = store
+        .watch(NODE, None, &Filter::default(), 0)
+        .expect("node watch");
+    for ev in &replay {
+        sync_not_ready(store, &ev.obj, stats).await;
+    }
+    rx
+}
+
+/// Make the `not-ready` taints agree with the node's `Ready` condition:
+/// `True` removes them, `False` adds them, anything else is the sweep's.
+async fn sync_not_ready(store: &Store, obj: &Obj, stats: &LifecycleStats) {
+    let Ok(v) = serde_json::from_slice::<Value>(&obj.json()) else {
+        return;
+    };
+    let add = match ready_status(&v) {
+        "True" if has_taint(&v, TAINT_NOT_READY) => false,
+        "False" if !has_taint(&v, TAINT_NOT_READY) => true,
+        _ => return,
+    };
+    match store
+        .modify(NODE, "", &obj.meta.name, None, |v| set_not_ready(v, add))
+        .await
+    {
+        Ok(_) => {
+            if add {
+                stats.not_ready_added.fetch_add(1, Relaxed);
+            } else {
+                stats.not_ready_removed.fetch_add(1, Relaxed);
+            }
+        }
+        Err(e) if e.code == 404 => {}
+        Err(e) => eprintln!(
+            "lifecycle: not-ready taint on {}: {}",
+            obj.meta.name, e.message
+        ),
+    }
 }
 
 fn clear_unreachable(mut v: Value) -> Result<Value, crate::store::ApiError> {
