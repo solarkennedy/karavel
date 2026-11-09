@@ -754,6 +754,7 @@ async fn run_watch(
     id: i64,
     c: WatchCreateRequest,
     tx: mpsc::Sender<Result<WatchResponse, Status>>,
+    mut progress_rx: mpsc::Receiver<()>,
 ) {
     let header = |rev: u64| shim.header(rev);
     let (Ok(key), Ok(end)) = (
@@ -891,6 +892,7 @@ async fn run_watch(
     }
     let mut progress = tokio::time::interval(Duration::from_secs(10));
     progress.tick().await;
+    let mut drained_arc: Vec<Arc<Event>> = Vec::new();
     loop {
         tokio::select! {
             ev = rx.recv() => match ev {
@@ -908,8 +910,40 @@ async fn run_watch(
                 }
                 Err(WatchErr::Closed) => return,
             },
-            _ = progress.tick(), if c.progress_notify => {
-                let r = WatchResponse { header: header(shim.rev(scope.k)), watch_id: id, ..Default::default() };
+            // A progress notification, periodic or requested: etcd sends
+            // one only after every event at or below its revision, and
+            // the apiserver's consistent reads from its cache rely on
+            // that order. Drain the cursor to the published index first,
+            // then notify at that index (Leases: their own space, which
+            // their channel delivers in order).
+            want = async {
+                tokio::select! {
+                    _ = progress.tick(), if c.progress_notify => true,
+                    got = progress_rx.recv() => got.is_some(),
+                }
+            } => {
+                if !want {
+                    return;
+                }
+                drained_arc.clear();
+                let at = match rx.drain_to_published(&mut drained_arc) {
+                    Ok(at) => at,
+                    Err(WatchErr::Lagged) => {
+                        trace!("watch {id} lagged: compacted");
+                        let _ = tx.send(Ok(compacted(shim.rev(scope.k)))).await;
+                        return;
+                    }
+                    Err(WatchErr::Closed) => return,
+                };
+                for ev in &drained_arc {
+                    if let Some(r) = to_response(ev) {
+                        if tx.send(Ok(r)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                let rev = at.unwrap_or_else(|| shim.rev(scope.k));
+                let r = WatchResponse { header: header(rev), watch_id: id, ..Default::default() };
                 if tx.send(Ok(r)).await.is_err() {
                     return;
                 }
@@ -930,7 +964,8 @@ impl Watch for Shim {
         let (tx, rx) = mpsc::channel::<Result<WatchResponse, Status>>(1024);
         let shim = self.clone();
         tokio::spawn(async move {
-            let mut watches: HashMap<i64, (tokio::task::JoinHandle<()>, usize)> = HashMap::new();
+            let mut watches: HashMap<i64, (tokio::task::JoinHandle<()>, usize, mpsc::Sender<()>)> =
+                HashMap::new();
             while let Some(msg) = inbound.next().await {
                 let Ok(msg) = msg else { break };
                 match msg.request_union {
@@ -951,11 +986,12 @@ impl Watch for Shim {
                                 _ => OPAQUE,
                             }
                         };
-                        let h = tokio::spawn(run_watch(shim.clone(), id, c, tx.clone()));
-                        watches.insert(id, (h, k));
+                        let (ptx, prx) = mpsc::channel::<()>(4);
+                        let h = tokio::spawn(run_watch(shim.clone(), id, c, tx.clone(), prx));
+                        watches.insert(id, (h, k, ptx));
                     }
                     Some(RequestUnion::CancelRequest(c)) => {
-                        if let Some((h, k)) = watches.remove(&c.watch_id) {
+                        if let Some((h, k, _)) = watches.remove(&c.watch_id) {
                             h.abort();
                             let r = WatchResponse {
                                 header: shim.header(shim.rev(k)),
@@ -978,7 +1014,7 @@ impl Watch for Shim {
                         // broadcasts one, but every kind here shares the
                         // log's space except Leases, so this is what a
                         // broadcast would mean.
-                        watches.retain(|_, (h, _)| !h.is_finished());
+                        watches.retain(|_, (h, _, _)| !h.is_finished());
                         if watches.is_empty() {
                             let r = WatchResponse {
                                 header: shim.header(shim.store.current_rv()),
@@ -989,21 +1025,16 @@ impl Watch for Shim {
                                 break;
                             }
                         }
-                        for (id, (_, k)) in &watches {
-                            let r = WatchResponse {
-                                header: shim.header(shim.rev(*k)),
-                                watch_id: *id,
-                                ..Default::default()
-                            };
-                            if tx.send(Ok(r)).await.is_err() {
-                                break;
-                            }
+                        // Each watch task drains its events first, then
+                        // notifies; a full channel means one is pending.
+                        for (_, (_, _, ptx)) in &watches {
+                            let _ = ptx.try_send(());
                         }
                     }
                     None => {}
                 }
             }
-            for (h, _) in watches.into_values() {
+            for (h, _, _) in watches.into_values() {
                 h.abort();
             }
         });

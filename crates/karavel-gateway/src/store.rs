@@ -2781,6 +2781,24 @@ impl WatchRx {
     pub fn ordered(&self) -> bool {
         !matches!(self, WatchRx::Queue(_))
     }
+
+    /// Every event up to the published index, without waiting, and that
+    /// index: what a progress notification must be preceded by (etcd
+    /// sends one only after every event at or below its revision). For
+    /// the channel-fed variants there is no position to drain to; `None`.
+    pub fn drain_to_published(
+        &mut self,
+        out: &mut Vec<Arc<Event>>,
+    ) -> Result<Option<u64>, WatchErr> {
+        match self {
+            WatchRx::Ring(c) => {
+                let published = *c.applied.borrow();
+                c.scan_to_published(out, |_| true)?;
+                Ok(Some(published))
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 // ---- The north door's seam (`etcd.rs`) --------------------------------
