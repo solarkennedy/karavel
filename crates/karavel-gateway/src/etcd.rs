@@ -737,9 +737,14 @@ impl Kv for Shim {
 
     async fn compact(
         &self,
-        _r: Request<CompactionRequest>,
+        r: Request<CompactionRequest>,
     ) -> Result<Response<CompactionResponse>, Status> {
-        // The ring is the compaction policy; nothing to do.
+        // The ring is the storage policy; the floor is what the apiserver
+        // asked for, so lists below it are "compacted" from now on, as
+        // in etcd (the apiserver compacts every five minutes).
+        let rev = r.get_ref().revision.max(0) as u64;
+        trace!("compact {rev}");
+        self.keeper.compact(rev);
         Ok(Response::new(CompactionResponse {
             header: self.header(self.store.current_rv()),
         }))

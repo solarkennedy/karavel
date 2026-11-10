@@ -17,7 +17,7 @@
 //! fed from live pods; priorities and preemption are not implemented
 //! (COMPATIBILITY.md). Pods naming another scheduler are left alone.
 
-use crate::store::{EventType, Filter, Store, WatchErr, WatchRx, NODE, POD};
+use crate::store::{EventType, Filter, Store, WatchErr, WatchRx, EVENT, NODE, POD};
 use karavel_core::sched::{
     quantity, Binder, Binding, Effect, NodeSpec, NodeTable, PodRequest, PodTable, Resources,
     Scheduler, SchedulerConfig, SpreadIndex, Taint, Toleration, Verdict,
@@ -25,9 +25,10 @@ use karavel_core::sched::{
 use karavel_k8s_proto::k8s::io::api::core::v1 as core;
 use prost::Message;
 use rustc_hash::FxHashMap;
+use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone)]
 pub struct LiveOpts {
@@ -38,6 +39,12 @@ pub struct LiveOpts {
     pub idle: Duration,
     /// Back-off for a pod found unschedulable, unless the node set changes.
     pub retry_after: Duration,
+    /// Record the scheduler's Events: `Scheduled` on a bind,
+    /// `FailedScheduling` on a pod's first failed attempt, as upstream's
+    /// scheduler does and clients (the conformance suite among them)
+    /// wait for. One Event per bind on the pod-creation path; off for a
+    /// measurement that does not want it.
+    pub events: bool,
 }
 
 impl Default for LiveOpts {
@@ -47,6 +54,7 @@ impl Default for LiveOpts {
             max_per_cycle: 50_000,
             idle: Duration::from_millis(2),
             retry_after: Duration::from_secs(1),
+            events: true,
         }
     }
 }
@@ -54,6 +62,8 @@ impl Default for LiveOpts {
 #[derive(Default)]
 pub struct LiveStats {
     pub cycles: AtomicU64,
+    /// Scheduler Events the store refused.
+    pub event_failures: AtomicU64,
     pub scheduled: AtomicU64,
     /// Capacity rejections at bind time (retried).
     pub rejected: AtomicU64,
@@ -106,6 +116,8 @@ pub(crate) type PodKey = (Arc<str>, Arc<str>);
 
 struct Pending {
     rv: u64,
+    /// For the Events' involvedObject.
+    uid: String,
     req: Resources,
     required: Vec<Vec<(String, String)>>,
     toleration_set: u32,
@@ -335,6 +347,11 @@ impl Live {
             .metadata
             .as_ref()
             .is_some_and(|m| m.deletion_timestamp.is_some());
+        let uid = p
+            .metadata
+            .as_ref()
+            .and_then(|m| m.uid.clone())
+            .unwrap_or_default();
         if !obj.meta.node_name.is_empty() {
             // Bound, by us or by anyone: account for it once.
             self.pending.remove(&key);
@@ -413,6 +430,7 @@ impl Live {
             key,
             Pending {
                 rv: obj.rv,
+                uid,
                 req: requests(&spec),
                 required,
                 toleration_set,
@@ -500,6 +518,31 @@ impl Live {
         }
     }
 
+    /// One Event from the scheduler, as upstream's recorder writes them.
+    fn event(&self, k: &PodKey, uid: &str, ty: &str, reason: &str, message: &str) {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        let ts = crate::proto::rfc3339(now.as_secs() as i64, 0, 0);
+        let ev = json!({
+            "metadata": {"name": format!("{}.{:x}", k.1, now.as_nanos()), "namespace": k.0.as_ref()},
+            "involvedObject": {"kind": "Pod", "apiVersion": "v1", "namespace": k.0.as_ref(), "name": k.1.as_ref(), "uid": uid},
+            "reason": reason, "message": message, "type": ty,
+            "source": {"component": "default-scheduler"},
+            "reportingComponent": "default-scheduler", "reportingInstance": "default-scheduler-karavel",
+            "firstTimestamp": ts, "lastTimestamp": ts, "count": 1,
+        });
+        if let Err(e) = self.store.create(EVENT, &k.0, ev) {
+            self.stats.event_failures.fetch_add(1, Relaxed);
+            if self.stats.event_failures.load(Relaxed) == 1 {
+                eprintln!(
+                    "scheduler: event for {}/{} not recorded: {}",
+                    k.0, k.1, e.message
+                );
+            }
+        }
+    }
+
     fn cycle(&mut self) {
         let now = Instant::now();
         if self.nodes.live() == 0 {
@@ -558,10 +601,18 @@ impl Live {
         // Pods found unschedulable on their first attempt get the
         // PodScheduled=False condition upstream's scheduler sets, once.
         let mut marks: Vec<(PodKey, u64)> = Vec::new();
+        let mut scheduled: Vec<(PodKey, String, String)> = Vec::new();
         for (i, k) in keys.iter().enumerate() {
             match outcome[i] {
                 Some(Ok(slot)) => {
                     let p = self.pending.remove(k).expect("queued");
+                    if self.opts.events {
+                        scheduled.push((
+                            k.clone(),
+                            p.uid.clone(),
+                            self.nodes.name(slot).to_string(),
+                        ));
+                    }
                     self.bound
                         .insert(k.clone(), (slot, self.slot_gen[slot as usize], p.req));
                 }
@@ -601,6 +652,20 @@ impl Live {
                     p.rv = rv;
                 }
             }
+            if self.opts.events {
+                for (k, _) in &marks {
+                    let uid = self
+                        .pending
+                        .get(k)
+                        .map(|p| p.uid.clone())
+                        .unwrap_or_default();
+                    self.event(k, &uid, "Warning", "FailedScheduling", &message);
+                }
+            }
+        }
+        for (k, uid, node) in &scheduled {
+            let message = format!("Successfully assigned {}/{} to {node}", k.0, k.1);
+            self.event(k, uid, "Normal", "Scheduled", &message);
         }
         let s = &self.stats;
         s.cycles.fetch_add(1, Relaxed);
@@ -840,6 +905,18 @@ mod tests {
         }
         assert_eq!(cond("huge"), ("False".into(), "Unschedulable".into()));
         assert_eq!(cond("notol"), ("False".into(), "Unschedulable".into()));
+        // The scheduler's Events, as upstream's recorder writes them.
+        let (_, events) = store.list(EVENT, Some("default"), &Filter::default());
+        let reasons = |name: &str| -> Vec<String> {
+            events
+                .iter()
+                .map(|e| serde_json::from_slice::<Value>(&e.json()).unwrap())
+                .filter(|v| v["involvedObject"]["name"] == name)
+                .map(|v| v["reason"].as_str().unwrap_or("").to_string())
+                .collect()
+        };
+        assert_eq!(reasons("p1"), vec!["Scheduled"]);
+        assert_eq!(reasons("huge"), vec!["FailedScheduling"]);
         // Deleting a pod frees its node; a new node makes the pinned-out
         // pod schedulable.
         let rt = tokio::runtime::Builder::new_current_thread()

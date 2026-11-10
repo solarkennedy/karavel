@@ -3214,6 +3214,11 @@ struct Retained {
 /// etcd's does under compaction.
 pub(crate) struct Keeper {
     tx: std::sync::mpsc::Sender<KeepReq>,
+    /// The apiserver's `Compact` floor: revisions below it are gone, as
+    /// in etcd, even when a quiet snapshot could still serve them (the
+    /// apiserver compacts every five minutes, and clients are written to
+    /// meet the `410` that follows).
+    compacted: Arc<AtomicU64>,
 }
 
 const RETAIN_FOR: Duration = Duration::from_secs(60);
@@ -3224,14 +3229,21 @@ const PERIODIC: Duration = Duration::from_secs(1);
 impl Keeper {
     pub(crate) fn spawn(reader: Reader) -> Keeper {
         let (tx, rx) = std::sync::mpsc::channel::<KeepReq>();
+        let compacted = Arc::new(AtomicU64::new(0));
+        let floor = compacted.clone();
         std::thread::Builder::new()
             .name("snapshot-keeper".into())
-            .spawn(move || Self::run(reader, rx))
+            .spawn(move || Self::run(reader, rx, floor))
             .expect("snapshot keeper thread");
-        Keeper { tx }
+        Keeper { tx, compacted }
     }
 
-    fn run(reader: Reader, rx: std::sync::mpsc::Receiver<KeepReq>) {
+    /// etcd's `Compact(rev)`: nothing below `rev` is served afterwards.
+    pub(crate) fn compact(&self, rev: u64) {
+        self.compacted.fetch_max(rev, Relaxed);
+    }
+
+    fn run(reader: Reader, rx: std::sync::mpsc::Receiver<KeepReq>, compacted: Arc<AtomicU64>) {
         // Ascending by index.
         let mut held: Vec<Retained> = Vec::new();
         let mut last_periodic = Instant::now();
@@ -3293,6 +3305,7 @@ impl Keeper {
                     ))
                 }
                 Some(rev) if rev > current => Err(ListAtErr::Future),
+                Some(rev) if rev < compacted.load(Relaxed) => Err(ListAtErr::Compacted),
                 Some(rev) => {
                     // A snapshot on either side of `rev` is the kind's
                     // state at `rev` if the kind was quiet in between;
@@ -4013,6 +4026,16 @@ mod tests {
                 .err(),
             Some(ListAtErr::Future)
         );
+        // A compaction makes older revisions gone, servable or not.
+        keeper.compact(r3);
+        assert_eq!(
+            rt.block_on(keeper.list(Some(r2), OPAQUE, None, "/registry/widgets/", false))
+                .err(),
+            Some(ListAtErr::Compacted)
+        );
+        assert!(rt
+            .block_on(keeper.list(Some(r3), OPAQUE, None, "/registry/widgets/", false))
+            .is_ok());
     }
 
     #[test]

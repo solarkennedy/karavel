@@ -83,9 +83,12 @@ stock kubelet v1.37.1 with the following known holes (`phase0/kubelet`,
   `schedulerName` is left alone. A binding writes `spec.nodeName` and the
   `PodScheduled=True` condition (what the Binding subresource sets
   upstream); a pod no node fits gets `PodScheduled=False`, reason
-  `Unschedulable`, on its first attempt (2026-11-09). No `Binding`
-  subresource, no scheduling events. A node without `Ready=True` is
-  skipped outright rather than via the not-ready taint.
+  `Unschedulable`, on its first attempt (2026-11-09), with the Events
+  upstream's scheduler records (`Scheduled` on a bind, `FailedScheduling`
+  on that first attempt; `karavel-bench gateway --sched-events=false`
+  for a measurement that does not want one Event per bind). No `Binding`
+  subresource. A node without `Ready=True` is skipped outright rather
+  than via the not-ready taint.
 - The node lifecycle controller runs in the gateway's process
   (`karavel-gateway::lifecycle`, 2026-10-25): liveness is read from Lease
   renewals (never the log), a node silent for the grace period (50 s)

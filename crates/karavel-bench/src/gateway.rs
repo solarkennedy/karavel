@@ -46,6 +46,10 @@ pub struct GatewayArgs {
     pub scheduler: bool,
     #[arg(long, default_value_t = 2)]
     pub sched_threads: usize,
+    /// The scheduler's Scheduled and FailedScheduling Events (one per
+    /// bind); off for a measurement that does not want them.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub sched_events: bool,
     /// Serve the etcd v3 API on this unix socket from the same store, for
     /// a stock kube-apiserver (`--etcd-servers=unix://<path>`): the north
     /// door (hack/north/control-plane.sh).
@@ -93,6 +97,7 @@ pub fn run(a: GatewayArgs) {
     let _controllers = a.scheduler.then(|| {
         let mut o = LiveOpts::default();
         o.cfg.threads = a.sched_threads.max(1);
+        o.events = a.sched_events;
         (
             LiveScheduler::spawn(store.clone(), o),
             Lifecycle::spawn(store.clone(), LifecycleOpts::default()),
