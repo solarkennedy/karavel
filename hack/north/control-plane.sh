@@ -22,7 +22,12 @@
 # TOOLS (target/tools), KARAVEL_BENCH (target/release/karavel-bench),
 # DATA (unset: in-memory store; a directory: durable log there),
 # CONTROLLERS (the kube-controller-manager set; default below), WORKERS (4),
-# EXTRA_CLIENTS (more gateway identities, comma separated).
+# EXTRA_CLIENTS (more gateway identities, comma separated),
+# SDK (1: the gateway serves the SDK door on <run-dir>/sdk.sock and the
+# ReplicaSet controller runs on it, Tier B, target/sdk/karavel-controllers
+# built from sdk/, with kube-controller-manager's own turned off),
+# SDK_ARGS (more flags for karavel-controllers), KCM_QPS (1000),
+# GATEWAY_ARGS (more flags for the gateway).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 unset GOMAXPROCS
@@ -30,19 +35,22 @@ TOOLS=${TOOLS:-target/tools}
 KB=${KARAVEL_BENCH:-target/release/karavel-bench}
 WORKERS=${WORKERS:-4}
 BACKEND=${BACKEND:-karavel}
+SDK=${SDK:-0}
+KCM_QPS=${KCM_QPS:-1000}
 # Everything upstream runs by default except what Karavel does itself
 # (node lifecycle) or what needs a cloud or a CNI.
 if [ "$BACKEND" = stock ]; then
   CONTROLLERS=${CONTROLLERS:-*,-node-ipam-controller}
 else
   CONTROLLERS=${CONTROLLERS:-*,-node-lifecycle-controller,-taint-eviction-controller,-node-ipam-controller}
+  [ "$SDK" = 1 ] && CONTROLLERS="$CONTROLLERS,-replicaset-controller"
 fi
 
 # Anything left from an earlier run (a run dir removed before `stop`, a
 # killed shell): ours are the only processes with these arguments.
 kill_stale() {
   local p
-  for p in $(pgrep -f 'kube-apiserver --etcd-servers=unix://etcd.sock' ; pgrep -f 'karavel-bench gateway .*--etcd-socket' ; pgrep -f 'kube-controller-manager --kubeconfig=.*/apiserver/kubeconfig-system_kube-controller-manager' ; pgrep -f 'etcd --name north' ; pgrep -f 'kube-scheduler --config=.*/apiserver/scheduler-config.yaml'); do
+  for p in $(pgrep -f 'kube-apiserver --etcd-servers=unix://etcd.sock' ; pgrep -f 'karavel-bench gateway .*--etcd-socket' ; pgrep -f 'kube-controller-manager --kubeconfig=.*/apiserver/kubeconfig-system_kube-controller-manager' ; pgrep -f 'etcd --name north' ; pgrep -f 'karavel-controllers --sdk-socket' ; pgrep -f 'kube-scheduler --config=.*/apiserver/scheduler-config.yaml'); do
     kill -9 "$p" 2>/dev/null || true
   done
   pkill -x kwok 2>/dev/null || true
@@ -95,6 +103,7 @@ start)
   nohup "$KB" gateway --scheduler --tls true --listen 0.0.0.0:6443 --advertise 127.0.0.1:6443 \
     --workers "$WORKERS" --client "$CLIENTS" --run-dir "$RUN/gateway" \
     --etcd-socket "$RUN/etcd.sock" ${DATA:+--data-dir "$DATA"} --stats-secs 30 \
+    $([ "$SDK" = 1 ] && echo "--sdk-socket $RUN/sdk.sock") ${GATEWAY_ARGS:-} \
     --apiserver https://127.0.0.1:6444 --apiserver-ca "$RUN/apiserver/ca.pem" \
     --apiserver-cert "$RUN/front-proxy/client-front-proxy-client.pem" \
     --apiserver-key "$RUN/front-proxy/client-front-proxy-client-key.pem" \
@@ -144,7 +153,7 @@ start)
     --authorization-kubeconfig="$RUN/apiserver/kubeconfig-system_kube-controller-manager" \
     --controllers="$CONTROLLERS" \
     --service-account-private-key-file="$RUN/apiserver/sa.key" --root-ca-file="$RUN/apiserver/ca.pem" \
-    --kube-api-qps=1000 --kube-api-burst=2000 \
+    --kube-api-qps="$KCM_QPS" --kube-api-burst=$((KCM_QPS * 2)) \
     --leader-elect=false --secure-port=0 --use-service-account-credentials=true \
     > "$RUN/logs/kube-controller-manager.log" 2>&1 &
   echo $! > "$RUN/kube-controller-manager.pid"
@@ -168,6 +177,13 @@ YAML
     echo "north door (stock baseline) up: kubectl --kubeconfig $RUN/apiserver/kubeconfig-admin (apiserver https://127.0.0.1:6444 over etcd); kwok procs: $PROCS"
     exit 0
   fi
+  # 4b. The Tier B controllers on the SDK door.
+  if [ "$SDK" = 1 ]; then
+    [ -x target/sdk/karavel-controllers ] || (cd sdk && go build -o ../target/sdk/karavel-controllers ./cmd/karavel-controllers)
+    nohup target/sdk/karavel-controllers --sdk-socket "$RUN/sdk.sock" ${SDK_ARGS:-} \
+      > "$RUN/logs/karavel-controllers.log" 2>&1 &
+    echo $! > "$RUN/karavel-controllers.pid"
+  fi
   # 5. kwok against the gateway, if asked.
   if [ "$PROCS" -gt 0 ]; then
     hack/stock/kwok-local.sh start "$RUN/gateway" "$PROCS" > /dev/null
@@ -179,7 +195,7 @@ stop)
   hack/stock/kwok-local.sh stop "$RUN/gateway" > /dev/null 2>&1 || true
   hack/stock/kwok-local.sh stop "$RUN/apiserver" > /dev/null 2>&1 || true
   kill_stale
-  for p in kube-controller-manager kube-scheduler kube-apiserver gateway etcd; do
+  for p in karavel-controllers kube-controller-manager kube-scheduler kube-apiserver gateway etcd; do
     [ -f "$RUN/$p.pid" ] || continue
     pid=$(cat "$RUN/$p.pid")
     kill "$pid" 2>/dev/null || true
@@ -191,7 +207,7 @@ stop)
   ;;
 status)
   RUN=$1
-  for p in gateway etcd kube-apiserver kube-scheduler kube-controller-manager; do
+  for p in gateway etcd kube-apiserver kube-scheduler kube-controller-manager karavel-controllers; do
     [ -f "$RUN/$p.pid" ] || continue
     if [ -f "$RUN/$p.pid" ] && kill -0 "$(cat "$RUN/$p.pid")" 2>/dev/null; then echo "$p: running ($(cat "$RUN/$p.pid"))"; else echo "$p: down"; fi
   done

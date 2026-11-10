@@ -74,6 +74,7 @@ fn machine_opts(a: &DeterminismArgs) -> MachineOpts {
             chunk_size: a.chunk_mib << 20,
             max_chunks: 1024,
             hugepages: false,
+            shared: false,
         },
         ring_capacity: 1 << 20,
         capacity: a.pods + 1024,

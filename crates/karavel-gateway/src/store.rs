@@ -605,6 +605,9 @@ pub struct StoreOpts {
     /// fsync every batch before acknowledging it. Off only to measure
     /// what durability costs.
     pub fsync: bool,
+    /// Arena and watch ring in memfds the SDK door hands to co-located
+    /// clients (`sdk`, ARCHITECTURE.md §8). Off: anonymous memory.
+    pub shared: bool,
 }
 
 impl Default for StoreOpts {
@@ -619,6 +622,7 @@ impl Default for StoreOpts {
             data_dir: None,
             snapshot_log_bytes: 1 << 30,
             fsync: true,
+            shared: false,
         }
     }
 }
@@ -820,6 +824,7 @@ impl Store {
                 chunk_size: o.arena_chunk_bytes,
                 max_chunks: o.arena_chunks,
                 hugepages: o.hugepages,
+                shared: o.shared,
             },
             ring_capacity: o.ring_capacity,
             capacity: o.capacity,
@@ -3076,6 +3081,72 @@ impl Store {
         Ok(rv)
     }
 
+    /// A batch of raw writes from a thread outside the runtime (the SDK
+    /// door): queued together, so the applier takes them as one batch
+    /// (one fsync) unless it is already mid-batch, and answered in order.
+    /// Not for Leases.
+    pub(crate) fn raw_batch(&self, ops: Vec<RawOp>) -> Vec<Result<u64, ApplyError>> {
+        let mut waits = Vec::with_capacity(ops.len());
+        for op in ops {
+            let (k, skey, created, deleted, op) = match op {
+                RawOp::Put {
+                    k,
+                    ns,
+                    name,
+                    bytes,
+                    expected,
+                } => {
+                    let key = Self::key(k, &ns, &name);
+                    let existed = match expected {
+                        Some(e) => e != 0,
+                        None => self.reader.rv(&key).is_some(),
+                    };
+                    let op = Op::Put {
+                        key,
+                        expected_rv: expected,
+                        bytes,
+                    };
+                    (k, None, !existed, false, op)
+                }
+                RawOp::Delete {
+                    k,
+                    ns,
+                    name,
+                    expected,
+                } => {
+                    let op = Op::Delete {
+                        key: Self::key(k, &ns, &name),
+                        expected_rv: expected,
+                    };
+                    (k, Some(Self::skey(k, &ns, &name)), false, true, op)
+                }
+            };
+            let (reply, rx) = oneshot::channel();
+            let sent = self.queue().send(Pending { op, reply }).is_ok();
+            waits.push((k, skey, created, deleted, sent.then_some(rx)));
+        }
+        waits
+            .into_iter()
+            .map(|(k, skey, created, deleted, rx)| {
+                let r = rx
+                    .and_then(|rx| rx.blocking_recv().ok())
+                    .unwrap_or(Err(ApplyError::Decode("applier stopped")));
+                if r.is_ok() {
+                    if created {
+                        self.counts[k].fetch_add(1, Relaxed);
+                    }
+                    if deleted {
+                        self.counts[k].fetch_sub(1, Relaxed);
+                        if let Some(skey) = skey {
+                            self.pending_ready.lock().unwrap().remove(&skey);
+                        }
+                    }
+                }
+                r
+            })
+            .collect()
+    }
+
     /// Events of a kind after `after` (a version in the kind's space), no
     /// replay at 0; `410 Gone` as an error if the history is gone.
     pub(crate) fn raw_watch(
@@ -3098,6 +3169,25 @@ impl Store {
         }
         self.watch(k, ns, &Filter::default(), after)
     }
+}
+
+/// One write of [`Store::raw_batch`]: the stored bytes of an object under
+/// its key, with the applier's version check (`None` unconditional,
+/// `Some(0)` must not exist, `Some(rv)` must be at that version).
+pub(crate) enum RawOp {
+    Put {
+        k: usize,
+        ns: String,
+        name: String,
+        bytes: Bytes,
+        expected: Option<u64>,
+    },
+    Delete {
+        k: usize,
+        ns: String,
+        name: String,
+        expected: Option<u64>,
+    },
 }
 
 /// Set the `PodScheduled` condition on a pod message, replacing any

@@ -62,6 +62,11 @@ pub struct GatewayArgs {
     /// CA (--apiserver-ca) to verify it.
     #[arg(long)]
     pub apiserver: Option<String>,
+    /// Serve the SDK door on this unix socket (ARCHITECTURE.md §8): the
+    /// arena and the watch ring live in memfds a co-located controller
+    /// maps read-only, and it writes in batches through a staging region.
+    #[arg(long)]
+    pub sdk_socket: Option<PathBuf>,
     #[arg(long)]
     pub apiserver_ca: Option<PathBuf>,
     #[arg(long)]
@@ -85,6 +90,7 @@ pub fn run(a: GatewayArgs) {
     let store = Arc::new(Store::with_opts(StoreOpts {
         data_dir: a.data_dir.clone(),
         fsync: a.fsync,
+        shared: a.sdk_socket.is_some(),
         ..a.store.opts(0)
     }));
     for ns in ["default", "kube-system", "kube-node-lease", "kube-public"] {
@@ -139,6 +145,11 @@ pub fn run(a: GatewayArgs) {
     let _etcd = a.etcd_socket.as_ref().map(|p| {
         let h = spawn_etcd(p, store.clone(), 2);
         println!("etcd API on unix://{}", p.display());
+        h
+    });
+    let _sdk = a.sdk_socket.as_ref().map(|p| {
+        let h = karavel_gateway::spawn_sdk(p, store.clone());
+        println!("SDK door on {}", p.display());
         h
     });
     if let Some(url) = &a.apiserver {
@@ -213,6 +224,17 @@ pub fn run(a: GatewayArgs) {
                 l.restored.load(Relaxed),
                 l.not_ready_removed.load(Relaxed),
                 l.not_ready_added.load(Relaxed),
+            );
+        }
+        if a.sdk_socket.is_some() {
+            use karavel_gateway::sdk;
+            println!(
+                "  sdk: batches={} ops={} rejected={} lists={} fetches={}",
+                sdk::BATCHES.load(Relaxed),
+                sdk::OPS.load(Relaxed),
+                sdk::REJECTED.load(Relaxed),
+                sdk::LISTS.load(Relaxed),
+                sdk::FETCHES.load(Relaxed),
             );
         }
         if let Some(l) = crate::log_line(&store) {

@@ -329,6 +329,7 @@ mod tests {
             chunk_size: 1 << 22,
             max_chunks: 16,
             hugepages: false,
+            shared: false,
         });
         let mut retired = Vec::new();
         let t = Table::new(capacity);
@@ -410,6 +411,7 @@ mod tests {
             chunk_size: 1 << 22,
             max_chunks: 4,
             hugepages: false,
+            shared: false,
         });
         let mut retired = Vec::new();
         let t = Table::new(1);

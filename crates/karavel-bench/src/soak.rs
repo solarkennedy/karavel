@@ -364,6 +364,7 @@ fn check_replica(
                 chunk_size: 64 << 20,
                 max_chunks: 256,
                 hugepages: false,
+                shared: false,
             },
             ring_capacity: 1 << 16,
             capacity: 1 << 20,

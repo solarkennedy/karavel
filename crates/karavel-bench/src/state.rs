@@ -162,6 +162,7 @@ pub fn run(a: StateArgs) {
             chunk_size: a.chunk_mib << 20,
             max_chunks: 1024,
             hugepages: a.hugepages,
+            shared: false,
         },
         ring_capacity: 1 << 24,
         capacity: a.pods,

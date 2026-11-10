@@ -567,6 +567,7 @@ mod tests {
                 chunk_size: 1 << 22,
                 max_chunks: 8,
                 hugepages: false,
+                shared: false,
             },
             ring_capacity: 64,
             capacity: 1000,

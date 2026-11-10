@@ -40,12 +40,95 @@ struct Chunk {
     base_len: usize,
 }
 
+/// A memfd the arena's chunks are carved from when the arena is shared
+/// (ARCHITECTURE.md §8): chunk `n` is the file's bytes
+/// `[n * chunk_size, (n + 1) * chunk_size)`, so an arena offset is a file
+/// offset and another process maps the whole file once, read-only, at
+/// whatever address it likes. The file is sized for every chunk up front
+/// and sparse; a chunk costs memory when the writer first touches it.
+pub struct SharedFile {
+    fd: libc::c_int,
+    len: usize,
+}
+
+impl SharedFile {
+    pub fn create(name: &str, len: usize) -> SharedFile {
+        let cname = std::ffi::CString::new(name).expect("memfd name");
+        unsafe {
+            let fd = libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC);
+            assert!(fd >= 0, "memfd_create {name}");
+            assert!(
+                libc::ftruncate(fd, len as libc::off_t) == 0,
+                "ftruncate {name}"
+            );
+            SharedFile { fd, len }
+        }
+    }
+
+    /// A file whose size can no longer change, for a region a client
+    /// writes and the owner reads (the SDK's staging region): the client
+    /// holds a writable descriptor, and without the seals could truncate
+    /// the file under the owner's mapping.
+    pub fn create_sealed(name: &str, len: usize) -> SharedFile {
+        let cname = std::ffi::CString::new(name).expect("memfd name");
+        unsafe {
+            let fd =
+                libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING);
+            assert!(fd >= 0, "memfd_create {name}");
+            assert!(
+                libc::ftruncate(fd, len as libc::off_t) == 0,
+                "ftruncate {name}"
+            );
+            let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+            assert!(
+                libc::fcntl(fd, libc::F_ADD_SEALS, seals) == 0,
+                "seal {name}"
+            );
+            SharedFile { fd, len }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The writable descriptor (the owner's).
+    pub fn fd(&self) -> libc::c_int {
+        self.fd
+    }
+
+    /// A second descriptor of the same file that can only be read and
+    /// mapped read-only: what a reader in another process is handed.
+    pub fn read_only(&self) -> std::io::Result<std::os::fd::OwnedFd> {
+        use std::os::fd::FromRawFd;
+        let path = std::ffi::CString::new(format!("/proc/self/fd/{}", self.fd)).unwrap();
+        let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+impl Drop for SharedFile {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.fd);
+        }
+    }
+}
+
 unsafe impl Send for Chunk {}
 unsafe impl Sync for Chunk {}
 
 impl Chunk {
-    /// Map `len` bytes, 2 MiB aligned so transparent hugepages apply.
-    fn map(len: usize, hugepages: bool) -> Chunk {
+    /// Map `len` bytes, 2 MiB aligned so transparent hugepages apply:
+    /// anonymous memory, or with `file` that range of a shared file.
+    fn map(len: usize, hugepages: bool, file: Option<(&SharedFile, usize)>) -> Chunk {
         const ALIGN: usize = 2 << 20;
         unsafe {
             let base_len = len + ALIGN;
@@ -60,6 +143,18 @@ impl Chunk {
             assert!(p != libc::MAP_FAILED, "mmap arena chunk");
             let base = p as *mut u8;
             let aligned = ((base as usize + ALIGN - 1) & !(ALIGN - 1)) as *mut u8;
+            if let Some((f, at)) = file {
+                assert!(at + len <= f.len, "chunk past the shared file");
+                let q = libc::mmap(
+                    aligned as *mut libc::c_void,
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_NORESERVE,
+                    f.fd,
+                    at as libc::off_t,
+                );
+                assert!(q != libc::MAP_FAILED, "mmap shared arena chunk");
+            }
             if hugepages {
                 libc::madvise(aligned as *mut libc::c_void, len, libc::MADV_HUGEPAGE);
             }
@@ -96,6 +191,8 @@ pub struct ArenaShared {
     chunks: Vec<std::sync::OnceLock<Chunk>>,
     committed: AtomicUsize,
     hugepages: bool,
+    /// The file behind the chunks when the arena is shared.
+    file: Option<SharedFile>,
     /// Slots retired by epoch reclamation, per class, drained by the writer.
     retired: Vec<SegQueue<u64>>,
     /// Objects beyond the largest class: page-granular, one mapping each,
@@ -224,6 +321,17 @@ impl ArenaShared {
     pub fn committed_bytes(&self) -> usize {
         self.committed.load(Relaxed) * self.chunk_size
     }
+
+    /// The file the chunks are carved from, if the arena was made shared.
+    /// Offsets below [`LARGE_BIT`] are offsets into it; large objects are
+    /// private mappings and never in it.
+    pub fn shared_file(&self) -> Option<&SharedFile> {
+        self.file.as_ref()
+    }
+
+    pub fn chunk_size(&self) -> usize {
+        self.chunk_size
+    }
 }
 
 /// The applier's side: bump allocation and the free lists.
@@ -239,6 +347,9 @@ pub struct ArenaOpts {
     pub chunk_size: usize,
     pub max_chunks: usize,
     pub hugepages: bool,
+    /// Carve the chunks from a memfd other processes can map (§8), and
+    /// put the watch ring in one too. Off: anonymous memory.
+    pub shared: bool,
 }
 
 impl Default for ArenaOpts {
@@ -247,6 +358,7 @@ impl Default for ArenaOpts {
             chunk_size: 1 << 30,
             max_chunks: 256,
             hugepages: true,
+            shared: false,
         }
     }
 }
@@ -263,6 +375,9 @@ impl ArenaWriter {
                 .collect(),
             committed: AtomicUsize::new(0),
             hugepages: opts.hugepages,
+            file: opts
+                .shared
+                .then(|| SharedFile::create("karavel-arena", opts.chunk_size * opts.max_chunks)),
             retired: CLASSES.iter().map(|_| SegQueue::new()).collect(),
             large: Default::default(),
             stats: ArenaStats::default(),
@@ -281,7 +396,12 @@ impl ArenaWriter {
     fn commit_chunk(&mut self) {
         let n = self.shared.committed.load(Relaxed);
         assert!(n < self.shared.chunks.len(), "arena: out of chunks");
-        let c = Chunk::map(self.shared.chunk_size, self.shared.hugepages);
+        let file = self
+            .shared
+            .file
+            .as_ref()
+            .map(|f| (f, n * self.shared.chunk_size));
+        let c = Chunk::map(self.shared.chunk_size, self.shared.hugepages, file);
         let _ = self.shared.chunks[n].set(c);
         self.shared.committed.store(n + 1, Release);
     }
@@ -374,7 +494,7 @@ impl ArenaWriter {
 
     fn put_large(&mut self, kind: u8, rv: u64, bytes: &[u8]) -> (u64, u64) {
         let len = (bytes.len() + HEADER + 4095) & !4095;
-        let c = Chunk::map(len, false);
+        let c = Chunk::map(len, false, None);
         unsafe {
             let h = &*(c.ptr as *const SlotHeader);
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), c.ptr.add(HEADER), bytes.len());
@@ -405,6 +525,7 @@ mod tests {
             chunk_size: 1 << 20,
             max_chunks: 4,
             hugepages: false,
+            shared: false,
         });
         let (o1, s1) = w.put(1, 10, b"hello");
         assert_eq!(w.shared.bytes(o1), b"hello");
@@ -425,5 +546,56 @@ mod tests {
         assert!(big & LARGE_BIT != 0);
         assert_eq!(w.shared.with_bytes(big, |b| b.len()), 100_000);
         w.shared.free_large(big);
+    }
+
+    /// A shared arena's offsets are offsets into its file: a second,
+    /// read-only mapping of the file sees what the writer put.
+    #[test]
+    fn shared_arena_is_a_file() {
+        let mut w = ArenaWriter::new(ArenaOpts {
+            chunk_size: 1 << 20,
+            max_chunks: 4,
+            hugepages: false,
+            shared: true,
+        });
+        let mut offs = Vec::new();
+        for i in 0..5000u32 {
+            let body = format!("object-{i}").repeat(20);
+            offs.push((w.put(1, i as u64, body.as_bytes()), body));
+        }
+        assert!(w.shared.committed_bytes() >= 2 << 20);
+        let f = w.shared.shared_file().expect("shared");
+        let ro = f.read_only().unwrap();
+        use std::os::fd::AsRawFd;
+        unsafe {
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                f.len(),
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                ro.as_raw_fd(),
+                0,
+            );
+            assert!(p != libc::MAP_FAILED);
+            // The read-only descriptor cannot be mapped writable.
+            let bad = libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                ro.as_raw_fd(),
+                0,
+            );
+            assert!(bad == libc::MAP_FAILED);
+            let base = p as *const u8;
+            for ((off, seq), body) in &offs {
+                let h = &*(base.add(*off as usize) as *const SlotHeader);
+                assert_eq!(h.seq.load(Acquire), *seq);
+                let len = h.len.load(Acquire) as usize;
+                let got = std::slice::from_raw_parts(base.add(*off as usize + HEADER), len);
+                assert_eq!(got, body.as_bytes());
+            }
+            libc::munmap(p, f.len());
+        }
     }
 }

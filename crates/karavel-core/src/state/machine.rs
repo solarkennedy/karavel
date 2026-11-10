@@ -175,6 +175,7 @@ struct Batch<'a> {
 
 impl Machine {
     pub fn new(opts: MachineOpts) -> (Machine, Reader) {
+        let shared = opts.arena.shared;
         let mut arena = ArenaWriter::new(opts.arena);
         let mut retiring = Vec::new();
         let (mut w, published) = {
@@ -189,7 +190,11 @@ impl Machine {
         // operation, so a list before any write returns a version a watch
         // can start from.
         w.publish(opts.first_index.max(1) - 1);
-        let ring = Arc::new(Ring::new(opts.ring_capacity));
+        let ring = Arc::new(if shared {
+            Ring::new_shared(opts.ring_capacity)
+        } else {
+            Ring::new(opts.ring_capacity)
+        });
         let interner = Arc::new(Interner::default());
         let stats = Arc::new(MachineStats::default());
         let reader = Reader {
@@ -266,6 +271,7 @@ impl Machine {
         let tf = Instant::now();
         self.index.publish(published);
         let flip = tf.elapsed().as_nanos() as u64;
+        self.ring.wake();
         self.batch += 1;
         if !self.retiring.is_empty() {
             let shared = self.arena.shared.clone();
@@ -513,6 +519,12 @@ impl Reader {
         self.view().get(ik)
     }
 
+    /// The entry for an interned key (a ring record's ids).
+    #[inline]
+    pub fn entry_of(&self, ik: IKey) -> Option<Entry> {
+        self.view().get(ik)
+    }
+
     /// The entry a dense id refers to (a member of a node or label set).
     #[inline]
     pub fn by_id(&self, id: u32) -> Option<Entry> {
@@ -689,6 +701,7 @@ mod tests {
                 chunk_size: 1 << 22,
                 max_chunks: 8,
                 hugepages: false,
+                shared: false,
             },
             ring_capacity: 16,
             capacity: 1000,

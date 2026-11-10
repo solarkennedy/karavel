@@ -3,7 +3,7 @@
 //! is the truncation policy: a cursor behind `head - capacity` gets Gone.
 //! Keys are interned ids resolved through [`Interner`].
 
-use std::cell::UnsafeCell;
+use super::arena::SharedFile;
 use std::sync::atomic::{AtomicU64, Ordering::*};
 use std::sync::{Arc, RwLock};
 
@@ -27,12 +27,25 @@ const _: () = assert!(std::mem::size_of::<Record>() == 64);
 pub const OP_PUT: u8 = 1;
 pub const OP_DELETE: u8 = 2;
 
+/// Bytes before the first record: the header page.
+pub const RING_HEADER: usize = 4096;
+/// Where `head` sits in the header (a cache line of its own).
+pub const RING_HEAD_AT: usize = 64;
+pub const RING_MAGIC: u64 = 0x4b52_564c_5249_4e47; // "KRVLRING"
+
+/// One mapping: a header page (`magic`, `capacity`, and at
+/// [`RING_HEAD_AT`] the head) followed by the records. Anonymous, or a
+/// memfd when the machine is shared (§8), which another process maps
+/// read-only and reads by the same protocol as [`Ring::read`].
 pub struct Ring {
-    slots: Vec<UnsafeCell<Record>>,
+    base: *mut u8,
+    map_len: usize,
+    slots: *mut Record,
     mask: u64,
     /// Next index to be written; records below it are readable while
     /// `index >= head - capacity`.
-    head: AtomicU64,
+    head: *const AtomicU64,
+    file: Option<SharedFile>,
 }
 
 unsafe impl Sync for Ring {}
@@ -43,16 +56,97 @@ pub struct Gone {
     pub oldest: u64,
 }
 
+impl Drop for Ring {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.base as *mut libc::c_void, self.map_len);
+        }
+    }
+}
+
 impl Ring {
     pub fn new(capacity: usize) -> Self {
+        Self::build(capacity, false)
+    }
+
+    /// A ring in a memfd; [`shared_file`](Self::shared_file) is the file.
+    pub fn new_shared(capacity: usize) -> Self {
+        Self::build(capacity, true)
+    }
+
+    fn build(capacity: usize, shared: bool) -> Self {
         let cap = capacity.next_power_of_two();
-        Ring {
-            slots: (0..cap)
-                .map(|_| UnsafeCell::new(Record::default()))
-                .collect(),
-            mask: cap as u64 - 1,
-            head: AtomicU64::new(0),
+        let map_len = RING_HEADER + cap * std::mem::size_of::<Record>();
+        let file = shared.then(|| SharedFile::create("karavel-ring", map_len));
+        let base = unsafe {
+            let p = match &file {
+                Some(f) => libc::mmap(
+                    std::ptr::null_mut(),
+                    map_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | libc::MAP_NORESERVE,
+                    f.fd(),
+                    0,
+                ),
+                None => libc::mmap(
+                    std::ptr::null_mut(),
+                    map_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                    -1,
+                    0,
+                ),
+            };
+            assert!(p != libc::MAP_FAILED, "mmap ring");
+            p as *mut u8
+        };
+        unsafe {
+            (base as *mut u64).write(RING_MAGIC);
+            (base as *mut u64).add(1).write(cap as u64);
         }
+        Ring {
+            base,
+            map_len,
+            slots: unsafe { base.add(RING_HEADER) as *mut Record },
+            mask: cap as u64 - 1,
+            head: unsafe { base.add(RING_HEAD_AT) as *const AtomicU64 },
+            file,
+        }
+    }
+
+    pub fn shared_file(&self) -> Option<&SharedFile> {
+        self.file.as_ref()
+    }
+
+    /// Bytes of the whole mapping, header page included: what a reader in
+    /// another process maps.
+    pub fn map_len(&self) -> usize {
+        self.map_len
+    }
+
+    /// Wake readers in other processes that sleep on the head (a futex on
+    /// its low word, which they wait on through their read-only mapping).
+    /// The applier calls this once per batch; nothing when the ring is
+    /// not shared.
+    pub fn wake(&self) {
+        if self.file.is_some() {
+            unsafe {
+                libc::syscall(
+                    libc::SYS_futex,
+                    self.head as *const u32,
+                    libc::FUTEX_WAKE,
+                    i32::MAX,
+                    0usize,
+                    0usize,
+                    0u32,
+                );
+            }
+        }
+    }
+
+    #[inline]
+    fn head_cell(&self) -> &AtomicU64 {
+        unsafe { &*self.head }
     }
 
     pub fn capacity(&self) -> u64 {
@@ -60,33 +154,33 @@ impl Ring {
     }
 
     pub fn head(&self) -> u64 {
-        self.head.load(Acquire)
+        self.head_cell().load(Acquire)
     }
 
     /// Writer only. `pos` must be the current head.
     pub fn append(&self, rec: Record) {
-        let pos = self.head.load(Relaxed);
+        let pos = self.head_cell().load(Relaxed);
         unsafe {
-            *self.slots[(pos & self.mask) as usize].get() = rec;
+            self.slots.add((pos & self.mask) as usize).write(rec);
         }
-        self.head.store(pos + 1, Release);
+        self.head_cell().store(pos + 1, Release);
     }
 
     /// Copy records from `from` (a ring position) up to `limit` of them.
     /// Returns the records and the next position.
     pub fn read(&self, from: u64, limit: usize, out: &mut Vec<Record>) -> Result<u64, Gone> {
-        let head = self.head.load(Acquire);
+        let head = self.head_cell().load(Acquire);
         let oldest = head.saturating_sub(self.capacity());
         if from < oldest {
             return Err(Gone { oldest });
         }
         let end = head.min(from + limit as u64);
         for i in from..end {
-            out.push(unsafe { *self.slots[(i & self.mask) as usize].get() });
+            out.push(unsafe { self.slots.add((i & self.mask) as usize).read() });
         }
         // A writer may have lapped us during the copy; the records we read
         // are then not trustworthy.
-        let head2 = self.head.load(Acquire);
+        let head2 = self.head_cell().load(Acquire);
         if from < head2.saturating_sub(self.capacity()) {
             out.truncate(out.len() - (end - from) as usize);
             return Err(Gone {

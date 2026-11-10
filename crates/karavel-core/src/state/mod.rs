@@ -11,7 +11,7 @@ pub mod ring;
 pub mod sets;
 pub mod table;
 
-pub use arena::{ArenaOpts, ArenaShared, ArenaWriter};
+pub use arena::{ArenaOpts, ArenaShared, ArenaWriter, SharedFile};
 /// The epoch pin `Reader::pin` returns; a retained snapshot keeps one.
 pub use crossbeam_epoch::Guard as EpochGuard;
 pub use index::{Entry, IKey, Key, Snap, View, SET_LABEL, SET_NODE};
@@ -21,4 +21,4 @@ pub use log::{
 pub use machine::{
     ApplyError, Machine, MachineOpts, Op, Reader, KIND_NODE, KIND_OPAQUE, KIND_OTHER, KIND_POD,
 };
-pub use ring::{Record, Ring, OP_DELETE, OP_PUT};
+pub use ring::{Record, Ring, OP_DELETE, OP_PUT, RING_HEADER, RING_HEAD_AT, RING_MAGIC};

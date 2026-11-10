@@ -28,6 +28,7 @@ prost-reflect = "0.16"
 prost = { workspace = true }
 base64 = "0.22"
 rustc-hash = "2"
+libc = "0.2"
 
 [build-dependencies]
 tonic-build = { version = "0.13", default-features = false, features = ["prost", "transport"] }
