@@ -1,11 +1,14 @@
 # What Karavel does not do, and why
 
 A running list of Kubernetes behaviour Karavel leaves out, limits, or
-changes. Three sections, by reason: things left out **on purpose for
+changes. Four sections, by reason: things left out **on purpose for
 performance** (a stance, revisited only with a measurement that says
-otherwise), things **deferred** (wanted, not yet justified), and the
-**current gaps** of the Phase 0 code, which are just unfinished work.
-Sources: `ARCHITECTURE.md` (section numbers below) and `docs/phase0/`.
+otherwise), things **deferred** (wanted, not yet justified), the
+**current gaps** of the Phase 0 code, which are just unfinished work,
+and what a **Tier B controller on the SDK door** goes around by not
+writing through the apiserver.
+Sources: `ARCHITECTURE.md` (section numbers below), `docs/phase0/`,
+`docs/phase1/`, `docs/phase1b/`.
 
 ## 1. Left out for performance
 
@@ -162,3 +165,40 @@ stock kubelet v1.37.1 with the following known holes (`phase0/kubelet`,
 - Watch bookmarks are not sent.
 - A watch cursor that falls behind the ring is answered `410 Gone`, as
   upstream; the ring size is the truncation policy.
+
+## 4. The SDK door and Tier B controllers
+
+Off unless asked for (`karavel-bench gateway --sdk-socket`, and
+`karavel-controllers` in place of a `kube-controller-manager` controller;
+`SDK=1` in `hack/north/control-plane.sh`). With it off nothing in this
+section applies. With it on, the ReplicaSet controller writes pods
+straight into the store (`phase1b/sdk`), and a write that does not pass
+through the apiserver does not pass through anything the apiserver does.
+The controller reproduces what shapes every pod; it does not reproduce
+what a cluster's owner configures. `hack/sdk/compare.sh` shows a Tier B
+pod equal to the Tier A one field for field on a cluster with none of
+the following in play.
+
+| The apiserver would have | Tier B (`sdk/replicaset`) |
+|---|---|
+| Defaulted and validated the pod | The template was defaulted and validated when the ReplicaSet was written; the controller adds only what a create adds (name from `generateName`, uid, creation time, generation, owner reference, `Pending` and the QoS class). |
+| ServiceAccount admission | The account name (`default` if unset) and the projected token volume with its mounts. **Not:** the check that the account exists, its `imagePullSecrets`, an account's own `automountServiceAccountToken: false`. |
+| DefaultTolerationSeconds, Priority | The two 300 s tolerations; priority 0 and `PreemptLowerPriority` for a pod without a class. **Not:** resolving a `priorityClassName` to its value (the pod is stored without `spec.priority`; the scheduler does not preempt anyway, §1). |
+| NamespaceLifecycle | No creates in a namespace that is missing or terminating (surfaced as the `ReplicaFailure` condition). |
+| **ResourceQuota** | **Not enforced.** A ReplicaSet can exceed its namespace's pod and resource quota, and quota usage is recomputed by the quota controller only afterwards. No conformance test catches this (the suite's quota test is ReplicationController's, still Tier A). |
+| **LimitRanger** | **Not applied**: no default requests or limits from a LimitRange, no min/max check. |
+| **PodSecurity**, **admission webhooks**, **ValidatingAdmissionPolicy / MutatingAdmissionPolicy** | **Not consulted.** A policy that would have rejected or mutated the pod does neither. |
+| RuntimeClass (pod overhead), other mutating plugins enabled by flag | Not applied. |
+| RBAC, audit, API priority and fairness | Not involved: access is the socket's file mode (0600, the gateway's user); there is no audit event for a write through the door. |
+| `metadata.managedFields` | Not written, on pods or on the ReplicaSet status update. Server-side apply by another manager still works (a field without an owner is simply unowned). |
+| Events with client-go's correlation | Rate limited the same (25, then one per five minutes per ReplicaSet), not aggregated into "combined from similar events". |
+
+Also:
+
+- **One instance.** No leader election; two `karavel-controllers` would
+  each undo the other's work.
+- **Same machine, same build, same user.** The door's layouts are the
+  build's (`sdk::ABI`, checked at connect). The read-only descriptors
+  guard against bugs; the security boundary is the user (§9, §10).
+- Objects over 64 KB are read by copy over the socket, not in place.
+- ReplicationController is still Tier A.

@@ -1005,6 +1005,16 @@ serves it. Protobuf clients need no conversion beyond that copy — the bytes ar
 already in the right format. JSON clients additionally pay one
 unmarshal/marshal, exactly as they do against Kubernetes today.
 
+2026-11-10, as built (`phase1b/sdk`, `karavel-gateway::sdk`): the segment
+is two memfds (arena, watch ring) handed read-only over a unix socket,
+plus a staging memfd per connection. The client is a Tier B controller
+rather than `karavel-api` (the north door turned out to be the stock
+apiserver, §3), and what it reads and writes are the stored bytes the
+etcd seam also serves. Completion returns on the socket; the watch wake
+is a futex on the ring's head. The index and the interner are not read
+from outside: the initial list is a socket request that returns offsets,
+not objects.
+
 ### The external read protocol is optimistic, not pinned
 
 `karavel-api` is not a participant in epoch reclamation, and must not be — a
@@ -1191,7 +1201,16 @@ Phase 3) and an ordered index for the opaque kind.
 **Phase 1b — the Karavel SDK.** Arena read mapping plus a batched write ring for
 Go, and one controller ported to Tier B (ReplicaSet, since it is the pod
 production path) measured against its Tier A baseline. This is the phase that
-proves the migration path exists before the project depends on it.
+proves the migration path exists before the project depends on it. 2026-11-10: done (`phase1b/sdk`). The gateway's SDK door
+(`--sdk-socket`) hands a co-located process the arena and the watch ring
+read-only and a staging region for batched writes; `sdk/` is the Go client
+(no cgo) and `sdk/replicaset` the controller, which writes pods equal
+field for field to the stock controller's. 20,000 pods from one
+ReplicaSet on an 8-core machine: 26.8 s through `kube-controller-manager`
+and the apiserver (747 pods/s, 7.0 ms of CPU per pod), 2.1 s through the
+door (9.6k pods/s, 0.74 ms, a third of that the path itself), durable
+or not. What a Tier B write goes around (quota, limit ranges, policy
+admission) is COMPATIBILITY §4.
 
 **Phase 2 — replication.** openraft over the `Transport` trait, TCP backend;
 UCX only if a measurement asks for it (§1, 2026-11-08). Followers serve reads.

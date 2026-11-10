@@ -39,3 +39,13 @@ A test is Karavel's failure only if it passes stock; `report/failed.txt`
 on each side is the diff's input. The suite's binaries come from the
 release's `kubernetes-test-linux-amd64.tar.gz` unpacked at
 `target/tools/e2e/kubernetes/test/bin` (`e2e.test`, `ginkgo`).
+
+`SDK=1 hack/north/control-plane.sh start <run-dir> [kwok-procs]` (and
+`SDK=1 hack/north/smoke.sh`, `SDK=1 hack/north/e2e.sh karavel`) runs the
+ReplicaSet controller on the gateway's SDK door instead of in
+`kube-controller-manager`: the gateway gets `--sdk-socket
+<run-dir>/sdk.sock`, the controller manager `-replicaset-controller`,
+and `target/sdk/karavel-controllers` (built from `sdk/`, Go 1.26) is
+started beside them. `hack/sdk/compare.sh` diffs a pod from each tier;
+`hack/sdk/bench.sh <a|b> [replicas] [nodes]` times the pod production
+path under each. Design and results: `docs/phase1b/`.

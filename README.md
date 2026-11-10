@@ -153,6 +153,17 @@ nodes; the four preemption tests are the difference, by design
 ([`docs/phase1/`](docs/phase1/), `hack/north/e2e.sh`). No Go was written:
 the apiserver is the north door, the seam is the one k3s uses.
 
+**Phase 1b, 2026-11-10: the SDK door.** A co-located Go process maps the
+arena and the watch ring read-only and writes in batches through a
+staging region (`karavel-bench gateway --sdk-socket`, [`sdk/`](sdk/)); no
+HTTP, no watch stream, no cgo. The ReplicaSet controller is ported onto
+it and writes pods equal field for field to the stock controller's.
+20,000 pods from one ReplicaSet on an 8-core machine: 27 s through
+`kube-controller-manager` and the apiserver, 2 s through the door, at a
+tenth of the CPU ([`docs/phase1b/`](docs/phase1b/), `hack/sdk/bench.sh`).
+A write through the door goes around what the apiserver enforces (quota,
+limit ranges, policy admission): `docs/COMPATIBILITY.md` §4.
+
 - [`docs/RESULTS.md`](docs/RESULTS.md) — the closing write-up: the pass
   table scored at 100k nodes, the stock comparison, what the 1M run
   still needs
@@ -166,5 +177,5 @@ the apiserver is the north door, the seam is the one k3s uses.
 Benchmarks, at three layers: upstream `scheduler_perf` workloads verbatim for
 the scheduler, SIG Scalability's ClusterLoader2 and its SLOs for the control
 plane, and the k8s-1M run itself. Next steps are the 1M stage itself, when
-the quota allows (`docs/RESULTS.md` lists what it still needs), and Phase 1b,
-the SDK (`docs/ARCHITECTURE.md` §11).
+the quota allows (`docs/RESULTS.md` lists what it still needs), and Phase 2,
+replication (`docs/ARCHITECTURE.md` §11).
