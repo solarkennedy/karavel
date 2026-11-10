@@ -1847,6 +1847,21 @@ impl Store {
                 .get(k, ns, name)
                 .ok_or_else(|| ApiError::not_found(&format!("pods \"{name}\"")))?;
             if !old.meta.node_name.is_empty() {
+                // Already terminating with a grace period no longer than
+                // this one: nothing to write (upstream's BeforeDelete),
+                // or a client that deletes on every event it sees of a
+                // terminating pod writes it in a loop.
+                let cur: Value = serde_json::from_slice(&old.json()).expect("stored json");
+                let period = grace
+                    .or_else(|| cur["spec"]["terminationGracePeriodSeconds"].as_i64())
+                    .unwrap_or(30);
+                if !cur["metadata"]["deletionTimestamp"].is_null()
+                    && cur["metadata"]["deletionGracePeriodSeconds"]
+                        .as_i64()
+                        .is_some_and(|g| g <= period)
+                {
+                    return Ok(old);
+                }
                 return self
                     .modify(k, ns, name, None, |mut v| {
                         let period = grace
@@ -1874,6 +1889,13 @@ impl Store {
             .get(k, ns, name)
             .ok_or_else(|| ApiError::not_found(&format!("{} \"{}\"", kind.plural, name)))?;
         if has_finalizers(&old) {
+            let cur: Value = serde_json::from_slice(&old.json()).expect("stored json");
+            if !cur["metadata"]["deletionTimestamp"].is_null()
+                && cur["metadata"]["deletionGracePeriodSeconds"].as_i64() == Some(0)
+            {
+                // Already marked: a repeat is a no-op, not a write.
+                return Ok(old);
+            }
             return self
                 .modify(k, ns, name, None, |mut v| {
                     if v["metadata"]["deletionTimestamp"].is_null() {
@@ -4013,6 +4035,15 @@ mod tests {
         assert!(v["metadata"]["deletionTimestamp"].is_string(), "{v}");
         assert_eq!(v["metadata"]["deletionGracePeriodSeconds"], 0);
         assert!(s.get(POD, "default", "p").is_some());
+        // A repeat (kwok deletes on every event of a terminating pod)
+        // writes nothing: same version.
+        let again = rt.block_on(s.delete(POD, "default", "p", Some(0))).unwrap();
+        assert_eq!(again.rv, kept.rv, "a repeated delete must not write");
+        let again = rt.block_on(s.delete(POD, "default", "p", None)).unwrap();
+        assert_eq!(
+            again.rv, kept.rv,
+            "a graceful repeat on a grace-0 pod must not write"
+        );
         // Clearing the finalizer removes it.
         rt.block_on(s.patch(
             POD,
