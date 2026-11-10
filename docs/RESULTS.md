@@ -226,10 +226,14 @@ of the thesis is what the numbers above are about.
 
 ## Afterwards
 
-Phase 1 started the same day the climb was closed: the north door is the
-stock kube-apiserver over an etcd-shaped seam in the gateway, and the
-controller manager's pods schedule and run through Karavel
-(`phase1/north-door-2026-11-08.md`).
+Phase 1 started the same day the climb was closed and finished the next:
+the north door is the stock kube-apiserver over an etcd-shaped seam in
+the gateway, the gateway fronts it for the nodes, and the Kubernetes
+conformance suite passes on kwok nodes wherever a stock control plane
+passes it, preemption excepted (`phase1/north-door-2026-11-08.md`,
+`phase1/conformance-2026-11-09.md`). The scheduler now records one Event
+per bind, which the pods/s figures above predate
+(`--sched-events=false` reproduces them).
 
 ## Reproducing
 

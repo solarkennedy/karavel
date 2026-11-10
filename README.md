@@ -138,16 +138,20 @@ not register 50k nodes with it on. The soak runs against a remote kwok
 fleet too (`karavel-bench soak --external`, `stage.sh soak`). No
 replication yet.
 
-**Phase 1 started 2026-11-08: the north door exists.** The gateway serves
-the etcd v3 API on a unix socket from its store, and the **stock
-`kube-apiserver`** runs on it (`--etcd-servers=unix://etcd.sock`), with
-the stock `kube-controller-manager` behind it: `kubectl` creates nodes
-and a Deployment, the controller manager makes the ReplicaSet and pods,
-Karavel's scheduler binds them, kwok reports them Running, half a second
-after the Deployment is applied; scale-down and delete go back through
-the garbage collector; everything survives a restart from the durable
-log (`hack/north/smoke.sh`, [`docs/phase1/`](docs/phase1/)). No Go was
-written: the apiserver is the north door, the seam is the one k3s uses.
+**Phase 1, 2026-11-08 to 2026-11-09: the north door is a Kubernetes
+control plane.** The gateway serves the etcd v3 API on a unix socket
+from its store, and the **stock `kube-apiserver`** runs on it
+(`--etcd-servers=unix://etcd.sock`) with the stock
+`kube-controller-manager` behind it, Node,RBAC and the default admission
+chain on. The gateway fronts the apiserver as an authenticating proxy, so
+a node needs only the gateway: what it does not serve itself
+(TokenRequests, CSRs, the rest of the API) is forwarded as the kubelet's
+own identity, and its own paths have a node authorizer. The Kubernetes
+conformance suite (the 203 tests of the SIGs fake nodes can answer) passes
+every test here that it passes on a stock control plane with the same kwok
+nodes; the four preemption tests are the difference, by design
+([`docs/phase1/`](docs/phase1/), `hack/north/e2e.sh`). No Go was written:
+the apiserver is the north door, the seam is the one k3s uses.
 
 - [`docs/RESULTS.md`](docs/RESULTS.md) — the closing write-up: the pass
   table scored at 100k nodes, the stock comparison, what the 1M run
@@ -161,6 +165,6 @@ written: the apiserver is the north door, the seam is the one k3s uses.
 
 Benchmarks, at three layers: upstream `scheduler_perf` workloads verbatim for
 the scheduler, SIG Scalability's ClusterLoader2 and its SLOs for the control
-plane, and the k8s-1M run itself. Next step is the 1M stage itself, when
-the quota allows (`docs/RESULTS.md` lists what it still needs), then
-Phase 1 (`docs/ARCHITECTURE.md` §11).
+plane, and the k8s-1M run itself. Next steps are the 1M stage itself, when
+the quota allows (`docs/RESULTS.md` lists what it still needs), and Phase 1b,
+the SDK (`docs/ARCHITECTURE.md` §11).

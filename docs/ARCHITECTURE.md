@@ -1175,10 +1175,18 @@ until one node is correct. 2026-11-08: started and the compatibility test
 passes at small scale (`phase1/north-door`): the stock apiserver over the
 gateway's etcd-shaped seam, the controller manager's Deployment, ReplicaSet
 and garbage collector controllers driving pods that Karavel schedules and
-kwok runs, durable across a restart. What remains of the phase is breadth
-(the north-door calls the gateway still answers with placeholders proxied
-to the apiserver, the seam's open items) and the e2e conformance question
-of §12.
+kwok runs, durable across a restart. 2026-11-09: finished
+(`phase1/conformance`). The gateway fronts the apiserver as an
+authenticating proxy (what it does not serve is forwarded as the
+kubelet's identity; Node,RBAC and the stock admission chain at the
+apiserver; a node authorizer on the gateway's own paths); the seam serves
+lists at recent revisions exactly, orders progress notifications after
+the events they cover and honours `Compact`; the conformance suite's
+sig-api-machinery, apps, auth, scheduling, instrumentation and
+architecture tests pass on kwok nodes wherever they pass on a stock
+control plane with the same nodes, preemption excepted. Still outside
+the phase: sig-node, storage and network conformance (real kubelets,
+Phase 3) and an ordered index for the opaque kind.
 
 **Phase 1b — the Karavel SDK.** Arena read mapping plus a batched write ring for
 Go, and one controller ported to Tier B (ReplicaSet, since it is the pod
