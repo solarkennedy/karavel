@@ -25,6 +25,8 @@ pub mod tls;
 pub use api::{router, spawn_server, ServerHandle};
 pub use etcd::spawn_etcd;
 pub use forward::serve_replica_calls;
+/// TLS between the replicas of a replicated store (`Replica::tls`).
+pub use karavel_repl::TlsOpts as ReplicaTls;
 pub use leader::Controllers;
 pub use lifecycle::{Lifecycle, LifecycleOpts, LifecycleStats};
 pub use proxy::{Proxy, ProxyConfig};

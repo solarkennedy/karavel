@@ -243,6 +243,27 @@ impl DevCa {
         (cert.pem().into_bytes(), key.serialize_pem().into_bytes())
     }
 
+    /// (cert pem, key pem) for replica `id` of a replicated store: the
+    /// name its peers ask for (`karavel_repl::tls::server_name`), usable
+    /// as a server's certificate and as a client's, since a replica is
+    /// both to the others.
+    pub fn replica(&self, id: u64) -> (Vec<u8>, Vec<u8>) {
+        let mut params = rcgen::CertificateParams::new(vec![karavel_repl::tls::server_name(id)])
+            .expect("params");
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, format!("karavel-replica-{id}"));
+        params.extended_key_usages = vec![
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let key = rcgen::KeyPair::generate().expect("key");
+        let cert = params
+            .signed_by(&key, &self.cert, &self.key)
+            .expect("replica cert");
+        (cert.pem().into_bytes(), key.serialize_pem().into_bytes())
+    }
+
     /// (cert pem, key pem) for a client with common name `cn` and
     /// organization `org` (kubelet uses `system:nodes`).
     pub fn client(&self, cn: &str, org: &str) -> (Vec<u8>, Vec<u8>) {

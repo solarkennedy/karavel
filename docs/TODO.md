@@ -24,8 +24,10 @@ fixes behaviour gets a check that fails first.
       "Changing the replicas"; `hack/repl/member-test.sh`). Left:
       nothing replaces a dead replica by itself; a removed replica is
       not told.
-- [ ] 1.4 **Transport security.** mTLS between replicas; a peer without
-      a certificate from the cluster CA is refused.
+- [x] 1.4 **Transport security.** Done 2026-11-11 (`phase2/replication`,
+      "TLS between replicas"; `TLS=1` with the `hack/repl` tests). Left:
+      all replicas or none (no rolling switch); rotation is a restart;
+      the caller's certificate is not tied to the id it claims.
 - [ ] 1.5 **Single node = cluster of one.** One on-disk format; the
       `state/log.rs` path goes, or is importable.
 - [ ] 1.6 **Loose ends:** object counts atomic with a snapshot install;

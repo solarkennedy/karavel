@@ -99,6 +99,42 @@ fn free_addr() -> String {
     }
 }
 
+/// A certificate authority for a cluster's replicas.
+struct Ca {
+    cert: rcgen::Certificate,
+    key: rcgen::KeyPair,
+}
+
+impl Ca {
+    fn new() -> Ca {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "test cluster CA");
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        Ca { cert, key }
+    }
+
+    /// Replica `id`'s certificate and key, with the CA's certificate.
+    fn replica(&self, id: u64) -> karavel_repl::TlsOpts {
+        let mut params =
+            rcgen::CertificateParams::new(vec![karavel_repl::tls::server_name(id)]).unwrap();
+        params.extended_key_usages = vec![
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
+        karavel_repl::TlsOpts {
+            ca_pem: self.cert.pem().into_bytes(),
+            cert_pem: cert.pem().into_bytes(),
+            key_pem: key.serialize_pem().into_bytes(),
+        }
+    }
+}
+
 struct Cluster {
     dir: PathBuf,
     peers: BTreeMap<u64, String>,
@@ -106,6 +142,8 @@ struct Cluster {
     keep_entries: u64,
     /// Replicas started to join the cluster, not to form it.
     joiners: std::collections::BTreeSet<u64>,
+    /// With TLS between the replicas, certificates from this.
+    ca: Option<Ca>,
 }
 
 impl Cluster {
@@ -114,6 +152,10 @@ impl Cluster {
     }
 
     fn sized(name: &str, keep_entries: u64, n: u64) -> Cluster {
+        Cluster::build(name, keep_entries, n, None)
+    }
+
+    fn build(name: &str, keep_entries: u64, n: u64, ca: Option<Ca>) -> Cluster {
         let dir = std::env::temp_dir().join(format!("karavel-repl-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let peers = (1..=n).map(|id| (id, free_addr())).collect();
@@ -123,6 +165,7 @@ impl Cluster {
             nodes: BTreeMap::new(),
             keep_entries,
             joiners: Default::default(),
+            ca,
         };
         for id in 1..=n {
             c.start(id);
@@ -182,6 +225,7 @@ impl Cluster {
             self.dir.join(id.to_string()),
         );
         o.join = join;
+        o.tls = self.ca.as_ref().map(|ca| ca.replica(id));
         o.heartbeat_ms = 50;
         o.election_ms = 250;
         o.keep_entries = self.keep_entries;
@@ -895,4 +939,97 @@ fn grows_from_one() {
     let state = c.converged(*r[0].as_ref().unwrap());
     assert!(state.contains_key(&(KIND_POD, "default".into(), "a".into())));
     assert!(state.contains_key(&(KIND_POD, "default".into(), "c".into())));
+}
+
+/// TLS between the replicas: the cluster does everything it did (writes
+/// through leader and follower, a failover, the old leader's return, a
+/// fourth replica sent the state and given a vote), and a caller without
+/// a certificate from the cluster's CA is not answered: one from another
+/// CA, one with no TLS at all. Nor is a replica answered for when the
+/// certificate at its address is another replica's.
+#[test]
+fn replicas_speak_tls() {
+    let mut c = Cluster::build("tls", 2000, 3, Some(Ca::new()));
+    let leader = c.leader();
+    let follower = c.follower();
+    let r = c.node(leader).propose(&[put("a", "n1", Some(0))]).unwrap();
+    assert_eq!(r, vec![Ok(1)]);
+    let r = c
+        .node(follower)
+        .propose(&[put("b", "n1", Some(0))])
+        .unwrap();
+    assert_eq!(r, vec![Ok(2)]);
+    c.converged(2);
+    c.node(follower)
+        .read_barrier_blocking(Some(Duration::from_secs(2)))
+        .unwrap();
+    c.stop(leader);
+    let l2 = c.leader();
+    let r = c.node(l2).propose(&[put("c", "n1", Some(0))]).unwrap();
+    let last = *r[0].as_ref().unwrap();
+    c.start(leader);
+    c.converged(last);
+    c.add(4);
+    c.voters(&[1, 2, 3, 4]);
+    let r = c.node(4).propose(&[put("d", "n1", Some(0))]).unwrap();
+    let state = c.converged(*r[0].as_ref().unwrap());
+    assert_eq!(state.len(), 4);
+    c.checked();
+
+    // The application's calls go the same way.
+    let target = c.leader();
+    let friend = c.follower();
+    c.node(target).serve_app(
+        Arc::new(|req| [b"echo:".as_slice(), &req].concat()),
+        Arc::new(|_| tokio::sync::mpsc::channel(1).1),
+    );
+    let ttl = Duration::from_secs(3);
+    assert_eq!(
+        c.node(friend).app_call(target, b"x".to_vec(), ttl).unwrap(),
+        b"echo:x"
+    );
+
+    // Strangers, each started knowing only where the target is.
+    let stranger = |name: &str, id: u64, at: (u64, String), tls: Option<karavel_repl::TlsOpts>| {
+        let mut o = ReplOpts::new(
+            id,
+            free_addr(),
+            [at].into_iter().collect(),
+            c.dir.join(format!("stranger-{name}")),
+        );
+        o.join = true;
+        o.tls = tls;
+        Node::start(o, machine_opts()).expect("start").0
+    };
+    let there = (target, c.peers[&target].clone());
+    let other_ca = stranger("other-ca", 91, there.clone(), Some(Ca::new().replica(91)));
+    assert!(other_ca.app_call(target, b"x".to_vec(), ttl).is_err());
+    let no_tls = stranger("no-tls", 92, there.clone(), None);
+    assert!(no_tls.app_call(target, b"x".to_vec(), ttl).is_err());
+    // One of the cluster's own certificates is answered...
+    let ca = c.ca.as_ref().unwrap();
+    let own = stranger("own", 93, there, Some(ca.replica(93)));
+    assert_eq!(own.app_call(target, b"x".to_vec(), ttl).unwrap(), b"echo:x");
+    // ...but a replica is not taken for another: told that the target's
+    // number lives at the friend's address, it finds the friend's
+    // certificate there and stops.
+    let wrong = stranger(
+        "wrong-name",
+        94,
+        (target, c.peers[&friend].clone()),
+        Some(ca.replica(94)),
+    );
+    let e = wrong.app_call(target, b"x".to_vec(), ttl).unwrap_err();
+    assert!(
+        e.to_string().to_lowercase().contains("certificate")
+            || e.to_string().to_lowercase().contains("name"),
+        "{e}"
+    );
+    for n in [other_ca, no_tls, own, wrong] {
+        n.shutdown();
+    }
+    // None of that disturbed the cluster.
+    let l = c.leader();
+    let r = c.node(l).propose(&[put("e", "n1", Some(0))]).unwrap();
+    c.converged(*r[0].as_ref().unwrap());
 }

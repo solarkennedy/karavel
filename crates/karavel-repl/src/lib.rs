@@ -28,8 +28,10 @@ pub mod logstore;
 pub mod net;
 pub mod node;
 pub mod sm;
+pub mod tls;
 pub mod types;
 
 pub use node::{MemberError, Members, Node, ProposeError, ReadError, ReplOpts, Status};
 pub use sm::Divergence;
+pub use tls::TlsOpts;
 pub use types::{Applied, Batch, Check, Cmd, TypeConfig};

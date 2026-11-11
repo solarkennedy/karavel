@@ -52,6 +52,12 @@ cluster of one to grow from. `hack/repl/member-test.sh` grows one
 replica to three, replaces a dead one and removes the leader, under
 writes, and checks nothing acknowledged is missing.
 
+`TLS=1` in front of `cluster.sh start` (or any of the tests) mints a CA
+and a certificate per replica into `<run-dir>/raft-tls` and has the
+replicas talk to each other over mutual TLS (`--raft-tls-ca`,
+`--raft-tls-cert`, `--raft-tls-key`; `karavel-bench certs --dir <d>
+--replica 1,2,3` mints a set).
+
 The full control plane on a replicated store: `REPLICAS=3
 hack/north/control-plane.sh start <run-dir> [kwok-procs]` (also
 `hack/north/smoke.sh`, `hack/sdk/bench.sh`). The gateway with the north

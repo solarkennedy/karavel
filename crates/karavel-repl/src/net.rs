@@ -20,10 +20,13 @@
 //! only the leader holds (Leases), without this crate knowing what a
 //! Lease is.
 //!
-//! Nothing here is encrypted or authenticated beyond the node id: the
-//! replication network is the trusted one of §10.
+//! With TLS (`tls.rs`) both ends of a connection present a certificate
+//! from the cluster's CA and the callee's names the replica asked for.
+//! Without it nothing here is encrypted or authenticated beyond the
+//! node id in the handshake: the trusted network of §10.
 
 use crate::sm::{SnapData, StateMachine};
+use crate::tls::Conn;
 use crate::types::{
     decode, encode, Applied, Batch, Cmd, Raft, Snapshot, SnapshotMeta, TypeConfig, Vote,
 };
@@ -47,6 +50,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const MAGIC: u64 = 0x4b52_564c_5241_4654; // "KRVLRAFT"
 const MAX_FRAME: usize = 1 << 30;
@@ -117,12 +121,14 @@ pub enum ForwardError {
     Unknown(String),
 }
 
-async fn write_frame(s: &mut TcpStream, payload: &[u8]) -> io::Result<()> {
+async fn write_frame(s: &mut Conn, payload: &[u8]) -> io::Result<()> {
     s.write_all(&(payload.len() as u32).to_le_bytes()).await?;
-    s.write_all(payload).await
+    s.write_all(payload).await?;
+    // Under TLS a write may sit in the session until it is flushed.
+    s.flush().await
 }
 
-async fn read_frame(s: &mut TcpStream) -> io::Result<Vec<u8>> {
+async fn read_frame(s: &mut Conn) -> io::Result<Vec<u8>> {
     let mut len = [0u8; 4];
     s.read_exact(&mut len).await?;
     let len = u32::from_le_bytes(len) as usize;
@@ -143,7 +149,8 @@ pub struct Net {
     me: u64,
     target: u64,
     addr: String,
-    conn: Option<TcpStream>,
+    tls: Option<TlsConnector>,
+    conn: Option<Conn>,
 }
 
 /// A call that failed: before anything was sent (the peer cannot have
@@ -162,24 +169,27 @@ impl CallError {
 }
 
 impl Net {
-    pub fn new(me: u64, target: u64, addr: String) -> Net {
+    pub fn new(me: u64, target: u64, addr: String, tls: Option<TlsConnector>) -> Net {
         Net {
             me,
             target,
             addr,
+            tls,
             conn: None,
         }
     }
 
-    async fn connect(&mut self) -> io::Result<&mut TcpStream> {
+    async fn connect(&mut self) -> io::Result<&mut Conn> {
         if self.conn.is_none() {
-            let mut s = TcpStream::connect(&self.addr).await?;
-            s.set_nodelay(true)?;
+            let tcp = TcpStream::connect(&self.addr).await?;
+            tcp.set_nodelay(true)?;
+            let mut s = Conn::client(tcp, self.tls.as_ref(), self.target).await?;
             let mut hello = Vec::with_capacity(24);
             for v in [MAGIC, self.target, self.me] {
                 hello.extend_from_slice(&v.to_le_bytes());
             }
             s.write_all(&hello).await?;
+            s.flush().await?;
             let mut ok = [0u8; 1];
             s.read_exact(&mut ok).await?;
             if ok[0] != 1 {
@@ -269,7 +279,7 @@ impl Net {
     /// Open the application's stream on this peer: the request is sent
     /// and the connection, on which the answer's frames arrive
     /// ([`read_stream_frame`]), is handed over.
-    pub async fn app_stream(mut self, req: Vec<u8>) -> io::Result<TcpStream> {
+    pub async fn app_stream(mut self, req: Vec<u8>) -> io::Result<Conn> {
         let body = encode(&Req::AppStream(req))?;
         let s = self.connect().await?;
         write_frame(s, &body).await?;
@@ -428,25 +438,42 @@ impl RaftNetworkV2<TypeConfig> for Net {
 
 pub struct NetFactory {
     pub me: u64,
+    pub tls: Option<TlsConnector>,
 }
 
 impl RaftNetworkFactory<TypeConfig> for NetFactory {
     type Network = Net;
 
     async fn new_client(&mut self, target: u64, node: &BasicNode) -> Net {
-        Net::new(self.me, target, node.addr.clone())
+        Net::new(self.me, target, node.addr.clone(), self.tls.clone())
     }
 }
 
 /// Accept peers until the listener fails.
-pub async fn serve(listener: TcpListener, me: u64, raft: Raft, sm: StateMachine, app: AppHandlers) {
+pub async fn serve(
+    listener: TcpListener,
+    me: u64,
+    raft: Raft,
+    sm: StateMachine,
+    app: AppHandlers,
+    tls: Option<TlsAcceptor>,
+) {
     loop {
-        let Ok((conn, _)) = listener.accept().await else {
+        let Ok((tcp, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
-        let (raft, sm, app) = (raft.clone(), sm.clone(), app.clone());
+        let (raft, sm, app, tls) = (raft.clone(), sm.clone(), app.clone(), tls.clone());
         tokio::spawn(async move {
+            let _ = tcp.set_nodelay(true);
+            // A caller that does not complete the handshake (no
+            // certificate from the cluster's CA, or no TLS at all) is
+            // dropped here, before a byte of the protocol is read.
+            let hello = Duration::from_secs(10);
+            let Ok(Ok(conn)) = tokio::time::timeout(hello, Conn::server(tcp, tls.as_ref())).await
+            else {
+                return;
+            };
             // A peer going away ends its connection; nothing to report.
             let _ = serve_conn(conn, me, raft, sm, app).await;
         });
@@ -454,26 +481,27 @@ pub async fn serve(listener: TcpListener, me: u64, raft: Raft, sm: StateMachine,
 }
 
 /// The next frame of an application stream.
-pub async fn read_stream_frame(s: &mut TcpStream) -> io::Result<Vec<u8>> {
+pub async fn read_stream_frame(s: &mut Conn) -> io::Result<Vec<u8>> {
     read_frame(s).await
 }
 
 async fn serve_conn(
-    mut s: TcpStream,
+    mut s: Conn,
     me: u64,
     raft: Raft,
     sm: StateMachine,
     app: AppHandlers,
 ) -> io::Result<()> {
-    s.set_nodelay(true)?;
     let mut hello = [0u8; 24];
     s.read_exact(&mut hello).await?;
     let word = |i: usize| u64::from_le_bytes(hello[i * 8..i * 8 + 8].try_into().unwrap());
     if word(0) != MAGIC || word(1) != me {
         s.write_all(&[0]).await?;
+        s.flush().await?;
         return Ok(());
     }
     s.write_all(&[1]).await?;
+    s.flush().await?;
     loop {
         let req: Req = decode(&read_frame(&mut s).await?)?;
         let resp = match req {
@@ -520,7 +548,7 @@ async fn serve_conn(
                 let mut frames = tokio::task::spawn_blocking(move || stream(b))
                     .await
                     .map_err(io::Error::other)?;
-                let (mut rd, mut wr) = s.split();
+                let (mut rd, mut wr) = tokio::io::split(&mut s);
                 let mut hung_up = [0u8; 1];
                 loop {
                     tokio::select! {
@@ -528,6 +556,7 @@ async fn serve_conn(
                             Some(f) => {
                                 wr.write_all(&(f.len() as u32).to_le_bytes()).await?;
                                 wr.write_all(&f).await?;
+                                wr.flush().await?;
                             }
                             None => return Ok(()),
                         },
@@ -552,11 +581,7 @@ async fn serve_conn(
 }
 
 /// Read object-set chunks into a fresh family of this replica's database.
-async fn receive_object_set(
-    s: &mut TcpStream,
-    sm: &StateMachine,
-    index: u64,
-) -> io::Result<SnapData> {
+async fn receive_object_set(s: &mut Conn, sm: &StateMachine, index: u64) -> io::Result<SnapData> {
     let db = sm.db().clone();
     let cf = sm.fresh_family(index);
     db.create_cf(&cf, &db_options()).map_err(db_err)?;

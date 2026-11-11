@@ -47,6 +47,8 @@ pub struct ReplOpts {
     pub propose_timeout: Duration,
     /// How long a linearizable read waits for a leader with a quorum.
     pub read_timeout: Duration,
+    /// TLS between replicas: every replica of a cluster has it, or none.
+    pub tls: Option<crate::tls::TlsOpts>,
     /// Join a cluster that exists instead of forming one: start with no
     /// membership and wait for the leader to add this node
     /// ([`Node::add_replica`], called there). `peers` may then be empty.
@@ -77,6 +79,7 @@ impl ReplOpts {
             propose_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(5),
             check_every: Some(Duration::from_secs(5)),
+            tls: None,
             join: false,
         }
     }
@@ -132,11 +135,18 @@ type ReadWaiter = oneshot::Sender<Result<(), ReadError>>;
 /// the list the node was started with.
 #[derive(Clone)]
 struct Peers {
+    me: u64,
     raft: Raft,
     seed: Arc<BTreeMap<u64, String>>,
+    tls: Option<tokio_rustls::TlsConnector>,
 }
 
 impl Peers {
+    /// A connection to replica `id`, not yet opened.
+    fn net(&self, id: u64) -> Option<Net> {
+        Some(Net::new(self.me, id, self.addr(id)?, self.tls.clone()))
+    }
+
     fn addr(&self, id: u64) -> Option<String> {
         let m = self
             .raft
@@ -280,6 +290,7 @@ impl Node {
         }
         .validate()
         .map_err(io::Error::other)?;
+        let tls = opts.tls.as_ref().map(crate::tls::build).transpose()?;
         let listener = std::net::TcpListener::bind(&opts.listen)?;
         listener.set_nonblocking(true)?;
         let id = opts.id;
@@ -287,7 +298,10 @@ impl Node {
             .block_on(Raft::new(
                 id,
                 Arc::new(config),
-                NetFactory { me: id },
+                NetFactory {
+                    me: id,
+                    tls: tls.as_ref().map(|t| t.connector.clone()),
+                },
                 log.clone(),
                 sm.clone(),
             ))
@@ -295,14 +309,17 @@ impl Node {
         let app = AppHandlers::default();
         {
             let (raft, sm, app) = (raft.clone(), sm.clone(), app.clone());
+            let acceptor = tls.as_ref().map(|t| t.acceptor.clone());
             rt.spawn(async move {
                 let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
-                serve(listener, id, raft, sm, app).await
+                serve(listener, id, raft, sm, app, acceptor).await
             });
         }
         let peers = Peers {
+            me: id,
             raft: raft.clone(),
             seed: Arc::new(opts.peers.clone()),
+            tls: tls.as_ref().map(|t| t.connector.clone()),
         };
         // Form the cluster. Every node offers the same membership; Raft
         // accepts it once and refuses it afterwards. A node that joins
@@ -571,11 +588,9 @@ impl Node {
         {
             return Ok(n);
         }
-        let addr = self
-            .peers
-            .addr(target)
-            .ok_or_else(|| io::Error::other(format!("no replica {target}")))?;
-        Ok(Net::new(self.id, target, addr))
+        self.peers
+            .net(target)
+            .ok_or_else(|| io::Error::other(format!("no replica {target}")))
     }
 
     /// Call replica `target`'s application handler: bytes in, bytes out.
@@ -625,10 +640,9 @@ impl Node {
     /// hangs up, which the handler's sender sees as closed.
     pub fn app_stream(&self, target: u64, req: Vec<u8>, ttl: Duration) -> mpsc::Receiver<Vec<u8>> {
         let (tx, rx) = mpsc::channel(1024);
-        let Some(addr) = self.peers.addr(target) else {
+        let Some(net) = self.peers.net(target) else {
             return rx;
         };
-        let net = Net::new(self.id, target, addr);
         self.rt.spawn(async move {
             let Ok(Ok(mut s)) = tokio::time::timeout(ttl, net.app_stream(req)).await else {
                 return;
@@ -740,7 +754,7 @@ impl Node {
         batch: &Batch,
         deadline: Instant,
     ) -> Result<Applied, ForwardError> {
-        let Some(addr) = self.peers.addr(leader) else {
+        let Some(fresh) = self.peers.net(leader) else {
             return Err(ForwardError::NotLeader(None));
         };
         let ttl = deadline
@@ -749,9 +763,7 @@ impl Node {
         // One forwarding connection per peer; the store proposes one
         // batch at a time, so the lock is never contended.
         let mut pool = self.forwarders.lock().await;
-        let net = pool
-            .entry(leader)
-            .or_insert_with(|| Net::new(self.id, leader, addr.clone()));
+        let net = pool.entry(leader).or_insert(fresh);
         net.forward(batch, ttl).await
     }
 
@@ -847,15 +859,11 @@ impl ReadRound {
                 Err(ForwardError::Unknown(e)) => return Err(ReadError::Fatal(e)),
             };
             if let Some(leader) = leader.filter(|l| *l != self.id) {
-                if let Some(addr) = self.peers.addr(leader) {
+                if let Some(fresh) = self.peers.net(leader) {
                     let ttl = deadline
                         .saturating_duration_since(Instant::now())
                         .clamp(Duration::from_millis(50), Duration::from_secs(1));
-                    let id = self.id;
-                    let net = self
-                        .net
-                        .entry(leader)
-                        .or_insert_with(|| Net::new(id, leader, addr.clone()));
+                    let net = self.net.entry(leader).or_insert(fresh);
                     // Whatever goes wrong with the one we asked, the
                     // answer is the same: ask again, whoever leads then.
                     if let Ok(index) = net.read_index(ttl).await {

@@ -24,6 +24,11 @@ pub struct CertsArgs {
     /// Also mint kwok-0..N-1 (org system:nodes) as kubeconfig-<g>.
     #[arg(long, default_value_t = 0)]
     pub kwok_procs: usize,
+    /// Also mint a certificate for each of these replicas of a
+    /// replicated store, for TLS between them (`gateway --raft-tls-*`):
+    /// replica-<i>.pem and replica-<i>-key.pem, signed by the same CA.
+    #[arg(long, value_delimiter = ',')]
+    pub replica: Vec<u64>,
 }
 
 pub fn run(a: CertsArgs) {
@@ -58,9 +63,15 @@ pub fn run(a: CertsArgs) {
         )
         .unwrap();
     }
+    for id in &a.replica {
+        let (c, k) = ca.replica(*id);
+        std::fs::write(a.dir.join(format!("replica-{id}.pem")), c).unwrap();
+        std::fs::write(a.dir.join(format!("replica-{id}-key.pem")), k).unwrap();
+    }
     println!(
-        "{}: ca.pem, server.pem, {} client(s)",
+        "{}: ca.pem, server.pem, {} client(s), {} replica(s)",
         a.dir.display(),
-        idents.len()
+        idents.len(),
+        a.replica.len()
     );
 }

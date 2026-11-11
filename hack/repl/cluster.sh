@@ -19,7 +19,9 @@
 #        hack/repl/cluster.sh stop <run-dir>
 # Env: KARAVEL_BENCH (target/release/karavel-bench), GATEWAY_ARGS (more
 # flags for every gateway, e.g. "--fsync false" or "--snapshot-log-mib 8"),
-# STATS_SECS (2), SIZE (3: how many replicas `start` forms the cluster of, 1..9).
+# STATS_SECS (2), SIZE (3: how many replicas `start` forms the cluster of, 1..9),
+# TLS (1 at `start`: the replicas talk to each other over TLS, with certificates
+# minted into <run-dir>/raft-tls; replicas started or added later follow suit).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 KB=${KARAVEL_BENCH:-target/release/karavel-bench}
@@ -32,6 +34,10 @@ start_one() {
   # A replica of the cluster as it was formed names its peers; one added
   # later joins, and learns them from the leader.
   if [ -e "$RUN/joined-$i" ]; then how="--raft-join"; else how="--raft-peers $(cat "$RUN/peers")"; fi
+  if [ -d "$RUN/raft-tls" ]; then
+    [ -e "$RUN/raft-tls/replica-$i.pem" ] || "$KB" certs --dir "$RUN/raft-tls" --replica "$i" > /dev/null
+    how="$how --raft-tls-ca $RUN/raft-tls/ca.pem --raft-tls-cert $RUN/raft-tls/replica-$i.pem --raft-tls-key $RUN/raft-tls/replica-$i-key.pem"
+  fi
   nohup "$KB" gateway --scheduler --tls false --listen "127.0.0.1:645$i" --workers 2 \
     --run-dir "$RUN/gw-$i" --data-dir "$RUN/data-$i" --stats-secs "${STATS_SECS:-2}" \
     --raft-id "$i" --raft-listen "127.0.0.1:745$i" $how ${GATEWAY_ARGS:-} \
@@ -55,6 +61,7 @@ start)
   mkdir -p "$RUN"; RUN=$(cd "$RUN" && pwd)
   n=${SIZE:-3}
   for i in $(seq 1 "$n"); do printf '%s=127.0.0.1:745%s\n' "$i" "$i"; done | paste -sd, > "$RUN/peers"
+  [ "${TLS:-0}" != 1 ] || mkdir -p "$RUN/raft-tls"
   for i in $(seq 1 "$n"); do start_one "$i"; done
   l=$(leader) || { echo "no leader; see $RUN/logs" >&2; exit 1; }
   echo "replicas up: http://127.0.0.1:6451$(for i in $(seq 2 "$n"); do printf ' :645%s' "$i"; done); replica $l leads"

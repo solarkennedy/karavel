@@ -711,6 +711,9 @@ pub struct Replica {
     /// Join an existing cluster (the leader is then told to add this
     /// replica) instead of forming one from `peers`, which may be empty.
     pub join: bool,
+    /// TLS between the replicas, all of them or none: the cluster CA,
+    /// and this replica's certificate and key (`karavel_repl::tls`).
+    pub tls: Option<karavel_repl::TlsOpts>,
 }
 
 impl Default for StoreOpts {
@@ -1081,6 +1084,7 @@ impl Store {
                 ro.keep_entries = k;
             }
             ro.join = r.join;
+            ro.tls = r.tls.clone();
             if let Some(ms) = r.check_ms {
                 ro.check_every = (ms > 0).then(|| Duration::from_millis(ms));
             }

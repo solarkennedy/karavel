@@ -81,6 +81,18 @@ pub struct GatewayArgs {
     /// negative control and for measuring the barrier.
     #[arg(long, default_value_t = false)]
     pub unsafe_local_reads: bool,
+    /// TLS between replicas: the cluster's CA certificate (PEM). With
+    /// --raft-tls-cert and --raft-tls-key, this replica's certificate
+    /// (carrying the name replica-<id>.karavel, for server and client
+    /// use) and key. Every replica has them or none does: a peer
+    /// without a certificate from this CA is not spoken to.
+    /// `karavel-bench certs --replica 1,2,3` mints a set.
+    #[arg(long)]
+    pub raft_tls_ca: Option<PathBuf>,
+    #[arg(long)]
+    pub raft_tls_cert: Option<PathBuf>,
+    #[arg(long)]
+    pub raft_tls_key: Option<PathBuf>,
     /// Join a cluster that exists instead of forming one from
     /// --raft-peers (which is then not needed): start on an empty data
     /// directory, then ask the leader to add this replica,
@@ -151,6 +163,19 @@ pub fn run(a: GatewayArgs) {
             keep_entries: a.raft_keep_entries,
             check_ms: a.raft_check_ms,
             join: a.raft_join,
+            tls: a.raft_tls_ca.as_ref().map(|ca| {
+                let read = |p: &Option<PathBuf>, what: &str| {
+                    let p = p
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("--raft-tls-ca needs --raft-tls-{what}"));
+                    std::fs::read(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+                };
+                karavel_gateway::ReplicaTls {
+                    ca_pem: std::fs::read(ca).unwrap_or_else(|e| panic!("{}: {e}", ca.display())),
+                    cert_pem: read(&a.raft_tls_cert, "cert"),
+                    key_pem: read(&a.raft_tls_key, "key"),
+                }
+            }),
         }),
         ..a.store.opts(0)
     };

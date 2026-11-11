@@ -457,6 +457,47 @@ what it had; there is no learner-only (non-voting) replica as a
 supported mode; the calls are not idempotent across a leader change in
 the middle (ask again: both are no-ops when already done).
 
+## TLS between replicas
+
+Added 2026-11-11 (`karavel-repl/src/tls.rs`, `--raft-tls-ca`,
+`--raft-tls-cert`, `--raft-tls-key`). The transport carries the log,
+the snapshots, forwarded writes, and since "Leases from a follower" a
+caller's identity as another replica vouches for it; until now anything
+that could reach the port could speak it.
+
+With TLS every connection is mutually authenticated against the
+cluster's CA: the callee requires the caller's certificate (no
+anonymous fallback, unlike the south door), and the caller requires the
+callee's to carry the name of the replica it meant to reach
+(`replica-<id>.karavel`), so holding one replica's key does not let its
+holder answer as another. rustls, TLS 1.3 or 1.2; one certificate per
+replica, used as both server's and client's. `karavel-bench certs
+--replica 1,2,3` mints a set from the dev CA; any CA that issues the
+name works.
+
+`tests/cluster.rs`, `replicas_speak_tls`: a cluster over TLS does what
+it did without (writes through leader and follower, a read barrier, a
+failover, the old leader's return, a fourth replica sent the state and
+given a vote, checksums compared); then four strangers call the leader:
+one with a certificate from another CA and one with no TLS are refused,
+one with a certificate from the cluster's CA is answered, and one told
+that the leader's number lives at a follower's address finds the
+follower's certificate there and stops. `TLS=1` runs any of the
+`hack/repl` tests on gateways that way: the kill test, the membership
+test and the Lease test pass.
+
+On loopback it costs nothing measurable beside the sync: a ConfigMap
+create through the leader has a median of 6.1 ms without and 6.8 ms
+with, through a follower 7.2 ms either way (400 each, `curl`).
+
+Not done: every replica has TLS or none (a replica without cannot talk
+to one with, so turning it on is a restart of the whole cluster, not a
+rolling one); certificates are read at start (rotation is a restart of
+each replica in turn); the caller's certificate is checked against the
+CA but not against the id it claims (any replica's certificate admits
+the caller as a peer); the SDK door and the etcd seam are unix sockets
+guarded by file mode, as before.
+
 ## Tests
 
 - **openraft's storage suite** on the RocksDB log store and the state
@@ -559,8 +600,10 @@ Correctness of what is there:
   ("Changing the replicas"): nothing replaces a dead replica by itself,
   a removed replica is not told and has to be stopped, and a replica
   that lost its disk must come back under a new id.
-- **The transport is neither encrypted nor authenticated** beyond the
-  node id in the handshake (§10: trusted network only).
+- **TLS between replicas is all or nothing and by hand** ("TLS between
+  replicas"): no rotation without restarting each replica, no mixed
+  cluster to migrate through, and the certificates are files someone
+  mints.
 
 Not measured:
 

@@ -1105,10 +1105,14 @@ dependencies = [
  "karavel-k8s-proto",
  "openraft",
  "prost 0.13.5",
+ "rcgen",
  "rocksdb",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_bytes",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
