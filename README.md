@@ -174,8 +174,12 @@ no acknowledged write was lost and the replicas ended identical, 1.6 s
 without a leader each time (`hack/repl/kill-test.sh`,
 [`docs/phase2/`](docs/phase2/)). Reads are linearizable on every replica,
 checked under pauses, kills and loss of quorum (`hack/repl/lincheck.sh`).
-Not yet: membership changes, Lease forwarding, anything measured on more
-than one machine.
+Replicas compare a checksum of their whole state through the log while
+running, and one that differs from the leader stops itself
+(`hack/repl/diverge-test.sh`). Not yet: membership changes, Lease
+forwarding, anything measured on more than one machine;
+[`docs/TODO.md`](docs/TODO.md) is the work list towards a drop-in
+replacement.
 
 - [`docs/RESULTS.md`](docs/RESULTS.md) — the closing write-up: the pass
   table scored at 100k nodes, the stock comparison, what the 1M run

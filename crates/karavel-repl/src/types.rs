@@ -37,6 +37,44 @@ impl fmt::Display for Batch {
     }
 }
 
+/// The leader's state checksum at an earlier point of the log, for every
+/// replica to compare with its own at that point.
+///
+/// Applying a `Check` entry does two things on every replica: it compares
+/// the entry's checksum with the one this replica recorded when it
+/// applied the entry at log index `at` (if it recorded one: a replica
+/// that started or installed a snapshot since has nothing to compare and
+/// skips), and it records its own checksum now, under this entry's log
+/// index, for the next `Check` to refer to. Both sides of a comparison
+/// are therefore taken at the same position of the same log, with no
+/// clocks and no pauses, and the cost is one small entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Check {
+    /// The log index of the `Check` entry the checksum was recorded at;
+    /// 0 for a leader that has none recorded (nothing is compared).
+    pub at: u64,
+    /// The machine's operation index (resourceVersion) there.
+    pub index: u64,
+    /// `Machine::digest` there: every live object's key, version, bytes.
+    pub digest: u128,
+}
+
+/// A log entry's payload.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Cmd {
+    Batch(Batch),
+    Check(Check),
+}
+
+impl fmt::Display for Cmd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Cmd::Batch(b) => b.fmt(f),
+            Cmd::Check(c) => write!(f, "Check(at {} rv {})", c.at, c.index),
+        }
+    }
+}
+
 /// The result of each operation of an applied batch, in order: a status
 /// and the new version, or the current one on a conflict.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,7 +132,7 @@ openraft::declare_raft_types!(
     /// Karavel's Raft: batches in, per-operation results out, nodes named
     /// by a number and reached at an address.
     pub TypeConfig:
-        D = Batch,
+        D = Cmd,
         R = Applied,
         Node = openraft::BasicNode,
 );

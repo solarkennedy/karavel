@@ -15,4 +15,5 @@ crossbeam-epoch = "0.9"
 crossbeam-queue = "0.3"
 libc = "0.2"
 arc-swap = "1.9.3"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 rocksdb = { version = "0.25", default-features = false }

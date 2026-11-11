@@ -336,7 +336,7 @@ pub fn snapshot(h: &LogHandle, reader: &Reader) -> io::Result<SnapshotReport> {
         db.drop_cf(&name).map_err(db_err)?;
     }
     db.create_cf(&name, &db_options()).map_err(db_err)?;
-    let (count, bytes) = write_object_set(db, &name, reader, snap)?;
+    let (count, bytes, _) = write_object_set(db, &name, reader, snap)?;
     drop(g);
     let unsynced = WriteOptions::default();
     // Making it current is the one synced write; the WAL sync covers
@@ -388,19 +388,21 @@ pub fn snapshot(h: &LogHandle, reader: &Reader) -> io::Result<SnapshotReport> {
 /// Write the live object set of `snap` into the (existing, empty) column
 /// family `cf_name`, unsynced: key `kind, ns_len, ns, name`, value
 /// `rv, bytes`. The caller holds an epoch pin taken before it loaded
-/// `snap`. Returns (objects, object bytes).
+/// `snap`. Returns (objects, object bytes, the set's digest as
+/// `Machine::digest` sums it, from the bytes written).
 pub fn write_object_set(
     db: &Db,
     cf_name: &str,
     reader: &Reader,
     snap: super::index::Snap,
-) -> io::Result<(u64, u64)> {
+) -> io::Result<(u64, u64, u128)> {
     let cf = db.cf_handle(cf_name).ok_or_else(|| bad("no such family"))?;
     let unsynced = WriteOptions::default();
     let mut batch = WriteBatch::default();
     let mut batch_bytes = 0usize;
     let mut count = 0u64;
     let mut bytes = 0u64;
+    let mut digest = 0u128;
     let mut key = Vec::with_capacity(256);
     let mut val = Vec::with_capacity(1 << 14);
     let mut err: Option<io::Error> = None;
@@ -422,6 +424,7 @@ pub fn write_object_set(
         batch_bytes += key.len() + val.len();
         count += 1;
         bytes += b.len() as u64;
+        digest = digest.wrapping_add(super::machine::object_digest(ik.kind, &ns, &nm, rv, b));
         if batch_bytes >= 8 << 20 {
             let full = std::mem::take(&mut batch);
             batch_bytes = 0;
@@ -434,7 +437,7 @@ pub fn write_object_set(
         return Err(e);
     }
     db.write_opt(batch, &unsynced).map_err(db_err)?;
-    Ok((count, bytes))
+    Ok((count, bytes, digest))
 }
 
 /// Load one object of an object set (a key and value as

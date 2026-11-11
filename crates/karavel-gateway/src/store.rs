@@ -677,6 +677,9 @@ pub struct Replica {
     /// further behind than this catches up from the log, one further
     /// behind is sent the snapshot.
     pub keep_entries: Option<u64>,
+    /// How often the leader logs its state checksum for the replicas to
+    /// compare, in milliseconds (default 5000; 0: never).
+    pub check_ms: Option<u64>,
 }
 
 impl Default for StoreOpts {
@@ -958,6 +961,19 @@ fn leadership(
 ) {
     let mut confirmed = Instant::now();
     while !stopping.load(Relaxed) {
+        // A replica whose state is not the leader's has stopped applying
+        // and voting (`karavel_repl::Divergence`), but its machine is
+        // still mapped and would go on answering reads that ask for no
+        // barrier, watches and the SDK door from a state known to be
+        // wrong. It answers nothing instead; the marker it left keeps it
+        // from starting again until someone has looked.
+        if let Some(d) = node.diverged() {
+            eprintln!(
+                "fatal: replica {}: {d}; stopping. It will not start while DIVERGED is in its data directory",
+                node.id()
+            );
+            std::process::exit(70);
+        }
         let is = node.is_leader();
         if is && leading.load(Relaxed) {
             // A leader that was paused, or cut off from the others, goes
@@ -1028,6 +1044,9 @@ impl Store {
             ro.snapshot_log_bytes = o.snapshot_log_bytes.max(1);
             if let Some(k) = r.keep_entries {
                 ro.keep_entries = k;
+            }
+            if let Some(ms) = r.check_ms {
+                ro.check_every = (ms > 0).then(|| Duration::from_millis(ms));
             }
             let (node, reader) = karavel_repl::Node::start(
                 ro,

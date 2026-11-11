@@ -18,7 +18,8 @@
 
 use crate::logstore::CF_META;
 use crate::types::{
-    decode, encode, Applied, LogId, Snapshot, SnapshotMeta, StoredMembership, TypeConfig,
+    decode, encode, Applied, Check, Cmd, LogId, Snapshot, SnapshotMeta, StoredMembership,
+    TypeConfig,
 };
 use futures_util::{Stream, TryStreamExt};
 use karavel_core::state::log::{db_err, db_options, load_object, write_object_set, Db};
@@ -28,12 +29,63 @@ use openraft::storage::{EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
 use openraft::EntryPayload;
 use rocksdb::{IteratorMode, WriteOptions};
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{oneshot, watch};
 
 pub const SNAP_PREFIX: &str = "snap-";
+/// The file a replica leaves in its directory when its state differed
+/// from the leader's, and will not start beside.
+pub const DIVERGED: &str = "DIVERGED";
+
+/// Why a replica stopped itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Divergence {
+    /// This replica's state was not the leader's at the same log
+    /// position: checksums recorded at the `Check` entry at log index
+    /// `at`, compared at the one at `found_at`. Each is (resourceVersion,
+    /// checksum).
+    FromLeader {
+        at: u64,
+        found_at: u64,
+        leader: (u64, u128),
+        mine: (u64, u128),
+    },
+    /// The objects this replica holds do not add up to the checksum it
+    /// kept while applying: found re-reading every object for a
+    /// snapshot at resourceVersion `index`.
+    FromItself { index: u64, kept: u128, found: u128 },
+}
+
+impl std::fmt::Display for Divergence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Divergence::FromLeader {
+                at,
+                found_at,
+                leader,
+                mine,
+            } => write!(
+                f,
+                "state differs from the leader's at log index {at} (compared at {found_at}): \
+                 leader resourceVersion {} checksum {:032x}, this replica resourceVersion {} checksum {:032x}",
+                leader.0, leader.1, mine.0, mine.1
+            ),
+            Divergence::FromItself { index, kept, found } => write!(
+                f,
+                "stored objects do not match the checksum kept while applying, at resourceVersion {index}: \
+                 kept {kept:032x}, objects sum to {found:032x}"
+            ),
+        }
+    }
+}
+
+/// The marker's contents, if `dir` holds one.
+pub fn diverged_marker(dir: &Path) -> Option<String> {
+    std::fs::read_to_string(dir.join(DIVERGED)).ok()
+}
 const CURRENT: &[u8] = b"snapshot";
 
 /// A snapshot's data: the column family holding the object set, and the
@@ -60,11 +112,20 @@ pub struct SmStats {
     pub snapshots_installed: AtomicU64,
     pub snapshot_ms_last: AtomicU64,
     pub snapshot_objects_last: AtomicU64,
+    /// `Check` entries applied, and those that had something to compare.
+    pub checks: AtomicU64,
+    pub checks_compared: AtomicU64,
+    /// Snapshots whose object set was re-read and summed against the
+    /// running checksum as they were built.
+    pub scrubs: AtomicU64,
 }
 
 struct Applied_ {
     last: Option<LogId>,
     membership: StoredMembership,
+    /// What this replica recorded at the last `Check` entry it applied:
+    /// the entry's log index, the machine's index and checksum then.
+    check: Option<Check>,
 }
 
 type Built = io::Result<(String, u64, u64)>;
@@ -72,6 +133,8 @@ type Built = io::Result<(String, u64, u64)>;
 struct SnapJob {
     /// Signalled once the epoch is pinned and the index snapshot taken.
     pinned: mpsc::Sender<()>,
+    /// The machine's checksum at that snapshot.
+    digest: u128,
     done: oneshot::Sender<Built>,
 }
 
@@ -88,11 +151,26 @@ struct Inner {
     snap_jobs: Mutex<mpsc::Sender<SnapJob>>,
     seq: AtomicU64,
     stats: Arc<SmStats>,
+    dir: PathBuf,
+    diverged: watch::Sender<Option<Divergence>>,
 }
 
 #[derive(Clone)]
 pub struct StateMachine {
     inner: Arc<Inner>,
+}
+
+/// Stop for good: leave the marker and tell whoever watches. The error
+/// returned fails the apply (or the snapshot), which stops this
+/// replica's Raft.
+fn fail(dir: &Path, diverged: &watch::Sender<Option<Divergence>>, d: Divergence) -> io::Error {
+    let text = format!(
+        "{d}\n\nThis replica stopped itself and will not start while this file exists.\n\
+         See docs/phase2/replication (\"A replica that differs\").\n"
+    );
+    let _ = std::fs::write(dir.join(DIVERGED), text);
+    diverged.send_replace(Some(d.clone()));
+    io::Error::other(d.to_string())
 }
 
 fn snapshot_families(db: &Db) -> Vec<String> {
@@ -119,8 +197,11 @@ impl StateMachine {
         machine: Machine,
         reader: Reader,
         db: Arc<Db>,
+        dir: PathBuf,
     ) -> (StateMachine, watch::Receiver<u64>) {
         let (applied, applied_rx) = watch::channel(machine.applied_index());
+        let diverged = watch::channel(None).0;
+        let (dir2, diverged2) = (dir.clone(), diverged.clone());
         let (tx, rx) = mpsc::channel::<SnapJob>();
         let stats = Arc::new(SmStats::default());
         let seq = AtomicU64::new(
@@ -144,7 +225,20 @@ impl StateMachine {
                         .create_cf(&name, &db_options())
                         .map_err(db_err)
                         .and_then(|_| write_object_set(&db2, &name, &reader, snap))
-                        .map(|(objects, _)| (name, snap.index, objects));
+                        .and_then(|(objects, _, found)| {
+                            // Every object was just read back: they must
+                            // add up to what applying them added up to.
+                            stats2.scrubs.fetch_add(1, Relaxed);
+                            if found == job.digest {
+                                return Ok((name, snap.index, objects));
+                            }
+                            let d = Divergence::FromItself {
+                                index: snap.index,
+                                kept: job.digest,
+                                found,
+                            };
+                            Err(fail(&dir2, &diverged2, d))
+                        });
                     drop(g);
                     if let Ok((_, _, objects)) = &r {
                         stats2.snapshot_objects_last.store(*objects, Relaxed);
@@ -163,7 +257,10 @@ impl StateMachine {
                     state: Mutex::new(Applied_ {
                         last: None,
                         membership: StoredMembership::default(),
+                        check: None,
                     }),
+                    dir,
+                    diverged,
                     db,
                     applied,
                     applied_log: watch::channel(0).0,
@@ -179,6 +276,56 @@ impl StateMachine {
     /// One past the index of the last log entry this machine has applied.
     pub fn applied_log(&self) -> watch::Receiver<u64> {
         self.inner.applied_log.subscribe()
+    }
+
+    /// Set once, when a `Check` found this replica's state different.
+    pub fn diverged(&self) -> watch::Receiver<Option<Divergence>> {
+        self.inner.diverged.subscribe()
+    }
+
+    /// What this replica recorded at the last `Check` entry it applied,
+    /// and the machine's index now.
+    pub fn last_check(&self) -> (Option<Check>, u64) {
+        let c = self.inner.state.lock().unwrap().check;
+        (c, *self.inner.applied.borrow())
+    }
+
+    /// Run `f` on the machine, outside the log. For tests that need a
+    /// replica to be wrong.
+    #[doc(hidden)]
+    pub fn with_machine<R>(&self, f: impl FnOnce(&mut Machine) -> R) -> R {
+        f(&mut self.inner.machine.lock().unwrap())
+    }
+
+    /// Apply a `Check` entry at log index `log_index`: compare, record.
+    fn check(&self, log_index: u64, theirs: &Check) -> io::Result<()> {
+        let (index, digest) = {
+            let m = self.inner.machine.lock().unwrap();
+            (m.applied_index(), m.digest())
+        };
+        let stats = &self.inner.stats;
+        stats.checks.fetch_add(1, Relaxed);
+        let mut s = self.inner.state.lock().unwrap();
+        let mine = s.check.replace(Check {
+            at: log_index,
+            index,
+            digest,
+        });
+        let Some(mine) = mine.filter(|m| theirs.at != 0 && m.at == theirs.at) else {
+            return Ok(());
+        };
+        stats.checks_compared.fetch_add(1, Relaxed);
+        if (mine.index, mine.digest) == (theirs.index, theirs.digest) {
+            return Ok(());
+        }
+        let d = Divergence::FromLeader {
+            at: theirs.at,
+            found_at: log_index,
+            leader: (theirs.index, theirs.digest),
+            mine: (mine.index, mine.digest),
+        };
+        drop(s);
+        Err(fail(&self.inner.dir, &self.inner.diverged, d))
     }
 
     pub fn stats(&self) -> Arc<SmStats> {
@@ -278,7 +425,14 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                     results: Vec::new(),
                     index: at(self),
                 },
-                EntryPayload::Normal(batch) => {
+                EntryPayload::Normal(Cmd::Check(c)) => {
+                    self.check(log_id.index(), c)?;
+                    Applied {
+                        results: Vec::new(),
+                        index: at(self),
+                    }
+                }
+                EntryPayload::Normal(Cmd::Batch(batch)) => {
                     // A batch that does not decode was never one this
                     // code proposed; refusing to go on is the only safe
                     // answer, for this replica and so for all of them.
@@ -321,6 +475,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 last_membership: s.membership.clone(),
             }
         };
+        let digest = self.inner.machine.lock().unwrap().digest();
         let (pinned_tx, pinned_rx) = mpsc::channel();
         let (done_tx, done_rx) = oneshot::channel();
         let sent = self
@@ -330,6 +485,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             .unwrap()
             .send(SnapJob {
                 pinned: pinned_tx,
+                digest,
                 done: done_tx,
             })
             .is_ok();
@@ -383,6 +539,8 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 db.write(batch).map_err(db_err)?;
                 m.publish_loaded();
                 sm.inner.applied.send_replace(m.applied_index());
+                // Nothing recorded before describes this state.
+                sm.inner.state.lock().unwrap().check = None;
             }
             drop(src);
             sm.make_current(&Current {

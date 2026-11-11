@@ -4,8 +4,8 @@
 
 use crate::logstore::{open_db, LogStats, LogStore};
 use crate::net::{read_index, serve, ForwardError, Net, NetFactory};
-use crate::sm::{SmStats, StateMachine};
-use crate::types::{Applied, Batch, Raft, TypeConfig};
+use crate::sm::{diverged_marker, Divergence, SmStats, StateMachine};
+use crate::types::{Applied, Batch, Check, Cmd, Raft, TypeConfig};
 use karavel_core::state::{ApplyError, Machine, MachineOpts, Op, Reader};
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::errors::{ClientWriteError, RaftError};
@@ -44,6 +44,10 @@ pub struct ReplOpts {
     pub propose_timeout: Duration,
     /// How long a linearizable read waits for a leader with a quorum.
     pub read_timeout: Duration,
+    /// How often the leader puts its state checksum in the log for the
+    /// others to compare (only when the state changed since the last).
+    /// `None`: never.
+    pub check_every: Option<Duration>,
 }
 
 impl ReplOpts {
@@ -65,6 +69,7 @@ impl ReplOpts {
             keep_entries: 2000,
             propose_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(5),
+            check_every: Some(Duration::from_secs(5)),
         }
     }
 }
@@ -126,6 +131,13 @@ pub struct Status {
     pub purged_log_index: Option<u64>,
     /// The machine's applied operation index (resourceVersion).
     pub applied: u64,
+    /// `Check` entries applied, and how many had something to compare.
+    pub checks: u64,
+    pub checks_compared: u64,
+    /// The last one: its log index, the resourceVersion and checksum
+    /// this replica recorded there.
+    pub last_check: Option<Check>,
+    pub diverged: Option<Divergence>,
 }
 
 pub struct Node {
@@ -144,6 +156,9 @@ pub struct Node {
     pub log_stats: Arc<LogStats>,
     pub sm_stats: Arc<SmStats>,
     pub forwarded: AtomicU64,
+    sm: StateMachine,
+    db: Arc<karavel_core::state::log::Db>,
+    diverged: watch::Receiver<Option<Divergence>>,
 }
 
 impl Node {
@@ -157,11 +172,18 @@ impl Node {
             .thread_name("raft")
             .enable_all()
             .build()?;
+        if let Some(why) = diverged_marker(&opts.dir) {
+            return Err(io::Error::other(format!(
+                "replica {} stopped itself earlier and will not start: {}",
+                opts.id,
+                why.lines().next().unwrap_or_default()
+            )));
+        }
         let db = open_db(&opts.dir)?;
         machine.first_index = 1;
         let (m, reader) = Machine::new(machine);
-        let (sm, applied) = StateMachine::new(m, reader.clone(), db.clone());
-        let log = LogStore::new(db, opts.fsync);
+        let (sm, applied) = StateMachine::new(m, reader.clone(), db.clone(), opts.dir.clone());
+        let log = LogStore::new(db.clone(), opts.fsync);
         let config = Config {
             cluster_name: "karavel".into(),
             heartbeat_interval: opts.heartbeat_ms,
@@ -226,6 +248,45 @@ impl Node {
                 }
             });
         }
+        // The divergence check: the leader's checksum goes into the log
+        // and every replica compares it with its own at the same entry
+        // (`types::Check`). Only when the state moved since the last, so
+        // an idle cluster writes nothing.
+        if let Some(every) = opts.check_every {
+            let (raft, sm) = (raft.clone(), sm.clone());
+            rt.spawn(async move {
+                // The resourceVersion of the last checksum sent out to
+                // be compared.
+                let mut sent = None;
+                loop {
+                    tokio::time::sleep(every).await;
+                    if !raft.is_leader() {
+                        sent = None;
+                        continue;
+                    }
+                    // An entry is due when the state has moved since the
+                    // last one recorded it, and once more after it stops
+                    // moving: an entry compares what the one before
+                    // recorded, so the final state takes a second.
+                    let (last, now) = sm.last_check();
+                    let moved = last.is_none_or(|c| c.index != now);
+                    let unsent = last.is_some_and(|c| sent != Some(c.index));
+                    if !moved && !unsent {
+                        continue;
+                    }
+                    let check = last.unwrap_or(Check {
+                        at: 0,
+                        index: 0,
+                        digest: 0,
+                    });
+                    match raft.client_write(Cmd::Check(check)).await {
+                        Ok(_) => sent = last.map(|c| c.index),
+                        Err(RaftError::Fatal(_)) => return,
+                        Err(_) => {}
+                    }
+                }
+            });
+        }
         // Linearizable reads. Every reader waiting when a round starts
         // shares it; one that arrives during a round waits for the next,
         // because a read index is only good for reads that began before
@@ -274,6 +335,9 @@ impl Node {
                 log_stats: log.stats.clone(),
                 sm_stats: sm.stats(),
                 forwarded: AtomicU64::new(0),
+                diverged: sm.diverged(),
+                sm,
+                db,
             },
             reader,
         ))
@@ -304,7 +368,39 @@ impl Node {
             snapshot_log_index: m.snapshot.map(|l| l.index),
             purged_log_index: m.purged.map(|l| l.index),
             applied: *self.applied.borrow(),
+            checks: self.sm_stats.checks.load(Relaxed),
+            checks_compared: self.sm_stats.checks_compared.load(Relaxed),
+            last_check: self.sm.last_check().0,
+            diverged: self.diverged.borrow().clone(),
         }
+    }
+
+    /// Why this replica stopped itself, if it did: its state was found
+    /// different from the leader's, or from its own checksum. It no
+    /// longer applies, answers or votes, and should not be read from.
+    pub fn diverged(&self) -> Option<Divergence> {
+        self.diverged.borrow().clone()
+    }
+
+    /// Put the leader's checksum in the log now (a no-op anywhere else),
+    /// without waiting for the interval.
+    pub fn check_now(&self) {
+        if !self.raft.is_leader() {
+            return;
+        }
+        let check = self.sm.last_check().0.unwrap_or(Check {
+            at: 0,
+            index: 0,
+            digest: 0,
+        });
+        let _ = self.rt.block_on(self.raft.client_write(Cmd::Check(check)));
+    }
+
+    /// Run `f` on this replica's machine, outside the log: for tests
+    /// that need a replica to be wrong.
+    #[doc(hidden)]
+    pub fn with_machine_for_test<R>(&self, f: impl FnOnce(&mut Machine) -> R) -> R {
+        self.sm.with_machine(f)
     }
 
     /// Stand for election now. For a deployment that wants the leader on
@@ -339,7 +435,7 @@ impl Node {
         let deadline = Instant::now() + self.propose_timeout;
         loop {
             // Try here first: a leader takes it, anyone else says who is.
-            let leader = match self.raft.client_write(batch.clone()).await {
+            let leader = match self.raft.client_write(Cmd::Batch(batch.clone())).await {
                 Ok(r) => return Ok(r.data),
                 Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f))) => f.leader_id,
                 Err(RaftError::Fatal(e)) => return Err(ProposeError::Fatal(e.to_string())),
@@ -435,9 +531,21 @@ impl Node {
     }
 
     /// Stop Raft and the transport.
+    /// Returns once the database is closed: the sync and snapshot
+    /// threads end when Raft lets go of the stores, and the last of them
+    /// to hold the database would otherwise close it whenever it got to
+    /// it, under a restart of the same directory or the process's exit.
     pub fn shutdown(self) {
-        let _ = self.rt.block_on(self.raft.shutdown());
-        self.rt.shutdown_timeout(Duration::from_secs(2));
+        let Node {
+            rt, raft, sm, db, ..
+        } = self;
+        let _ = rt.block_on(raft.shutdown());
+        drop((raft, sm));
+        rt.shutdown_timeout(Duration::from_secs(2));
+        let t = Instant::now();
+        while Arc::strong_count(&db) > 1 && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }
 

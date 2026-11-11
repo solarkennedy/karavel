@@ -7,7 +7,7 @@ use bytes::Bytes;
 use karavel_core::state::{ApplyError, ArenaOpts, Key, MachineOpts, Op, Reader, KIND_POD};
 use karavel_k8s_proto::k8s::io::api::core::v1 as core;
 use karavel_k8s_proto::k8s::io::apimachinery::pkg::apis::meta::v1 as meta;
-use karavel_repl::{Node, ReadError, ReplOpts};
+use karavel_repl::{Divergence, Node, ReadError, ReplOpts};
 use prost::Message;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -82,6 +82,23 @@ fn dump(r: &Reader) -> (u64, State) {
     (snap.index, out)
 }
 
+/// A loopback address nobody listens on, not handed out before: the
+/// tests run side by side, and a port the kernel picked for one and saw
+/// released is one it may pick for the next.
+fn free_addr() -> String {
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    // Below the range the kernel takes outgoing ports from, or a
+    // connection made while a replica is down can sit on its address.
+    let base = 10000 + (std::process::id() % 1000) as u16 * 16;
+    loop {
+        let port = base + NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let addr = format!("127.0.0.1:{port}");
+        if std::net::TcpListener::bind(&addr).is_ok() {
+            return addr;
+        }
+    }
+}
+
 struct Cluster {
     dir: PathBuf,
     peers: BTreeMap<u64, String>,
@@ -93,12 +110,7 @@ impl Cluster {
     fn new(name: &str, keep_entries: u64) -> Cluster {
         let dir = std::env::temp_dir().join(format!("karavel-repl-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let peers = (1..=3u64)
-            .map(|id| {
-                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                (id, l.local_addr().unwrap().to_string())
-            })
-            .collect();
+        let peers = (1..=3u64).map(|id| (id, free_addr())).collect();
         let mut c = Cluster {
             dir,
             peers,
@@ -112,6 +124,11 @@ impl Cluster {
     }
 
     fn start(&mut self, id: u64) {
+        let n = self.try_start(id).expect("start");
+        self.nodes.insert(id, n);
+    }
+
+    fn try_start(&mut self, id: u64) -> std::io::Result<(Node, Reader)> {
         let mut o = ReplOpts::new(
             id,
             self.peers[&id].clone(),
@@ -123,8 +140,61 @@ impl Cluster {
         o.keep_entries = self.keep_entries;
         o.propose_timeout = Duration::from_secs(8);
         o.read_timeout = Duration::from_millis(1500);
-        self.nodes
-            .insert(id, Node::start(o, machine_opts()).expect("start"));
+        // Checksums compared many times a second, in every test here:
+        // through elections, restarts and snapshot installs a replica
+        // that stops itself without cause fails the test it happens in.
+        o.check_every = Some(Duration::from_millis(40));
+        Node::start(o, machine_opts())
+    }
+
+    /// Have every running replica compare its state with the leader's
+    /// and find no difference. A write moves the state, which makes the
+    /// leader log two checks: one that records every replica's checksum
+    /// after the write, and one that compares them.
+    fn checked(&self) {
+        static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let before: BTreeMap<u64, u64> = self
+            .nodes
+            .iter()
+            .map(|(id, (node, _))| (*id, node.status().checks))
+            .collect();
+        let tick = TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.node(self.leader())
+            .propose(&[put(&format!("tick{tick}"), "n0", None)])
+            .unwrap();
+        let t = Instant::now();
+        loop {
+            let st: Vec<_> = self.nodes.values().map(|(n, _)| n.status()).collect();
+            for s in &st {
+                assert_eq!(s.diverged, None, "replica {} stopped itself", s.id);
+            }
+            if st
+                .iter()
+                .all(|s| s.checks >= before[&s.id] + 2 && s.checks_compared >= 1)
+            {
+                return;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "no checks compared: {st:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_diverged(&self, id: u64) -> Divergence {
+        let t = Instant::now();
+        loop {
+            if let Some(d) = self.node(id).diverged() {
+                return d;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "replica {id} did not notice: {:?}",
+                self.node(id).status()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn stop(&mut self, id: u64) {
@@ -171,6 +241,9 @@ impl Cluster {
                     .collect::<Vec<_>>()
             );
             std::thread::sleep(Duration::from_millis(10));
+        }
+        for (id, (n, _)) in &self.nodes {
+            assert_eq!(n.diverged(), None, "replica {id} stopped itself");
         }
         let mut dumps = self.nodes.iter().map(|(id, (_, r))| (*id, dump(r)));
         let (first_id, (first_index, first)) = dumps.next().unwrap();
@@ -268,6 +341,8 @@ fn writes_failover_restart() {
     assert_eq!(r, vec![Ok(55)]);
     let state = c.converged(55);
     assert_eq!(state.len(), 54);
+    // Every replica, rebuilt from its own disk, holds the leader's state.
+    c.checked();
 }
 
 #[test]
@@ -311,9 +386,14 @@ fn lagging_replica_catches_up_by_snapshot() {
     for id in c.nodes.keys().copied().collect::<Vec<_>>() {
         c.node(id).snapshot().unwrap();
     }
-    // The purge follows the snapshot.
+    // The purge follows the snapshot, on both: whichever leads when the
+    // absent one returns no longer has the entries it missed.
     let t = Instant::now();
-    while c.node(leader).status().purged_log_index.is_none() {
+    while c
+        .nodes
+        .values()
+        .any(|(n, _)| n.status().purged_log_index.is_none())
+    {
         assert!(
             t.elapsed() < Duration::from_secs(10),
             "log not purged: {:?}",
@@ -325,13 +405,27 @@ fn lagging_replica_catches_up_by_snapshot() {
     c.start(away);
     let state = c.converged(last);
     assert_eq!(state.len(), 20 + 1000 - 10);
-    assert!(
-        c.node(away)
-            .sm_stats
-            .snapshots_installed
-            .load(std::sync::atomic::Ordering::Relaxed)
-            >= 1
-    );
+    // The objects are visible a moment before the install is recorded
+    // as done (the snapshot is made current on disk after the machine
+    // is published).
+    let t = Instant::now();
+    while c
+        .node(away)
+        .sm_stats
+        .snapshots_installed
+        .load(std::sync::atomic::Ordering::Relaxed)
+        < 1
+    {
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "caught up without a snapshot: {:?}",
+            c.nodes
+                .values()
+                .map(|(n, _)| n.status())
+                .collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(c.reader(away).stats.live.get(KIND_POD), 1010);
     assert_eq!(c.reader(away).pods_on_node("n2").len(), 1000);
     assert_eq!(c.reader(away).rv(&key("early3")), None);
@@ -343,6 +437,13 @@ fn lagging_replica_catches_up_by_snapshot() {
     // is told to list again rather than handed a history with a hole.
     let mut recs = Vec::new();
     assert!(c.reader(away).records_after(cursor, 10, &mut recs).is_err());
+    // The replica built from a snapshot holds the leader's state, and
+    // the snapshots the other two took added up as they were read.
+    c.checked();
+    for (id, (n, _)) in &c.nodes {
+        let scrubs = n.sm_stats.scrubs.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(*id == away || scrubs >= 1, "replica {id}");
+    }
 }
 
 /// A read behind the barrier sees every write acknowledged before it,
@@ -431,4 +532,114 @@ fn linearizable_reads() {
     assert_eq!(c.reader(followers[0]).rv(&key("r")), Some(version));
     let l = c.leader();
     c.node(l).read_barrier_blocking(None).unwrap();
+}
+
+/// A replica whose state is not the leader's finds out from the log and
+/// stops: an object nobody proposed appears in one follower's machine.
+/// It stops applying, answering and voting, leaves a marker and will not
+/// start beside it; the other two carry on. With the marker removed it
+/// rebuilds from its own snapshot and log, which were never wrong here,
+/// and passes the checks again.
+#[test]
+fn a_replica_that_differs_stops() {
+    let mut c = Cluster::new("differs", 2000);
+    let leader = c.leader();
+    let victim = c.follower();
+    let mut last = 0;
+    for i in 0..20 {
+        let r = c
+            .node(leader)
+            .propose(&[put(&format!("p{i}"), "n1", Some(0))])
+            .unwrap();
+        last = *r[0].as_ref().unwrap();
+    }
+    c.converged(last);
+    c.checked();
+
+    c.node(victim).with_machine_for_test(|m| {
+        m.load(&key("ghost"), 7, &pod("ghost", "n9", 64)).unwrap();
+        m.publish_loaded();
+    });
+    assert!(c.reader(victim).rv(&key("ghost")).is_some());
+    // The checksum travels when the state moves.
+    c.node(leader)
+        .propose(&[put("after", "n1", Some(0))])
+        .unwrap();
+    let d = c.wait_diverged(victim);
+    assert!(matches!(d, Divergence::FromLeader { .. }), "{d}");
+    assert!(d.to_string().contains("differs from the leader"));
+
+    // It no longer takes writes or serves a linearizable read.
+    assert!(c.node(victim).propose(&[put("x", "n1", None)]).is_err());
+    assert!(c
+        .node(victim)
+        .read_barrier_blocking(Some(Duration::from_millis(500)))
+        .is_err());
+    // The others are untouched and go on, checks included.
+    let marker = c.dir.join(victim.to_string()).join("DIVERGED");
+    assert!(std::fs::read_to_string(&marker)
+        .unwrap()
+        .contains("differs from the leader"));
+    c.stop(victim);
+    let leader = c.leader();
+    let r = c
+        .node(leader)
+        .propose(&[put("more", "n1", Some(0))])
+        .unwrap();
+    last = *r[0].as_ref().unwrap();
+    c.converged(last);
+    c.checked();
+
+    // It will not start beside the marker.
+    let e = c.try_start(victim).err().expect("refused").to_string();
+    assert!(e.contains("stopped itself"), "{e}");
+    // An operator who removes it gets a replica rebuilt from disk and
+    // checked like any other.
+    std::fs::remove_file(&marker).unwrap();
+    c.start(victim);
+    let state = c.converged(c.reader(leader).index());
+    assert!(!state.contains_key(&(KIND_POD, "default".into(), "ghost".into())));
+    let r = c
+        .node(victim)
+        .propose(&[put("again", "n1", Some(0))])
+        .unwrap();
+    c.converged(*r[0].as_ref().unwrap());
+    c.checked();
+}
+
+/// An object whose bytes change under a replica (memory, not the log)
+/// is found two ways: when the object is next replaced, because the
+/// checksum gives up what is in the arena and not what was put there;
+/// and when a snapshot re-reads every object and they no longer add up.
+#[test]
+fn a_changed_object_is_found() {
+    let c = Cluster::new("changed", 2000);
+    let leader = c.leader();
+    let followers: Vec<u64> = c.nodes.keys().copied().filter(|i| *i != leader).collect();
+    let r = c
+        .node(leader)
+        .propose(&[put("a", "n1", Some(0)), put("b", "n1", Some(0))])
+        .unwrap();
+    c.converged(*r[1].as_ref().unwrap());
+    c.checked();
+    let flip = |id: u64, name: &str| {
+        let r = c.reader(id);
+        let e = r.entry(&key(name)).unwrap();
+        // The test's own exclusivity: nothing reads this object now.
+        unsafe { r.arena.bytes_mut(e.offset)[10] ^= 0x40 };
+    };
+
+    // Found by its own snapshot.
+    flip(followers[0], "b");
+    let _ = c.node(followers[0]).snapshot();
+    let d = c.wait_diverged(followers[0]);
+    assert!(matches!(d, Divergence::FromItself { .. }), "{d}");
+
+    // Found against the leader once the object is replaced.
+    flip(followers[1], "a");
+    assert_eq!(c.node(followers[1]).diverged(), None);
+    c.node(leader).propose(&[put("a", "n2", None)]).unwrap();
+    let d = c.wait_diverged(followers[1]);
+    assert!(matches!(d, Divergence::FromLeader { .. }), "{d}");
+    assert_eq!(c.node(leader).diverged(), None);
 }

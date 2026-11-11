@@ -33,6 +33,14 @@ the check must then fail; `GATEWAY_ARGS="--snapshot-log-kib 256
 snapshots during the run. `curl http://127.0.0.1:645<i>/karavel/replica`
 is a replica's own view of the cluster.
 
+`hack/repl/diverge-test.sh` changes one follower's state behind the
+log's back and checks that the replica notices from the leader's logged
+checksum, stops, stays stopped while `DIVERGED` is in its data
+directory, and comes back clean without it, with the other two serving
+throughout. `--raft-check-ms` sets how often checksums are compared
+(5000; `/karavel/replica` shows `checks`, `checksCompared` and
+`lastCheck`).
+
 The full control plane on a replicated store: `REPLICAS=3
 hack/north/control-plane.sh start <run-dir> [kwok-procs]` (also
 `hack/north/smoke.sh`, `hack/sdk/bench.sh`). The gateway with the north

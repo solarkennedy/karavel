@@ -18,7 +18,7 @@
 
 use crate::sm::{SnapData, StateMachine};
 use crate::types::{
-    decode, encode, Applied, Batch, Raft, Snapshot, SnapshotMeta, TypeConfig, Vote,
+    decode, encode, Applied, Batch, Cmd, Raft, Snapshot, SnapshotMeta, TypeConfig, Vote,
 };
 use karavel_core::state::log::{db_err, db_options};
 use openraft::entry::RaftEntry;
@@ -440,13 +440,15 @@ async fn serve_conn(mut s: TcpStream, me: u64, raft: Raft, sm: StateMachine) -> 
                 }
             }
             Req::ReadIndex => Resp::ReadIndex(read_index(&raft).await),
-            Req::Forward(batch) => Resp::Forward(match raft.client_write(batch).await {
-                Ok(r) => Ok(r.data),
-                Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f))) => {
-                    Err(ForwardError::NotLeader(f.leader_id))
-                }
-                Err(e) => Err(ForwardError::Unknown(e.to_string())),
-            }),
+            Req::Forward(batch) => {
+                Resp::Forward(match raft.client_write(Cmd::Batch(batch)).await {
+                    Ok(r) => Ok(r.data),
+                    Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f))) => {
+                        Err(ForwardError::NotLeader(f.leader_id))
+                    }
+                    Err(e) => Err(ForwardError::Unknown(e.to_string())),
+                })
+            }
         };
         write_frame(&mut s, &encode(&resp)?).await?;
     }

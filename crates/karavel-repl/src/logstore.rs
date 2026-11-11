@@ -306,7 +306,7 @@ mod tests {
                 capacity: 4096,
                 first_index: 1,
             });
-            let (sm, _) = StateMachine::new(m, r, db.clone());
+            let (sm, _) = StateMachine::new(m, r, db.clone(), dir.clone());
             Ok((Dir(dir), LogStore::new(db, true), sm))
         }
     }

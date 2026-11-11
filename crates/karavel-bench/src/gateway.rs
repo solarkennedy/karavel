@@ -81,6 +81,11 @@ pub struct GatewayArgs {
     /// negative control and for measuring the barrier.
     #[arg(long, default_value_t = false)]
     pub unsafe_local_reads: bool,
+    /// How often the leader logs its state checksum for every replica
+    /// to compare with its own, in milliseconds (0: never). A replica
+    /// that differs stops and leaves DIVERGED in its data directory.
+    #[arg(long)]
+    pub raft_check_ms: Option<u64>,
     /// Log entries a replica keeps behind its snapshot (default 2000).
     #[arg(long)]
     pub raft_keep_entries: Option<u64>,
@@ -138,6 +143,7 @@ pub fn run(a: GatewayArgs) {
                 })
                 .collect(),
             keep_entries: a.raft_keep_entries,
+            check_ms: a.raft_check_ms,
         }),
         ..a.store.opts(0)
     };
@@ -148,6 +154,28 @@ pub fn run(a: GatewayArgs) {
             .unwrap_or(sized.snapshot_log_bytes),
         ..sized
     }));
+    // For hack/repl/diverge-test.sh only: after this many seconds, put
+    // an object in this replica's machine that no log entry created.
+    if let (Some(node), Some(secs)) = (
+        store.replica_node().cloned(),
+        std::env::var("KARAVEL_TEST_DIVERGE_AFTER_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok()),
+    ) {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(secs));
+            eprintln!("TEST: replica {}: corrupting the machine", node.id());
+            node.with_machine_for_test(|m| {
+                let key = karavel_core::state::Key {
+                    kind: karavel_core::state::KIND_OPAQUE,
+                    ns: Arc::from(""),
+                    name: Arc::from("/karavel-test/ghost"),
+                };
+                let _ = m.load(&key, 1, b"nobody proposed this");
+                m.publish_loaded();
+            });
+        });
+    }
     if a.raft_campaign {
         if let Some(node) = store.replica_node().cloned() {
             std::thread::spawn(move || loop {
@@ -293,13 +321,14 @@ pub fn run(a: GatewayArgs) {
             let l = &n.log_stats;
             let syncs = l.syncs.load(Relaxed).max(1);
             println!(
-                "  replica {}: leader={:?} leading={} term={} log={:?} committed={:?} applied_log={:?} snapshot={:?} purged={:?} rv={} | entries={} bytes={}MiB syncs={} sync_avg={}us sync_max={}us forwarded={} snapshots_built={} installed={}",
+                "  replica {}: leader={:?} leading={} term={} log={:?} committed={:?} applied_log={:?} snapshot={:?} purged={:?} rv={} | entries={} bytes={}MiB syncs={} sync_avg={}us sync_max={}us forwarded={} snapshots_built={} installed={} checks={} compared={}",
                 st.id, st.leader, store.leading(), st.term, st.last_log_index, st.committed_index,
                 st.applied_log_index, st.snapshot_log_index, st.purged_log_index, st.applied,
                 l.entries.load(Relaxed), l.bytes.load(Relaxed) >> 20, l.syncs.load(Relaxed),
                 l.sync_ns_total.load(Relaxed) / syncs / 1000, l.sync_ns_max.load(Relaxed) / 1000,
                 n.forwarded.load(Relaxed),
                 n.sm_stats.snapshots_built.load(Relaxed), n.sm_stats.snapshots_installed.load(Relaxed),
+                st.checks, st.checks_compared,
             );
         }
         _controllers.as_ref().and_then(|c| c.with(|sc, lc| {

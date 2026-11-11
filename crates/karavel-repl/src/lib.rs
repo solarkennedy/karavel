@@ -31,4 +31,5 @@ pub mod sm;
 pub mod types;
 
 pub use node::{Node, ProposeError, ReadError, ReplOpts, Status};
-pub use types::{Applied, Batch, TypeConfig};
+pub use sm::Divergence;
+pub use types::{Applied, Batch, Check, Cmd, TypeConfig};

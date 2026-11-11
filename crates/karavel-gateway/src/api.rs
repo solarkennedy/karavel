@@ -88,6 +88,11 @@ async fn replica_status(State(store): State<Arc<Store>>) -> Response<Body> {
                 "term": st.term, "lastLogIndex": st.last_log_index, "committedIndex": st.committed_index,
                 "appliedLogIndex": st.applied_log_index, "snapshotLogIndex": st.snapshot_log_index,
                 "purgedLogIndex": st.purged_log_index, "resourceVersion": st.applied,
+                "checks": st.checks, "checksCompared": st.checks_compared,
+                "lastCheck": st.last_check.map(|c| serde_json::json!({
+                    "logIndex": c.at, "resourceVersion": c.index,
+                    "checksum": format!("{:032x}", c.digest),
+                })),
             })
         }
     };

@@ -213,6 +213,96 @@ but an asymmetric or flapping network is not that), clock trouble
 disk faults, and anything on more than one machine. And passing runs
 are evidence, not proof.
 
+## A replica that differs
+
+Added 2026-11-11. Raft makes the logs agree. That the *states* agree
+rests on `Machine::apply` being deterministic and on memory holding what
+was put in it, and until now nothing looked: a replica that went wrong
+would have gone on answering.
+
+**The checksum.** The machine keeps a 128-bit digest of everything it
+holds: the wrapping sum, over live objects, of a hash of each object's
+kind, namespace, name, version and bytes (XXH3, a specified function, so
+builds agree). A sum is kept current in place: a write adds the new
+object's term; a replace or delete subtracts the old one's, computed
+from the bytes in the arena at that moment and not from anything
+remembered, so an object that changed in memory since it was written
+leaves the digest wrong when it goes. It is the same value whatever
+order the objects arrived in, so a machine loaded from a snapshot holds
+the digest of the machine that wrote it.
+
+**The comparison** goes through the log, because the log is the only
+place two replicas are at the same point. A `Check` entry does two
+things on every replica that applies it: it *records* that replica's
+checksum under the entry's log index, and it *compares* the checksum the
+entry carries, which is what the leader recorded at the previous `Check`,
+with what this replica recorded there. No clock, no pause, no extra
+round trip; a replica that started or installed a snapshot since the
+previous entry has nothing recorded and skips one. The leader logs one
+every 5 s (`--raft-check-ms`) when the state has moved, and once more
+after it stops moving so the final state is compared too; an idle
+cluster logs nothing.
+
+**Snapshots are a second check.** Building one re-reads every object,
+so the snapshot thread sums what it writes and compares the total with
+the digest the machine held at that position. That catches what the
+first check cannot until the object is next written: bytes that changed
+under an object nobody is touching.
+
+**A replica that differs stops.** The apply fails, which stops its
+Raft: it no longer applies, votes or answers a barrier. It writes
+`DIVERGED` into its data directory with both checksums and the log
+position, and the gateway exits (code 70) rather than go on serving
+watches, `resourceVersion=0` reads and the SDK door from a state known
+to be wrong. It will not start while the file is there. The other
+replicas are not involved: a three-replica cluster goes on with two.
+Removing the file by hand lets the replica rebuild from its own
+snapshot and log and be checked again; if what was wrong is on its
+disk, it stops again at the second check.
+
+What this does not do:
+
+- **It cannot say who is right.** The comparison is against the leader.
+  If the leader is the one that is wrong, both followers stop, the
+  leader loses its quorum and nothing is served: loud and safe, but an
+  outage that a vote among three checksums would have turned into one
+  replica stopping. The marker files hold the checksums an operator
+  needs to see which replica was the odd one.
+- **Between the fault and the check, the replica answers.** Up to two
+  intervals (10 s by default) for a difference in what was applied;
+  until the next write to the object or the next snapshot for bytes
+  that changed in memory.
+- **A snapshot is not compared on arrival.** The receiver sums what it
+  loads, and that sum is compared at the second `Check` after the
+  install, not before the replica starts serving.
+- **Leases are not in it.** They are the leader's soft state (§4), not
+  the machine's.
+- The log's entry type changed (a batch or a check), so a replica
+  directory written before 2026-11-11 does not open.
+
+**Cost.** One term of the digest is 52 ns for a 256-byte object,
+90 ns at 1 KB, 275 ns at 4 KB and 1.3 µs at 16 KB (8-core laptop,
+`cargo test --release -p karavel-core digest_cost -- --ignored`); a
+create pays one, a replace two, against an apply of a few microseconds.
+A `Check` is one 40-byte log entry at most every interval. The snapshot
+scrub hashes what the snapshot was reading anyway.
+
+No false alarms (2026-11-11, checks every 200 ms): the kill test with
+the leader killed twice, 190 comparisons per replica; the linearizability
+run under all six faults with snapshots forced (`--snapshot-log-kib 256
+--raft-keep-entries 50`), 24,958 operations, 18 snapshots scrubbed, 2
+installed, 64 to 220 comparisons per replica, still linearizable; the
+in-process cluster tests 100 times over at 40 ms.
+
+`hack/repl/diverge-test.sh` shows it end to end: three gateways under
+writes, checks every 200 ms, one follower's machine given an object no
+log entry created. Run of 2026-11-11: the replica stopped itself 0.58 s
+later with both checksums in its log, the other two went on
+acknowledging writes and comparing, the stopped replica refused to
+start beside the marker, and with the marker removed it rebuilt from
+disk, caught up and passed 32 comparisons; all three listed the same
+116 objects at the same versions, none acknowledged missing.
+
 ## Tests
 
 - **openraft's storage suite** on the RocksDB log store and the state
@@ -230,6 +320,16 @@ are evidence, not proof.
     snapshot onto a machine that already held 20 objects, its indexes
     and counts are right, a watch cursor from before gets `Gone`, and
     the next write goes through it.
+  - Checksums compared every 40 ms through all of the above, so a
+    replica stopping itself without cause (after an election, a restart
+    from disk, a snapshot install) fails the test it happens in.
+  - A follower given an object nobody proposed: it stops at the second
+    `Check`, refuses writes and barriers, leaves the marker, will not
+    start beside it, and without it rebuilds and passes; the other two
+    never notice.
+  - A byte flipped in an object in one follower's arena: found by that
+    replica's own snapshot; in the other follower, found against the
+    leader as soon as the object is replaced.
 - **`hack/north/smoke.sh` on the Raft path** (one replica, fsync on,
   `SDK=1`): the stock apiserver on the etcd seam, the controller manager,
   kwok nodes with Lease heartbeats, the scheduler, the SDK's ReplicaSet
@@ -289,10 +389,9 @@ followers **on the same machine and the same disk**.
 
 Correctness of what is there:
 
-- **Nothing checks determinism while running.** Phase 0 measured it and
-  the tests here compare replicas, but a production cluster has no
-  continuous check (a state hash carried in the log, compared on apply).
-  A divergence would be silent.
+- **The divergence check compares against the leader** ("A replica that
+  differs"): a leader that is wrong takes the cluster down rather than
+  itself. A vote among the replicas' checksums would not.
 - **Leases are leader-only and not forwarded.** A kubelet connected to a
   follower gets 503 on its heartbeat, and on reading its Lease. Nodes
   must reach the leader; so must the apiserver, whose own Leases (leader

@@ -1234,9 +1234,13 @@ identical, 1.6 s without a leader. 20,000 pods through the SDK door
 take the same 2 s on one replica or three. Reads are linearizable on
 every replica (ReadIndex: the leader confirms itself with a quorum, a
 follower asks it and waits to have applied the position), checked by a
-linearizability checker under pauses, kills and loss of quorum. Open: a
-running determinism check, Lease forwarding, membership changes,
-transport security, and any measurement on separate machines.
+linearizability checker under pauses, kills and loss of quorum. Replicas
+compare state while running (2026-11-11): the machine keeps a checksum
+of every object's key, version and bytes, the leader logs its own and
+each replica compares at the same log position; one that differs stops
+and stays stopped. Open: Lease forwarding, membership changes, transport
+security, and any measurement on separate machines (`docs/TODO.md` is
+the list).
 
 **Phase 2b — the south door at scale.** `karavel-gateway` serving the full
 kubelet whitelist, stock kwok at 1M nodes against a replicated core. This is

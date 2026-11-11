@@ -164,7 +164,24 @@ impl Default for MachineOpts {
     }
 }
 
+/// One object's term in the state digest: its key, version and bytes.
+/// XXH3 (a fixed, specified function) so replicas on different builds
+/// agree; the key and version are chained in as seeds so the object is
+/// hashed once.
+pub fn object_digest(kind: u8, ns: &str, name: &str, rv: u64, bytes: &[u8]) -> u128 {
+    use xxhash_rust::xxh3::{xxh3_128_with_seed, xxh3_64_with_seed};
+    let s = xxh3_64_with_seed(ns.as_bytes(), ((kind as u64) << 56) ^ rv);
+    let s = xxh3_64_with_seed(name.as_bytes(), s);
+    xxh3_128_with_seed(bytes, s)
+}
+
 pub struct Machine {
+    /// The sum (wrapping) of `object_digest` over every live object: a
+    /// checksum of the whole state that costs one hash to keep current
+    /// when an object is written and one when it is replaced or removed.
+    /// Two machines that applied the same log hold the same value; the
+    /// replicated store compares them (`karavel-repl`, `Check`).
+    digest: u128,
     arena: ArenaWriter,
     index: IndexWriter,
     ring: Arc<Ring>,
@@ -201,6 +218,7 @@ struct Batch<'a> {
     ring: &'a Ring,
     interner: &'a Interner,
     next_index: &'a mut u64,
+    digest: &'a mut u128,
     next_id: &'a mut u32,
     free_ids: &'a mut Vec<u32>,
     label_buf: &'a mut String,
@@ -244,6 +262,7 @@ impl Machine {
         };
         (
             Machine {
+                digest: 0,
                 arena,
                 index: w,
                 ring,
@@ -264,6 +283,11 @@ impl Machine {
         self.next_index - 1
     }
 
+    /// The checksum of the live object set (keys, versions and bytes).
+    pub fn digest(&self) -> u128 {
+        self.digest
+    }
+
     /// Apply one batch. Returns the new resourceVersion per operation.
     pub fn apply(&mut self, ops: &[Op]) -> Vec<Result<u64, ApplyError>> {
         let t0 = Instant::now();
@@ -281,6 +305,7 @@ impl Machine {
                 ring: &self.ring,
                 interner: &self.interner,
                 next_index: &mut self.next_index,
+                digest: &mut self.digest,
                 next_id: &mut self.next_id,
                 free_ids: &mut self.free_ids,
                 label_buf: &mut self.label_buf,
@@ -358,6 +383,7 @@ impl Machine {
             ring: &self.ring,
             interner: &self.interner,
             next_index: &mut self.next_index,
+            digest: &mut self.digest,
             next_id: &mut self.next_id,
             free_ids: &mut self.free_ids,
             label_buf: &mut self.label_buf,
@@ -383,6 +409,9 @@ impl Machine {
             return Err(ApplyError::CapacityExceeded);
         }
         b.stats.live.add(key.kind);
+        *b.digest = b
+            .digest
+            .wrapping_add(object_digest(key.kind, &key.ns, &key.name, rv, bytes));
         Ok(())
     }
 
@@ -414,6 +443,7 @@ impl Machine {
             }
         }
         self.stats.live.clear();
+        self.digest = 0;
         self.next_index = index + 1;
         self.ring.reset(index + 1);
     }
@@ -502,7 +532,14 @@ impl Batch<'_> {
             op: OP_PUT,
             ..Default::default()
         });
+        *self.digest = self
+            .digest
+            .wrapping_add(object_digest(key.kind, &key.ns, &key.name, rv, bytes));
         if let Some(old) = cur {
+            // The old term is taken from the bytes in the arena, not from
+            // anything remembered: a slot that changed since it was
+            // written leaves the digest wrong, which is the point.
+            self.forget(key, &old);
             self.cow.free(old.offset);
         }
         let t6 = Instant::now();
@@ -540,8 +577,16 @@ impl Batch<'_> {
             op: OP_DELETE,
             ..Default::default()
         });
+        self.forget(key, &cur);
         self.cow.free(cur.offset);
         Ok(rv)
+    }
+
+    fn forget(&mut self, key: &Key, old: &Entry) {
+        let d = self.cow.shared().with_bytes(old.offset, |b| {
+            object_digest(key.kind, &key.ns, &key.name, old.rv, b)
+        });
+        *self.digest = self.digest.wrapping_sub(d);
     }
 }
 
@@ -622,6 +667,19 @@ impl Reader {
     #[inline]
     pub fn kind_of(&self, e: &Entry) -> u8 {
         self.arena.kind_of(e.offset)
+    }
+
+    /// The state digest computed from scratch over a snapshot the caller
+    /// keeps valid with a pin: what `Machine::digest` was when that
+    /// snapshot was published, if nothing went wrong in between.
+    pub fn digest_at(&self, snap: Snap) -> u128 {
+        let mut d = 0u128;
+        self.scan_at(snap, |ik, b, rv| {
+            let ns = self.interner.resolve(ik.ns).unwrap_or_default();
+            let nm = self.interner.resolve(ik.name).unwrap_or_default();
+            d = d.wrapping_add(object_digest(ik.kind, &ns, &nm, rv, b));
+        });
+        d
     }
 
     /// Visit every entry in the snapshot without reading objects.
@@ -892,6 +950,98 @@ mod tests {
         );
         assert_eq!(r.rv(&key("a")), Some(51));
         drop(g);
+    }
+
+    /// The digest kept by the applier is the digest of the state: equal
+    /// to one computed from scratch after any mix of creates, replaces,
+    /// refused writes and deletes, equal on two machines given the same
+    /// operations, different when one object differs in bytes alone, and
+    /// reproduced by loading the object set into another machine.
+    #[test]
+    fn digest_follows_the_state() {
+        let scratch = |r: &Reader| {
+            let _g = r.pin();
+            r.digest_at(r.snapshot())
+        };
+        let ops = |salt: &str| -> Vec<Op> {
+            let mut v = Vec::new();
+            for i in 0..200u32 {
+                let n = format!("p{}", i % 37);
+                v.push(match i % 7 {
+                    3 => Op::Delete {
+                        key: key(&n),
+                        expected_rv: None,
+                    },
+                    5 => Op::Put {
+                        key: key(&n),
+                        expected_rv: Some(0),
+                        bytes: pod(&n, "n0", "web"),
+                    },
+                    _ => Op::Put {
+                        key: key(&n),
+                        expected_rv: None,
+                        bytes: pod(
+                            &n,
+                            &format!("n{}{}", i % 5, if i == 198 { salt } else { "" }),
+                            "web",
+                        ),
+                    },
+                });
+            }
+            v
+        };
+        let (mut a, ra) = Machine::new(small());
+        let (mut b, rb) = Machine::new(small());
+        let (mut c, _rc) = Machine::new(small());
+        assert_eq!(a.digest(), 0);
+        for chunk in ops("").chunks(9) {
+            a.apply(chunk);
+            assert_eq!(a.digest(), scratch(&ra));
+        }
+        b.apply(&ops(""));
+        c.apply(&ops("x"));
+        assert_ne!(a.digest(), 0);
+        assert_eq!(a.digest(), b.digest());
+        assert_eq!(b.digest(), scratch(&rb));
+        assert_ne!(a.digest(), c.digest(), "one object's bytes differ");
+
+        // The object set, loaded elsewhere at the same versions.
+        let (mut d, rd) = Machine::new(small());
+        d.reset_to(a.applied_index());
+        let g = ra.pin();
+        ra.scan_at(ra.snapshot(), |ik, bytes, rv| {
+            let k = Key {
+                kind: ik.kind,
+                ns: ra.interner.resolve(ik.ns).unwrap(),
+                name: ra.interner.resolve(ik.name).unwrap(),
+            };
+            d.load(&k, rv, bytes).unwrap();
+        });
+        drop(g);
+        d.publish_loaded();
+        assert_eq!(d.digest(), a.digest());
+        assert_eq!(d.digest(), scratch(&rd));
+        d.reset_to(0);
+        assert_eq!(d.digest(), 0);
+    }
+
+    /// What one term of the digest costs, by object size; a replace
+    /// pays it twice (the old object, the new).
+    /// `cargo test --release -p karavel-core digest_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn digest_cost() {
+        for size in [256usize, 1024, 4096, 16384] {
+            let b = vec![7u8; size];
+            let n = 2_000_000u64;
+            let t = std::time::Instant::now();
+            let mut d = 0u128;
+            for i in 0..n {
+                d = d.wrapping_add(object_digest(1, "default", "web-7d9f8c6b5-x2x4z", i, &b));
+            }
+            let ns = t.elapsed().as_nanos() as f64 / n as f64;
+            println!("{size:>6} bytes: {ns:.0} ns ({:x})", d as u16);
+        }
     }
 
     /// A machine reset to an index and loaded with another object set:

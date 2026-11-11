@@ -1,0 +1,82 @@
+# To a drop-in replacement: the work list
+
+Written 2026-11-11 from `COMPATIBILITY.md`, `phase1/conformance` and the
+"Still open" list of `phase2/replication`. Worked top to bottom, one
+item at a time; an item is ticked when it is committed with its test
+and the documents that described the gap are updated. Each item that
+fixes behaviour gets a check that fails first.
+
+## 1. Replication: correctness and operation
+
+- [x] 1.1 **Divergence check while running.** Done 2026-11-11
+      (`phase2/replication`, "A replica that differs";
+      `hack/repl/diverge-test.sh`). Left: the comparison is against the
+      leader, so a wrong leader stops the cluster (a vote among the
+      checksums would stop only it); a snapshot is checked after it is
+      installed, not on arrival.
+- [ ] 1.2 **Lease forwarding.** A follower forwards Lease writes and
+      reads to the leader, so a kubelet or an apiserver can sit beside
+      any replica. Test: the north smoke with the apiserver on a
+      follower; lincheck with Leases.
+- [ ] 1.3 **Membership changes.** Add, remove and replace a replica at
+      run time (openraft has it; a door has to expose it). Test: grow
+      1 → 3, replace a dead replica, under the kill-test writer.
+- [ ] 1.4 **Transport security.** mTLS between replicas; a peer without
+      a certificate from the cluster CA is refused.
+- [ ] 1.5 **Single node = cluster of one.** One on-disk format; the
+      `state/log.rs` path goes, or is importable.
+- [ ] 1.6 **Loose ends:** object counts atomic with a snapshot install;
+      unconditional PUT retried without the 8-attempt limit;
+      `Retry-After` on 503.
+
+## 2. Scheduler
+
+- [ ] 2.1 **Topology spread and inter-pod affinity from live pods**
+      (implemented in the scheduler, not fed by the gateway).
+- [ ] 2.2 **Deferred selectors:** `namespaceSelector`, `matchLabelKeys`,
+      `NotIn` / `Exists` / `DoesNotExist`, every node-affinity term.
+- [ ] 2.3 **`hostPort` and volume filters** (volume binding, zone,
+      limits), or a clean hand-off to the stock scheduler for pods that
+      need them.
+- [ ] 2.4 **Preemption.**
+- [ ] 2.5 **`Binding` subresource; not-ready via the taint**, not a
+      skip.
+
+## 3. Watch and list details (south door)
+
+- [ ] 3.1 Watch bookmarks.
+- [ ] 3.2 Streaming lists (`sendInitialEvents`), or the rejection
+      client-go falls back from.
+- [ ] 3.3 `resourceVersionMatch=Exact` / list at a version.
+- [ ] 3.4 Field selectors beyond name, namespace, `spec.nodeName`,
+      `spec.clusterIP`.
+- [ ] 3.5 Static JSON ↔ protobuf for Pod and Node (zero-value fields
+      rendered as the apiserver does).
+
+## 4. Node lifecycle
+
+- [ ] 4.1 Eviction rate limit and the zone disruption modes.
+- [ ] 4.2 Pressure conditions to Unknown; pod GC for nodes that never
+      return.
+
+## 5. Real nodes
+
+- [ ] 5.1 exec / attach / port-forward and logs against a real kubelet
+      through the north door, checked end to end.
+- [ ] 5.2 kube-proxy and EndpointSlice: decide and do.
+- [ ] 5.3 Conformance on real kubelets (not kwok).
+
+## 6. Evidence
+
+- [ ] 6.1 Network partitions and disk faults in the lincheck nemesis.
+- [ ] 6.2 Three replicas on separate machines: kill test, lincheck,
+      the 20k-pod bench.
+- [ ] 6.3 Restart time and snapshot transfer at 1M objects.
+- [ ] 6.4 The 1M run (`RESULTS.md`, "what the 1M run still needs").
+
+## Staying as they are (documented departures, not on this list)
+
+Lease renewals are not log entries; node status reports are coalesced;
+Events are not durable; admission webhooks are not called on the
+gateway's own paths; the SDK door bypasses admission (off by default).
+`COMPATIBILITY.md` §1 and §4.
