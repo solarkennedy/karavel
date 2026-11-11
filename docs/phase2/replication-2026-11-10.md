@@ -208,6 +208,17 @@ checker's workload): a read's median goes from 0.33 ms to 1.06 ms on
 the leader and 1.3 ms on a follower, p99 from 0.8 ms to 3–8 ms. That
 is one heartbeat round, shared. Writes are unchanged.
 
+One more, 2026-11-11, in the 150,000 or so operations checked since:
+"list on replica 1 at version 4405 holds reg-1 at the later version
+4406". Not replication: `Store::list` took its version from one load
+of the published snapshot and its items from another, and a batch
+published between the two made the list newer than it said (a client
+listing and then watching from that version is handed the write again).
+A single node does it too: a test listing under writes
+(`a_list_is_no_newer_than_its_version`) fails after some 100,000
+lists. The list now takes one snapshot for both (`Reader::view_at`),
+and the seam's point read takes its header revision after the value.
+
 What the checker does not show: a network partition (a pause is a
 replica that neither hears nor is heard, which is the stale-leader case,
 but an asymmetric or flapping network is not that), clock trouble
@@ -392,6 +403,60 @@ What it costs and does not do:
 - Lease reads are not covered by the linearizability checker: they are
   not in the log, and their versions restart with each leader.
 
+## Changing the replicas
+
+Added 2026-11-11. The replicas were the list given at first start;
+now they are whatever the cluster's own membership says, which is in
+the log and changes through the leader.
+
+- **Adding.** A new replica is started blank with `--raft-join`: it
+  forms nothing and waits. `POST /karavel/replicas {"id", "addr"}` on
+  the leader (`Node::add_replica`) adds it as a learner, which is sent
+  the state like any replica that is behind (a snapshot if the log has
+  been purged, then the log), and makes it a voter once it has caught
+  up, so a quorum never comes to depend on a replica that holds
+  nothing. The call returns when it votes.
+- **Removing.** `DELETE /karavel/replicas/<id>` (`Node::
+  remove_replica`). The leader can remove itself: it hands over and the
+  rest elect one of themselves. The last voter cannot be removed.
+- **Replacing a lost replica** is adding one under a *new* id and then
+  removing the old. Never the old id on an empty disk: what that
+  replica had promised (its vote, entries it acknowledged) went with
+  the disk, and a blank node answering to its name can promise the
+  opposite. `hack/repl/cluster.sh add` refuses a number that has been
+  used.
+- **Where a replica is** (for forwarding a batch, a read index, a Lease
+  call) is looked up in the membership, not in the start-up list, which
+  now only forms the cluster the first time.
+
+openraft does the consensus part (joint configurations when the old and
+new quorums do not overlap); this is the door to it. On the plain-HTTP
+door anyone who can reach it may call it, like everything on that door;
+with a client certificate the caller must be in `system:masters`.
+
+`tests/cluster.rs`: a fourth replica added under writes and voting; a
+follower refusing to be the one asked; a replica lost, replaced under a
+new id and removed; the leader removed, another elected; the three left
+restarted from disk and still the cluster; a cluster of one grown to
+three and surviving the loss of the first. States and checksums
+compared at every step.
+
+`hack/repl/member-test.sh`, the same on gateways under three writers
+that use whichever replicas exist: from one replica to three, replica 3
+killed and replaced by 4, a fifth added, the leader removed. Run of
+2026-11-11: 1,494 writes acknowledged, none missing, the three replicas
+left (2, 4, 5) agreeing on the voters and listing the same 1,494
+objects at the same versions, 104 checksum comparisons each without a
+difference, 1.65 s the longest gap in acknowledgements (the leader's
+removal).
+
+Not done: nothing notices a dead replica and replaces it (an operator,
+or something above, calls the door); a removed replica is not told and
+keeps running until stopped, answering `resourceVersion=0` reads from
+what it had; there is no learner-only (non-voting) replica as a
+supported mode; the calls are not idempotent across a leader change in
+the middle (ask again: both are no-ops when already done).
+
 ## Tests
 
 - **openraft's storage suite** on the RocksDB log store and the state
@@ -490,9 +555,10 @@ Correctness of what is there:
 - **Lease calls from a follower are one round trip each**, unbatched
   ("Leases from a follower"). A gateway tier that forwards heartbeats
   in bulk is Phase 2b's.
-- **Membership is fixed at first start.** The peer list forms the
-  cluster; there is no way to add, remove or replace a replica. openraft
-  supports it; no door exposes it.
+- **Membership changes are an operator's calls, one at a time**
+  ("Changing the replicas"): nothing replaces a dead replica by itself,
+  a removed replica is not told and has to be stopped, and a replica
+  that lost its disk must come back under a new id.
 - **The transport is neither encrypted nor authenticated** beyond the
   node id in the handshake (§10: trusted network only).
 

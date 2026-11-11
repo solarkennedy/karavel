@@ -24,7 +24,7 @@ use karavel_core::state::partial::{self, Layout};
 use karavel_core::state::{
     ApplyError, ArenaOpts, Entry, Key, Log, LogHandle, LogOpts, LogStats, Machine, MachineOpts, Op,
     Reader, Record, RecoveryReport, Snap, SnapshotReport, KIND_NODE, KIND_OPAQUE, KIND_POD,
-    OP_DELETE, OP_PUT,
+    OP_DELETE, OP_PUT, SET_LABEL, SET_NODE,
 };
 use karavel_k8s_proto::k8s::io::api::core::v1 as core;
 use karavel_k8s_proto::k8s::io::apimachinery::pkg::apis::meta::v1 as meta;
@@ -708,6 +708,9 @@ pub struct Replica {
     /// How often the leader logs its state checksum for the replicas to
     /// compare, in milliseconds (default 5000; 0: never).
     pub check_ms: Option<u64>,
+    /// Join an existing cluster (the leader is then told to add this
+    /// replica) instead of forming one from `peers`, which may be empty.
+    pub join: bool,
 }
 
 impl Default for StoreOpts {
@@ -1077,6 +1080,7 @@ impl Store {
             if let Some(k) = r.keep_entries {
                 ro.keep_entries = k;
             }
+            ro.join = r.join;
             if let Some(ms) = r.check_ms {
                 ro.check_every = (ms > 0).then(|| Duration::from_millis(ms));
             }
@@ -1999,21 +2003,30 @@ impl Store {
             .exact_field(Field::Name)
             .filter(|_| !kind.namespaced || ns.is_some());
         let (rv, raw) = {
+            // One snapshot for the version and for every lookup: the
+            // list is the state at `rv`, not a later one a batch
+            // published between two of them.
             let _g = self.reader.pin();
-            let rv = self.reader.index();
+            let snap = self.reader.snapshot();
+            let rv = snap.index;
+            let v = self.reader.view_at(snap);
+            let set = |kind: u8, of: &str| -> Vec<u32> {
+                self.reader
+                    .interner
+                    .lookup(of)
+                    .map(|id| v.set_members(kind, id))
+                    .unwrap_or_default()
+            };
             let mut entries: Vec<Entry> = Vec::new();
             if let Some(node) = f.exact_field(Field::NodeName) {
-                for id in self.reader.pods_on_node(node) {
-                    entries.extend(self.reader.by_id(id));
-                }
+                entries.extend(set(SET_NODE, node).into_iter().filter_map(|id| v.by_id(id)));
             } else if let Some(name) = by_name {
-                entries.extend(self.reader.entry(&Self::key(k, ns.unwrap_or(""), name)));
+                let ik = self.reader.ikey(&Self::key(k, ns.unwrap_or(""), name));
+                entries.extend(ik.and_then(|ik| v.get(ik)));
             } else if let Some(kv) = f.exact_label() {
-                for id in self.reader.ids_with_label(&kv) {
-                    entries.extend(self.reader.by_id(id));
-                }
+                entries.extend(set(SET_LABEL, &kv).into_iter().filter_map(|id| v.by_id(id)));
             } else {
-                self.reader.scan_entries(|ik, e| {
+                v.for_each(|ik, e| {
                     if ik.kind == code {
                         entries.push(e);
                     }
@@ -4245,6 +4258,60 @@ mod tests {
         assert!(items[0].proto().is_some());
         let dup = rt().block_on(s.create_proto(POD, "kube-system", &pod.encode_to_vec()));
         assert_eq!(dup.unwrap_err().code, 409);
+    }
+
+    /// A list's version is the version of what it holds: under writes,
+    /// no item is newer than the list says it is, by any of the paths a
+    /// list takes (a scan, a label, a name). A client that lists and
+    /// then watches from that version would otherwise be handed again
+    /// what it already has.
+    #[test]
+    fn a_list_is_no_newer_than_its_version() {
+        let s = Arc::new(Store::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (s, stop) = (s.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut i = 0u64;
+                while !stop.load(Relaxed) {
+                    i += 1;
+                    let cm = json!({"metadata": {"name": format!("c{}", i % 64), "labels": {"app": "x"}}, "data": {"i": i.to_string()}});
+                    if s.create(CONFIGMAP, "default", cm).is_err() {
+                        let _ = rt().block_on(s.delete(
+                            CONFIGMAP,
+                            "default",
+                            &format!("c{}", i % 64),
+                            None,
+                        ));
+                    }
+                }
+            })
+        };
+        let by_label = Filter {
+            labels: Some(crate::selector::LabelSelector::parse("app=x").unwrap()),
+            fields: None,
+        };
+        let by_name = Filter {
+            labels: None,
+            fields: Some(crate::selector::FieldSelector::parse("metadata.name=c7").unwrap()),
+        };
+        let t = Instant::now();
+        let mut lists = 0u64;
+        while t.elapsed() < Duration::from_millis(1500) {
+            for f in [&Filter::default(), &by_label, &by_name] {
+                let (rv, items) = s.list(CONFIGMAP, Some("default"), f);
+                lists += 1;
+                if let Some(newer) = items.iter().find(|o| o.rv > rv) {
+                    stop.store(true, Relaxed);
+                    panic!(
+                        "after {lists} lists: a list at version {rv} holds {} at version {}",
+                        newer.meta.name, newer.rv
+                    );
+                }
+            }
+        }
+        stop.store(true, Relaxed);
+        writer.join().unwrap();
     }
 
     #[test]

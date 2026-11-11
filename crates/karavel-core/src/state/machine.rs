@@ -609,6 +609,22 @@ impl Reader {
         **self.snap.load()
     }
 
+    /// The indexes as of `snap`, which the caller took with `snapshot()`
+    /// and keeps valid with a pin held since: for a read that makes
+    /// several lookups and has to make them all in one state (each of
+    /// the calls below that takes no snapshot loads the current one for
+    /// itself, and a batch may be published between two of them).
+    #[inline]
+    pub fn view_at(&self, snap: Snap) -> View<'_> {
+        View {
+            arena: &self.arena,
+            table: self.table,
+            sets: self.sets,
+            rev: self.rev,
+            snap,
+        }
+    }
+
     #[inline]
     fn view(&self) -> View<'_> {
         View {

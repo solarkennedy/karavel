@@ -77,6 +77,10 @@ pub struct ListQuery {
 /// about who leads; `leading` is the one that is checked against a
 /// quorum).
 async fn replica_status(State(store): State<Arc<Store>>) -> Response<Body> {
+    replica_json(&store)
+}
+
+fn replica_json(store: &Store) -> Response<Body> {
     let body = match store.replica_node() {
         None => {
             serde_json::json!({"replicated": false, "leading": true, "resourceVersion": store.current_rv()})
@@ -88,6 +92,7 @@ async fn replica_status(State(store): State<Arc<Store>>) -> Response<Body> {
                 "term": st.term, "lastLogIndex": st.last_log_index, "committedIndex": st.committed_index,
                 "appliedLogIndex": st.applied_log_index, "snapshotLogIndex": st.snapshot_log_index,
                 "purgedLogIndex": st.purged_log_index, "resourceVersion": st.applied,
+                "voters": n.members().voters, "learners": n.members().learners,
                 "checks": st.checks, "checksCompared": st.checks_compared,
                 "lastCheck": st.last_check.map(|c| serde_json::json!({
                     "logIndex": c.at, "resourceVersion": c.index,
@@ -102,12 +107,91 @@ async fn replica_status(State(store): State<Arc<Store>>) -> Response<Body> {
         .unwrap()
 }
 
+/// Who may change the cluster's membership: on the plain-HTTP door,
+/// anyone who can reach it (the harness door, where nothing is
+/// restricted); with a client certificate, a cluster admin
+/// (`system:masters`), which a node's identity never is.
+fn may_change_members(cert: Option<&CertPrincipal>) -> Result<(), ApiError> {
+    match cert {
+        Some(c) if !c.groups.iter().any(|g| g == "system:masters") => Err(ApiError {
+            code: 403,
+            reason: "Forbidden",
+            message: format!("{} may not change the cluster's replicas", c.name),
+        }),
+        _ => Ok(()),
+    }
+}
+
+fn member_result(
+    r: Result<Result<(), karavel_repl::MemberError>, tokio::task::JoinError>,
+    store: &Store,
+) -> Response<Body> {
+    use karavel_repl::MemberError;
+    match r {
+        Ok(Ok(())) => replica_json(store),
+        Ok(Err(e @ MemberError::NotLeader(_))) => error(ApiError::unavailable(e.to_string())),
+        Ok(Err(MemberError::Refused(e))) => error(ApiError::conflict(e)),
+        Err(e) => error(ApiError::internal(e.to_string())),
+    }
+}
+
+#[derive(Deserialize)]
+struct NewReplica {
+    id: u64,
+    addr: String,
+}
+
+/// `POST /karavel/replicas {"id": 4, "addr": "host:port"}` on the
+/// leader: add a replica that was started with `--raft-join`. Answers
+/// once it has been sent the state and votes.
+async fn add_replica(
+    State(store): State<Arc<Store>>,
+    cert: Option<Extension<CertPrincipal>>,
+    body: Bytes,
+) -> Response<Body> {
+    if let Err(e) = may_change_members(cert.as_deref()) {
+        return error(e);
+    }
+    let Some(node) = store.replica_node().cloned() else {
+        return error(ApiError::bad_request("this store is not replicated".into()));
+    };
+    let new: NewReplica = match serde_json::from_slice(&body) {
+        Ok(n) => n,
+        Err(e) => return error(ApiError::bad_request(format!("{{id, addr}}: {e}"))),
+    };
+    let r = tokio::task::spawn_blocking(move || node.add_replica(new.id, &new.addr)).await;
+    member_result(r, &store)
+}
+
+/// `DELETE /karavel/replicas/<id>` on the leader: remove a replica (the
+/// leader too, which then hands over). Its process is the caller's to
+/// stop.
+async fn remove_replica(
+    State(store): State<Arc<Store>>,
+    cert: Option<Extension<CertPrincipal>>,
+    Path(id): Path<u64>,
+) -> Response<Body> {
+    if let Err(e) = may_change_members(cert.as_deref()) {
+        return error(e);
+    }
+    let Some(node) = store.replica_node().cloned() else {
+        return error(ApiError::bad_request("this store is not replicated".into()));
+    };
+    let r = tokio::task::spawn_blocking(move || node.remove_replica(id)).await;
+    member_result(r, &store)
+}
+
 pub fn router(store: Arc<Store>, proxy: Option<Arc<crate::proxy::Proxy>>) -> Router {
     let mut r = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(|| async { "ok" }))
         .route("/livez", get(|| async { "ok" }))
-        .route("/karavel/replica", get(replica_status));
+        .route("/karavel/replica", get(replica_status))
+        .route("/karavel/replicas", axum::routing::post(add_replica))
+        .route(
+            "/karavel/replicas/{id}",
+            axum::routing::delete(remove_replica),
+        );
     // With a north door behind the gateway, discovery and everything the
     // gateway does not serve come from the apiserver, which knows the
     // whole API; alone, the gateway describes its own subset and answers
@@ -557,7 +641,6 @@ async fn unknown(
 }
 
 #[allow(clippy::too_many_arguments)] // axum extractors, one per request part
-#[allow(clippy::too_many_arguments)]
 async fn collection(
     State(store): State<Arc<Store>>,
     Extension(KindIdx(k)): Extension<KindIdx>,

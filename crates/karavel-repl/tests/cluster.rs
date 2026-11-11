@@ -7,7 +7,7 @@ use bytes::Bytes;
 use karavel_core::state::{ApplyError, ArenaOpts, Key, MachineOpts, Op, Reader, KIND_POD};
 use karavel_k8s_proto::k8s::io::api::core::v1 as core;
 use karavel_k8s_proto::k8s::io::apimachinery::pkg::apis::meta::v1 as meta;
-use karavel_repl::{Divergence, Node, ReadError, ReplOpts};
+use karavel_repl::{Divergence, MemberError, Node, ReadError, ReplOpts};
 use prost::Message;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -104,23 +104,60 @@ struct Cluster {
     peers: BTreeMap<u64, String>,
     nodes: BTreeMap<u64, (Node, Reader)>,
     keep_entries: u64,
+    /// Replicas started to join the cluster, not to form it.
+    joiners: std::collections::BTreeSet<u64>,
 }
 
 impl Cluster {
     fn new(name: &str, keep_entries: u64) -> Cluster {
+        Cluster::sized(name, keep_entries, 3)
+    }
+
+    fn sized(name: &str, keep_entries: u64, n: u64) -> Cluster {
         let dir = std::env::temp_dir().join(format!("karavel-repl-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let peers = (1..=3u64).map(|id| (id, free_addr())).collect();
+        let peers = (1..=n).map(|id| (id, free_addr())).collect();
         let mut c = Cluster {
             dir,
             peers,
             nodes: BTreeMap::new(),
             keep_entries,
+            joiners: Default::default(),
         };
-        for id in 1..=3 {
+        for id in 1..=n {
             c.start(id);
         }
         c
+    }
+
+    /// Start a blank replica `id` that waits to be added, and have the
+    /// leader add it.
+    fn add(&mut self, id: u64) {
+        self.peers.insert(id, free_addr());
+        self.joiners.insert(id);
+        self.start(id);
+        let l = self.leader();
+        self.node(l).add_replica(id, &self.peers[&id]).unwrap();
+    }
+
+    /// Wait for every running replica to know the voters as `want`.
+    fn voters(&self, want: &[u64]) {
+        let t = Instant::now();
+        loop {
+            let got: Vec<Vec<u64>> = self
+                .nodes
+                .values()
+                .map(|(n, _)| n.members().voters.keys().copied().collect())
+                .collect();
+            if got.iter().all(|v| v == want) {
+                return;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "voters {got:?}, wanted {want:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn start(&mut self, id: u64) {
@@ -129,12 +166,22 @@ impl Cluster {
     }
 
     fn try_start(&mut self, id: u64) -> std::io::Result<(Node, Reader)> {
+        let join = self.joiners.contains(&id);
         let mut o = ReplOpts::new(
             id,
             self.peers[&id].clone(),
-            self.peers.clone(),
+            if join {
+                BTreeMap::new()
+            } else {
+                self.peers
+                    .iter()
+                    .filter(|(p, _)| !self.joiners.contains(p))
+                    .map(|(p, a)| (*p, a.clone()))
+                    .collect()
+            },
             self.dir.join(id.to_string()),
         );
+        o.join = join;
         o.heartbeat_ms = 50;
         o.election_ms = 250;
         o.keep_entries = self.keep_entries;
@@ -731,4 +778,121 @@ fn application_calls_and_streams() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// The cluster's replicas change while it runs: one is added (sent the
+/// state, then given a vote), a follower cannot do it, a lost replica is
+/// replaced under a new id, the leader is removed and the rest elect
+/// another, and what is left restarts from disk knowing who it is. Every
+/// step under writes, the replicas' states compared after each, and
+/// their checksums through the log throughout.
+#[test]
+fn membership_changes() {
+    let mut c = Cluster::new("members", 2000);
+    let mut n = 0u32;
+    let mut write = |c: &Cluster, via: u64| -> u64 {
+        n += 1;
+        let r = c
+            .node(via)
+            .propose(&[put(&format!("m{n}"), "n1", Some(0))])
+            .unwrap();
+        *r[0].as_ref().unwrap()
+    };
+    let l = c.leader();
+    for _ in 0..20 {
+        write(&c, l);
+    }
+
+    // A fourth replica, blank: caught up and voting when `add` returns.
+    c.add(4);
+    c.voters(&[1, 2, 3, 4]);
+    let last = write(&c, 4);
+    let state = c.converged(last);
+    assert_eq!(state.len(), 21);
+    assert!(c.node(4).members().learners.is_empty());
+    // Adding it again is nothing; a follower is not the one to ask.
+    c.node(c.leader()).add_replica(4, &c.peers[&4]).unwrap();
+    let f = c.follower();
+    assert!(matches!(
+        c.node(f).add_replica(9, "127.0.0.1:1"),
+        Err(MemberError::NotLeader(Some(_)))
+    ));
+    assert!(matches!(
+        c.node(f).remove_replica(4),
+        Err(MemberError::NotLeader(Some(_)))
+    ));
+
+    // A replica is lost for good. Its replacement comes under a new id,
+    // and then the lost one is removed.
+    let lost = c.follower();
+    c.stop(lost);
+    let l = c.leader();
+    write(&c, l);
+    c.add(5);
+    c.node(c.leader()).remove_replica(lost).unwrap();
+    let mut voters: Vec<u64> = vec![1, 2, 3, 4, 5];
+    voters.retain(|v| *v != lost);
+    c.voters(&voters);
+    let last = write(&c, 5);
+    c.converged(last);
+    c.checked();
+
+    // The leader is removed: it hands over, and is stopped.
+    let old = c.leader();
+    c.node(old).remove_replica(old).unwrap();
+    c.stop(old);
+    voters.retain(|v| *v != old);
+    let l = c.leader();
+    assert_ne!(l, old);
+    c.voters(&voters);
+    let last = write(&c, l);
+    c.converged(last);
+    assert_eq!(c.nodes.len(), 3);
+
+    // Removing a replica that is not there is nothing; the last voter
+    // cannot be removed (shown on a cluster of one below).
+    c.node(l).remove_replica(old).unwrap();
+
+    // The three that are left restart from disk and are the cluster.
+    let ids: Vec<u64> = c.nodes.keys().copied().collect();
+    for id in &ids {
+        c.stop(*id);
+    }
+    for id in &ids {
+        c.start(*id);
+    }
+    c.voters(&voters);
+    let l = c.leader();
+    let last = write(&c, l);
+    let state = c.converged(last);
+    assert_eq!(
+        state.len() as u32,
+        n + state.keys().filter(|k| k.2.starts_with("tick")).count() as u32
+    );
+    c.checked();
+}
+
+/// One replica is a cluster; two more make it one that survives the
+/// loss of the first.
+#[test]
+fn grows_from_one() {
+    let mut c = Cluster::sized("grow", 2000, 1);
+    let r = c.node(1).propose(&[put("a", "n1", Some(0))]).unwrap();
+    assert_eq!(r, vec![Ok(1)]);
+    assert!(matches!(
+        c.node(1).remove_replica(1),
+        Err(MemberError::Refused(_))
+    ));
+    c.add(2);
+    c.add(3);
+    c.voters(&[1, 2, 3]);
+    let r = c.node(3).propose(&[put("b", "n1", Some(0))]).unwrap();
+    c.converged(*r[0].as_ref().unwrap());
+    c.checked();
+    c.stop(1);
+    let l = c.leader();
+    let r = c.node(l).propose(&[put("c", "n1", Some(0))]).unwrap();
+    let state = c.converged(*r[0].as_ref().unwrap());
+    assert!(state.contains_key(&(KIND_POD, "default".into(), "a".into())));
+    assert!(state.contains_key(&(KIND_POD, "default".into(), "c".into())));
 }

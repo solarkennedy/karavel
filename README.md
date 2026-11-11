@@ -178,8 +178,9 @@ Replicas compare a checksum of their whole state through the log while
 running, and one that differs from the leader stops itself
 (`hack/repl/diverge-test.sh`). Lease calls on a replica that is not
 leading go to the leader, so nodes and the apiserver can sit beside any
-replica (`hack/repl/lease-test.sh`). Not yet: membership changes,
-anything measured on more than one machine;
+replica (`hack/repl/lease-test.sh`). Replicas are added, removed and
+replaced while it runs (`hack/repl/member-test.sh`). Not yet: TLS
+between replicas, anything measured on more than one machine;
 [`docs/TODO.md`](docs/TODO.md) is the work list towards a drop-in
 replacement.
 

@@ -81,6 +81,12 @@ pub struct GatewayArgs {
     /// negative control and for measuring the barrier.
     #[arg(long, default_value_t = false)]
     pub unsafe_local_reads: bool,
+    /// Join a cluster that exists instead of forming one from
+    /// --raft-peers (which is then not needed): start on an empty data
+    /// directory, then ask the leader to add this replica,
+    /// `POST /karavel/replicas {"id": <id>, "addr": "<raft-listen>"}`.
+    #[arg(long, default_value_t = false)]
+    pub raft_join: bool,
     /// How often the leader logs its state checksum for every replica
     /// to compare with its own, in milliseconds (0: never). A replica
     /// that differs stops and leaves DIVERGED in its data directory.
@@ -144,6 +150,7 @@ pub fn run(a: GatewayArgs) {
                 .collect(),
             keep_entries: a.raft_keep_entries,
             check_ms: a.raft_check_ms,
+            join: a.raft_join,
         }),
         ..a.store.opts(0)
     };

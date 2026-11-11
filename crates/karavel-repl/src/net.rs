@@ -304,7 +304,7 @@ impl RaftNetworkV2<TypeConfig> for Net {
         option: RPCOption,
     ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
         let prev = rpc.prev_log_id;
-        let last = rpc.entries.last().map(|e| e.log_id()).or_else(|| prev);
+        let last = rpc.entries.last().map(|e| e.log_id()).or(prev);
         match self.call(&Req::Append(rpc), option.hard_ttl()).await {
             Ok(Resp::Append(r)) => Ok(r.into_append_result(prev, last)),
             Ok(Resp::Failed(e)) => Err(unreachable(io::Error::other(e))),

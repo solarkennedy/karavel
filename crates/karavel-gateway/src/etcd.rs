@@ -377,11 +377,13 @@ impl Shim {
             // A point read is served from now; the apiserver pins no
             // revision on one.
             let l = loc_of(key);
-            rev = self.rev(kind_hint(key));
             if let Some(raw) = self.store.raw_get(l.k, &l.ns, &l.name) {
                 let v = wrap_value(l.k, &raw.bytes);
                 kvs.push(kv(key.to_string(), v, raw.rv, raw.rv));
             }
+            // After the read: the header's revision is never behind the
+            // value it comes with.
+            rev = self.rev(kind_hint(key));
         } else {
             let s = scope_of(key, end);
             // Leases live in their own soft version space with no

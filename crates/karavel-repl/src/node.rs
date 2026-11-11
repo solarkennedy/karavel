@@ -12,7 +12,7 @@ use crate::types::{Applied, Batch, Check, Cmd, Raft, TypeConfig};
 use karavel_core::state::{ApplyError, Machine, MachineOpts, Op, Reader};
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::errors::{ClientWriteError, RaftError};
-use openraft::{BasicNode, Config, SnapshotPolicy};
+use openraft::{BasicNode, ChangeMembers, Config, SnapshotPolicy};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::PathBuf;
@@ -47,6 +47,10 @@ pub struct ReplOpts {
     pub propose_timeout: Duration,
     /// How long a linearizable read waits for a leader with a quorum.
     pub read_timeout: Duration,
+    /// Join a cluster that exists instead of forming one: start with no
+    /// membership and wait for the leader to add this node
+    /// ([`Node::add_replica`], called there). `peers` may then be empty.
+    pub join: bool,
     /// How often the leader puts its state checksum in the log for the
     /// others to compare (only when the state changed since the last).
     /// `None`: never.
@@ -73,6 +77,7 @@ impl ReplOpts {
             propose_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(5),
             check_every: Some(Duration::from_secs(5)),
+            join: false,
         }
     }
 }
@@ -122,6 +127,65 @@ impl std::fmt::Display for ReadError {
 
 type ReadWaiter = oneshot::Sender<Result<(), ReadError>>;
 
+/// Where each replica is reached: by the cluster's own membership once
+/// this node has one (it changes: `Node::add_replica`), and until then by
+/// the list the node was started with.
+#[derive(Clone)]
+struct Peers {
+    raft: Raft,
+    seed: Arc<BTreeMap<u64, String>>,
+}
+
+impl Peers {
+    fn addr(&self, id: u64) -> Option<String> {
+        let m = self
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .clone();
+        m.membership()
+            .get_node(&id)
+            .map(|n| n.addr.clone())
+            .or_else(|| self.seed.get(&id).cloned())
+    }
+}
+
+/// The replicas of the cluster as this one knows them: those that vote,
+/// and those being brought up to date before they do.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Members {
+    pub voters: BTreeMap<u64, String>,
+    pub learners: BTreeMap<u64, String>,
+}
+
+#[derive(Debug)]
+pub enum MemberError {
+    /// Membership is changed through the leader; this is who it is, if
+    /// this replica knows.
+    NotLeader(Option<u64>),
+    Refused(String),
+}
+
+impl std::fmt::Display for MemberError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MemberError::NotLeader(Some(l)) => write!(f, "not the leader; replica {l} is"),
+            MemberError::NotLeader(None) => write!(f, "not the leader, and no leader is known"),
+            MemberError::Refused(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+fn member_err(e: RaftError<TypeConfig, ClientWriteError<TypeConfig>>) -> MemberError {
+    match e {
+        RaftError::APIError(ClientWriteError::ForwardToLeader(f)) => {
+            MemberError::NotLeader(f.leader_id)
+        }
+        e => MemberError::Refused(e.to_string()),
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Status {
     pub id: u64,
@@ -148,7 +212,7 @@ pub struct Node {
     raft: Raft,
     rt: tokio::runtime::Runtime,
     applied: watch::Receiver<u64>,
-    peers: BTreeMap<u64, String>,
+    peers: Peers,
     forwarders: tokio::sync::Mutex<HashMap<u64, Net>>,
     propose_timeout: Duration,
     read_timeout: Duration,
@@ -236,9 +300,14 @@ impl Node {
                 serve(listener, id, raft, sm, app).await
             });
         }
+        let peers = Peers {
+            raft: raft.clone(),
+            seed: Arc::new(opts.peers.clone()),
+        };
         // Form the cluster. Every node offers the same membership; Raft
-        // accepts it once and refuses it afterwards.
-        {
+        // accepts it once and refuses it afterwards. A node that joins
+        // offers none: the leader of the cluster it joins tells it.
+        if !opts.join {
             let raft = raft.clone();
             let members: BTreeMap<u64, BasicNode> = opts
                 .peers
@@ -318,7 +387,7 @@ impl Node {
             let round = ReadRound {
                 id,
                 raft: raft.clone(),
-                peers: opts.peers.clone(),
+                peers: peers.clone(),
                 applied_log: sm.applied_log(),
                 timeout: opts.read_timeout,
                 net: HashMap::new(),
@@ -350,7 +419,7 @@ impl Node {
                 read_rounds,
                 reads,
                 applied,
-                peers: opts.peers,
+                peers,
                 forwarders: Default::default(),
                 propose_timeout: opts.propose_timeout,
                 log_stats: log.stats.clone(),
@@ -398,6 +467,88 @@ impl Node {
         }
     }
 
+    /// The cluster's replicas, as this one knows them.
+    pub fn members(&self) -> Members {
+        let m = self
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .clone();
+        let m = m.membership();
+        let voters: std::collections::BTreeSet<u64> = m.voter_ids().collect();
+        let mut out = Members::default();
+        for (id, node) in m.nodes() {
+            if voters.contains(id) {
+                out.voters.insert(*id, node.addr.clone());
+            } else {
+                out.learners.insert(*id, node.addr.clone());
+            }
+        }
+        out
+    }
+
+    /// Add a replica to the cluster, on the leader: `id` is a number no
+    /// replica of this cluster has had, `addr` is where it listens, and
+    /// it was started to join ([`ReplOpts::join`]) on an empty
+    /// directory. It is first sent the state (a snapshot, then the log)
+    /// without a vote, and made a voter once it has caught up, so the
+    /// cluster never depends on a replica that holds nothing. Returns
+    /// when it votes. Blocking.
+    ///
+    /// A replica is never added under the id of one that was lost: what
+    /// that one promised (its vote, the entries it acknowledged) went
+    /// with its disk, and a blank node answering to its name could
+    /// promise the opposite. Add the replacement under a new id, then
+    /// remove the old one.
+    pub fn add_replica(&self, id: u64, addr: &str) -> Result<(), MemberError> {
+        let now = self.members();
+        if now.voters.contains_key(&id) {
+            return Ok(());
+        }
+        self.rt.block_on(async {
+            if !now.learners.contains_key(&id) {
+                self.raft
+                    .add_learner(id, BasicNode::new(addr), true)
+                    .await
+                    .map_err(member_err)?;
+            }
+            self.raft
+                .change_membership(ChangeMembers::AddVoterIds([id].into()), false)
+                .await
+                .map_err(member_err)?;
+            Ok(())
+        })
+    }
+
+    /// Remove a replica from the cluster, on the leader; the leader
+    /// itself included, which then hands over (the others elect one of
+    /// themselves). The removed replica's process is the caller's to
+    /// stop: nothing more is sent to it, and it may never learn it was
+    /// removed. Refused if it would leave no voter. Blocking.
+    pub fn remove_replica(&self, id: u64) -> Result<(), MemberError> {
+        let now = self.members();
+        let change = if now.voters.contains_key(&id) {
+            if now.voters.len() == 1 {
+                return Err(MemberError::Refused(format!(
+                    "replica {id} is the only voter"
+                )));
+            }
+            ChangeMembers::RemoveVoters([id].into())
+        } else if now.learners.contains_key(&id) {
+            ChangeMembers::RemoveNodes([id].into())
+        } else {
+            return Ok(());
+        };
+        self.rt.block_on(async {
+            self.raft
+                .change_membership(change, false)
+                .await
+                .map_err(member_err)?;
+            Ok(())
+        })
+    }
+
     /// The replica this one believes leads, itself included.
     pub fn leader(&self) -> Option<u64> {
         self.raft.metrics().borrow_watched().current_leader
@@ -422,9 +573,9 @@ impl Node {
         }
         let addr = self
             .peers
-            .get(&target)
+            .addr(target)
             .ok_or_else(|| io::Error::other(format!("no replica {target}")))?;
-        Ok(Net::new(self.id, target, addr.clone()))
+        Ok(Net::new(self.id, target, addr))
     }
 
     /// Call replica `target`'s application handler: bytes in, bytes out.
@@ -474,10 +625,10 @@ impl Node {
     /// hangs up, which the handler's sender sees as closed.
     pub fn app_stream(&self, target: u64, req: Vec<u8>, ttl: Duration) -> mpsc::Receiver<Vec<u8>> {
         let (tx, rx) = mpsc::channel(1024);
-        let Some(addr) = self.peers.get(&target) else {
+        let Some(addr) = self.peers.addr(target) else {
             return rx;
         };
-        let net = Net::new(self.id, target, addr.clone());
+        let net = Net::new(self.id, target, addr);
         self.rt.spawn(async move {
             let Ok(Ok(mut s)) = tokio::time::timeout(ttl, net.app_stream(req)).await else {
                 return;
@@ -589,7 +740,7 @@ impl Node {
         batch: &Batch,
         deadline: Instant,
     ) -> Result<Applied, ForwardError> {
-        let Some(addr) = self.peers.get(&leader) else {
+        let Some(addr) = self.peers.addr(leader) else {
             return Err(ForwardError::NotLeader(None));
         };
         let ttl = deadline
@@ -677,7 +828,7 @@ impl Node {
 struct ReadRound {
     id: u64,
     raft: Raft,
-    peers: BTreeMap<u64, String>,
+    peers: Peers,
     applied_log: watch::Receiver<u64>,
     timeout: Duration,
     /// Connections for read-index calls, apart from the ones batches are
@@ -696,7 +847,7 @@ impl ReadRound {
                 Err(ForwardError::Unknown(e)) => return Err(ReadError::Fatal(e)),
             };
             if let Some(leader) = leader.filter(|l| *l != self.id) {
-                if let Some(addr) = self.peers.get(&leader) {
+                if let Some(addr) = self.peers.addr(leader) {
                     let ttl = deadline
                         .saturating_duration_since(Instant::now())
                         .clamp(Duration::from_millis(50), Duration::from_secs(1));

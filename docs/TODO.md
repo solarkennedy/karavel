@@ -20,9 +20,10 @@ fixes behaviour gets a check that fails first.
       leaders, and a returning replica no longer deposes the leader.
       Left: one unbatched round trip per call (Phase 2b's gateway
       tier); Leases are outside the linearizability checker.
-- [ ] 1.3 **Membership changes.** Add, remove and replace a replica at
-      run time (openraft has it; a door has to expose it). Test: grow
-      1 → 3, replace a dead replica, under the kill-test writer.
+- [x] 1.3 **Membership changes.** Done 2026-11-11 (`phase2/replication`,
+      "Changing the replicas"; `hack/repl/member-test.sh`). Left:
+      nothing replaces a dead replica by itself; a removed replica is
+      not told.
 - [ ] 1.4 **Transport security.** mTLS between replicas; a peer without
       a certificate from the cluster CA is refused.
 - [ ] 1.5 **Single node = cluster of one.** One on-disk format; the

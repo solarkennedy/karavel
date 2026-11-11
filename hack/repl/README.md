@@ -45,6 +45,13 @@ throughout. `--raft-check-ms` sets how often checksums are compared
 call made through followers and read back through the others, watches
 relayed from the leader, the leader killed and then paused.
 
+`hack/repl/cluster.sh add <run-dir> <i>` starts a blank replica and has
+the leader add it; `remove <run-dir> <i>` has the leader remove one
+(itself too) and stops it; `SIZE=1 hack/repl/cluster.sh start` forms a
+cluster of one to grow from. `hack/repl/member-test.sh` grows one
+replica to three, replaces a dead one and removes the leader, under
+writes, and checks nothing acknowledged is missing.
+
 The full control plane on a replicated store: `REPLICAS=3
 hack/north/control-plane.sh start <run-dir> [kwok-procs]` (also
 `hack/north/smoke.sh`, `hack/sdk/bench.sh`). The gateway with the north
@@ -54,6 +61,9 @@ north door and the nodes beside a follower.
 
 On real machines each replica is `karavel-bench gateway --data-dir <dir>
 --raft-id <i> --raft-listen <addr> --raft-peers 1=<addr>,2=<addr>,3=<addr>`
-with the same peer list everywhere. Nodes and the apiserver can go to any replica; beside the leader
+with the same peer list everywhere. A replica added later is started
+with `--raft-join` in place of the peer list, then `curl -X POST
+<leader>/karavel/replicas -d '{"id":4,"addr":"<its raft-listen>"}'`;
+`curl -X DELETE <leader>/karavel/replicas/3` removes one. Nodes and the apiserver can go to any replica; beside the leader
 (`--raft-campaign` on the replica that has them) their Lease calls are
 local instead of a round trip.
