@@ -695,8 +695,6 @@ pub struct Store {
     leases: Leases,
     uid: AtomicU64,
     uid_prefix: String,
-    /// Objects per kind, maintained by the proposers from apply results.
-    counts: Vec<AtomicU64>,
     /// Nodes and pods created here and not yet Ready / Running, for the
     /// latency samples.
     pending_ready: Mutex<HashMap<String, Instant>>,
@@ -832,7 +830,6 @@ impl Store {
             first_index: epoch_ms,
         };
         let stats = Arc::new(Stats::default());
-        let mut counts: Vec<AtomicU64> = KINDS.iter().map(|_| AtomicU64::new(0)).collect();
         let mut log_handle = None;
         // Leases recovered from the log, with fresh soft-space versions.
         let mut lease_objs: HashMap<String, Arc<Obj>> = HashMap::new();
@@ -859,9 +856,6 @@ impl Store {
                 );
                 let lease_kind = &KINDS[LEASE];
                 r.scan_entries(|ik, e| {
-                    if let Some(k) = kind_index(ik.kind) {
-                        *counts[k].get_mut() += 1;
-                    }
                     if ik.kind == kind_code(LEASE) {
                         if let Some(b) = r.copy(&e) {
                             match proto::decode_object(lease_kind.api_version, lease_kind.kind, &b)
@@ -950,7 +944,6 @@ impl Store {
             },
             uid: AtomicU64::new(1),
             uid_prefix: format!("{:08x}-{:04x}", rand as u32, (rand >> 32) as u16),
-            counts,
             pending_ready: Mutex::new(HashMap::new()),
             decoded: Mutex::new(HashMap::new()),
             stats,
@@ -994,7 +987,7 @@ impl Store {
                 .map(|s| s.lock().unwrap().len())
                 .sum();
         }
-        self.counts[k].load(Relaxed) as usize
+        self.reader.stats.live.get(kind_code(k)) as usize
     }
 
     fn key(k: usize, ns: &str, name: &str) -> Key {
@@ -1235,7 +1228,6 @@ impl Store {
     }
 
     fn finish_create(&self, k: usize, key: &Key, v: Value, rv: u64, bytes: Bytes) -> Arc<Obj> {
-        self.counts[k].fetch_add(1, Relaxed);
         let obj = Self::encode_obj(k, v, rv, None, Some(bytes));
         self.on_write(k, &Self::skey(k, &key.ns, &key.name), &obj, true);
         obj
@@ -1322,7 +1314,6 @@ impl Store {
         };
         match self.submit(op).await {
             Ok(rv) => {
-                self.counts[k].fetch_add(1, Relaxed);
                 let obj = Obj::new_proto(k, rv, meta, bytes, None);
                 self.on_write(k, &Self::skey(k, &key.ns, &key.name), &obj, true);
                 Ok(obj)
@@ -1661,7 +1652,6 @@ impl Store {
                     .await
                 {
                     Ok(rv) => {
-                        self.counts[k].fetch_sub(1, Relaxed);
                         self.pending_ready.lock().unwrap().remove(&skey);
                         return Ok(Self::encode_obj(k, next, rv, None, None));
                     }
@@ -1923,7 +1913,6 @@ impl Store {
             };
             match self.submit(op).await {
                 Ok(rv) => {
-                    self.counts[k].fetch_sub(1, Relaxed);
                     self.pending_ready
                         .lock()
                         .unwrap()
@@ -2993,22 +2982,12 @@ impl Store {
         if k == LEASE {
             return self.raw_put_lease(ns, name, &bytes, expected).await;
         }
-        let key = Self::key(k, ns, name);
-        let existed = match expected {
-            Some(e) => e != 0,
-            None => self.reader.rv(&key).is_some(),
-        };
-        let rv = self
-            .submit(Op::Put {
-                key,
-                expected_rv: expected,
-                bytes,
-            })
-            .await?;
-        if !existed {
-            self.counts[k].fetch_add(1, Relaxed);
-        }
-        Ok(rv)
+        self.submit(Op::Put {
+            key: Self::key(k, ns, name),
+            expected_rv: expected,
+            bytes,
+        })
+        .await
     }
 
     fn lease_apply_err(&self, ns: &str, name: &str, e: ApiError) -> ApplyError {
@@ -3073,7 +3052,6 @@ impl Store {
                 expected_rv: expected,
             })
             .await?;
-        self.counts[k].fetch_sub(1, Relaxed);
         self.pending_ready
             .lock()
             .unwrap()
@@ -3088,7 +3066,7 @@ impl Store {
     pub(crate) fn raw_batch(&self, ops: Vec<RawOp>) -> Vec<Result<u64, ApplyError>> {
         let mut waits = Vec::with_capacity(ops.len());
         for op in ops {
-            let (k, skey, created, deleted, op) = match op {
+            let (skey, op) = match op {
                 RawOp::Put {
                     k,
                     ns,
@@ -3096,17 +3074,12 @@ impl Store {
                     bytes,
                     expected,
                 } => {
-                    let key = Self::key(k, &ns, &name);
-                    let existed = match expected {
-                        Some(e) => e != 0,
-                        None => self.reader.rv(&key).is_some(),
-                    };
                     let op = Op::Put {
-                        key,
+                        key: Self::key(k, &ns, &name),
                         expected_rv: expected,
                         bytes,
                     };
-                    (k, None, !existed, false, op)
+                    (None, op)
                 }
                 RawOp::Delete {
                     k,
@@ -3118,29 +3091,21 @@ impl Store {
                         key: Self::key(k, &ns, &name),
                         expected_rv: expected,
                     };
-                    (k, Some(Self::skey(k, &ns, &name)), false, true, op)
+                    (Some(Self::skey(k, &ns, &name)), op)
                 }
             };
             let (reply, rx) = oneshot::channel();
             let sent = self.queue().send(Pending { op, reply }).is_ok();
-            waits.push((k, skey, created, deleted, sent.then_some(rx)));
+            waits.push((skey, sent.then_some(rx)));
         }
         waits
             .into_iter()
-            .map(|(k, skey, created, deleted, rx)| {
+            .map(|(skey, rx)| {
                 let r = rx
                     .and_then(|rx| rx.blocking_recv().ok())
                     .unwrap_or(Err(ApplyError::Decode("applier stopped")));
-                if r.is_ok() {
-                    if created {
-                        self.counts[k].fetch_add(1, Relaxed);
-                    }
-                    if deleted {
-                        self.counts[k].fetch_sub(1, Relaxed);
-                        if let Some(skey) = skey {
-                            self.pending_ready.lock().unwrap().remove(&skey);
-                        }
-                    }
+                if let (Ok(_), Some(skey)) = (&r, skey) {
+                    self.pending_ready.lock().unwrap().remove(&skey);
                 }
                 r
             })

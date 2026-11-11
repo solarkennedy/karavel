@@ -103,6 +103,37 @@ pub struct MachineStats {
     pub index_secondary_ns: AtomicU64,
     pub ring_ns: AtomicU64,
     pub lookup_ns: AtomicU64,
+    /// Live objects per kind code, kept by the applier: the same on every
+    /// replica, and right after a recovery or a restore.
+    pub live: KindCounts,
+}
+
+pub struct KindCounts([AtomicU64; 256]);
+
+impl Default for KindCounts {
+    fn default() -> Self {
+        KindCounts(std::array::from_fn(|_| AtomicU64::new(0)))
+    }
+}
+
+impl KindCounts {
+    #[inline]
+    pub fn get(&self, kind: u8) -> u64 {
+        self.0[kind as usize].load(Relaxed)
+    }
+    #[inline]
+    fn add(&self, kind: u8) {
+        self.0[kind as usize].fetch_add(1, Relaxed);
+    }
+    #[inline]
+    fn sub(&self, kind: u8) {
+        self.0[kind as usize].fetch_sub(1, Relaxed);
+    }
+    fn clear(&self) {
+        for c in &self.0 {
+            c.store(0, Relaxed);
+        }
+    }
 }
 
 pub struct MachineOpts {
@@ -156,8 +187,6 @@ pub struct Reader {
     pub ring: Arc<Ring>,
     pub interner: Arc<Interner>,
     pub stats: Arc<MachineStats>,
-    /// Ring position 0 holds the record with this log index.
-    pub first_index: u64,
 }
 
 /// Everything one batch needs, borrowed disjointly from the machine.
@@ -195,6 +224,7 @@ impl Machine {
         } else {
             Ring::new(opts.ring_capacity)
         });
+        ring.reset(opts.first_index.max(1));
         let interner = Arc::new(Interner::default());
         let stats = Arc::new(MachineStats::default());
         let reader = Reader {
@@ -206,7 +236,6 @@ impl Machine {
             ring: ring.clone(),
             interner: interner.clone(),
             stats: stats.clone(),
-            first_index: opts.first_index.max(1),
         };
         (
             Machine {
@@ -348,7 +377,40 @@ impl Machine {
             b.free_ids.push(id);
             return Err(ApplyError::CapacityExceeded);
         }
+        b.stats.live.add(key.kind);
         Ok(())
+    }
+
+    /// Empty the machine and move it to log index `index`, as if it had
+    /// been created there: every object is removed (its slot retired
+    /// through the epoch, so readers holding an older snapshot finish
+    /// undisturbed), the ring is reset so every watch cursor gets `Gone`,
+    /// and the next operation will be `index + 1`. The caller then
+    /// `load`s the object set as of `index` and calls `publish_loaded`.
+    /// This is how a replica installs a snapshot, on a fresh machine or a
+    /// running one, without readers ever seeing a mapping go away.
+    pub fn reset_to(&mut self, index: u64) {
+        let mut all = Vec::with_capacity(self.index.len() as usize);
+        self.index
+            .table
+            .for_each(&self.arena.shared, self.index.primary_root(), |ik, e| {
+                all.push((ik, e))
+            });
+        {
+            let mut cow = Cow {
+                arena: &mut self.arena,
+                batch: self.batch,
+                retired: &mut self.retiring,
+            };
+            for (ik, e) in all {
+                self.index.remove(&mut cow, ik, e.id);
+                cow.free(e.offset);
+                self.free_ids.push(e.id);
+            }
+        }
+        self.stats.live.clear();
+        self.next_index = index + 1;
+        self.ring.reset(index + 1);
     }
 
     /// Publish everything `load` inserted, at the index the machine was
@@ -420,6 +482,9 @@ impl Batch<'_> {
             return Err(ApplyError::CapacityExceeded);
         }
         *self.next_index += 1;
+        if cur.is_none() {
+            self.stats.live.add(key.kind);
+        }
         let t5 = Instant::now();
         self.ring.append(Record {
             index: rv,
@@ -458,6 +523,7 @@ impl Batch<'_> {
         *self.next_index += 1;
         self.index.remove(&mut self.cow, ik, cur.id);
         self.free_ids.push(cur.id);
+        self.stats.live.sub(key.kind);
         self.ring.append(Record {
             index: rv,
             offset: cur.offset,
@@ -582,16 +648,12 @@ impl Reader {
         limit: usize,
         out: &mut Vec<Record>,
     ) -> Result<u64, u64> {
-        // Below the first index this instance holds (a restart recovered
-        // from a snapshot there) the history is gone: the caller relists.
-        if after + 1 < self.first_index {
-            return Err(self.first_index);
-        }
-        let from = after + 1 - self.first_index;
-        match self.ring.read(from, limit, out) {
-            Ok(_) => Ok(after.max(out.last().map(|r| r.index).unwrap_or(after))),
-            Err(g) => Err(g.oldest + self.first_index),
-        }
+        self.ring.read_after(after, limit, out)
+    }
+
+    /// Ring position 0 holds the record with this log index.
+    pub fn first_index(&self) -> u64 {
+        self.ring.first_index()
     }
 
     /// Run `f` on the object's bytes and version, under an epoch pin so the
@@ -825,5 +887,53 @@ mod tests {
         );
         assert_eq!(r.rv(&key("a")), Some(51));
         drop(g);
+    }
+
+    /// A machine reset to an index and loaded with another object set:
+    /// what installing a snapshot does. Old cursors are gone, counts and
+    /// versions are the snapshot's, and the next write follows it.
+    #[test]
+    fn reset_and_load() {
+        let (mut m, r) = Machine::new(MachineOpts {
+            arena: ArenaOpts {
+                chunk_size: 1 << 22,
+                max_chunks: 8,
+                hugepages: false,
+                shared: false,
+            },
+            ring_capacity: 16,
+            capacity: 1000,
+            first_index: 1,
+        });
+        let put = |n: &str| Op::Put {
+            key: key(n),
+            expected_rv: None,
+            bytes: pod(n, "n1", "web"),
+        };
+        m.apply(&[put("a"), put("b"), put("c")]);
+        assert_eq!(r.stats.live.get(KIND_POD), 3);
+        let mut out = Vec::new();
+        assert_eq!(r.records_after(0, 10, &mut out), Ok(3));
+
+        m.reset_to(100);
+        m.load(&key("x"), 40, &pod("x", "n2", "db")).unwrap();
+        m.load(&key("b"), 97, &pod("b", "n2", "db")).unwrap();
+        m.publish_loaded();
+        assert_eq!(r.index(), 100);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r.stats.live.get(KIND_POD), 2);
+        assert_eq!(r.rv(&key("a")), None);
+        assert_eq!(r.rv(&key("b")), Some(97));
+        assert_eq!(r.pods_on_node("n1"), Vec::<u32>::new());
+        assert_eq!(r.pods_on_node("n2").len(), 2);
+        assert_eq!(r.count_label("app=web"), 0);
+        // A cursor from before the reset is behind the ring.
+        out.clear();
+        assert_eq!(r.records_after(3, 10, &mut out), Err(101));
+        assert_eq!(r.records_after(100, 10, &mut out), Ok(100));
+        let res = m.apply(&[put("y")]);
+        assert_eq!(res, vec![Ok(101)]);
+        assert_eq!(r.records_after(100, 10, &mut out), Ok(101));
+        assert_eq!(out.len(), 1);
     }
 }

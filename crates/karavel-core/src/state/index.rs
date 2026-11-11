@@ -157,6 +157,11 @@ impl Writer {
         self.len
     }
 
+    /// Root of the working (unpublished) primary table.
+    pub fn primary_root(&self) -> u64 {
+        self.primary
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }

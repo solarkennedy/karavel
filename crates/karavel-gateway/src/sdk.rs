@@ -265,7 +265,7 @@ fn serve(mut conn: UnixStream, store: &Arc<Store>) -> std::io::Result<()> {
         reader.arena.chunk_size() as u64,
         reader.ring.map_len() as u64,
         reader.ring.capacity(),
-        reader.first_index,
+        reader.first_index(),
         staging.file.len() as u64,
         HEADER as u64,
         LARGE_BIT,

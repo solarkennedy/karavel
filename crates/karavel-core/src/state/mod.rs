@@ -21,4 +21,6 @@ pub use log::{
 pub use machine::{
     ApplyError, Machine, MachineOpts, Op, Reader, KIND_NODE, KIND_OPAQUE, KIND_OTHER, KIND_POD,
 };
-pub use ring::{Record, Ring, OP_DELETE, OP_PUT, RING_HEADER, RING_HEAD_AT, RING_MAGIC};
+pub use ring::{
+    Record, Ring, OP_DELETE, OP_PUT, RING_FIRST_AT, RING_HEADER, RING_HEAD_AT, RING_MAGIC,
+};

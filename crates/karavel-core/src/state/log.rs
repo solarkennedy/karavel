@@ -33,7 +33,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Instant;
 
-type Db = DBWithThreadMode<MultiThreaded>;
+/// The database type the log, the snapshots and the replicated log
+/// (`karavel-repl`) live in.
+pub type Db = DBWithThreadMode<MultiThreaded>;
 
 const CF_LOG: &str = "log";
 const CF_META: &str = "meta";
@@ -99,7 +101,7 @@ pub struct Log {
     pub stats: Arc<LogStats>,
 }
 
-fn db_err(e: rocksdb::Error) -> io::Error {
+pub fn db_err(e: rocksdb::Error) -> io::Error {
     io::Error::other(e.to_string())
 }
 
@@ -111,7 +113,8 @@ fn snap_cf(index: u64) -> String {
     format!("{SNAP_PREFIX}{index:020}")
 }
 
-fn db_options() -> Options {
+/// Options for the database and each of its column families.
+pub fn db_options() -> Options {
     let mut o = Options::default();
     o.create_if_missing(true);
     o.create_missing_column_families(true);
@@ -149,11 +152,7 @@ impl Log {
     pub fn append(&mut self, start: u64, ops: &[Op]) -> io::Result<()> {
         self.buf.clear();
         self.buf.extend_from_slice(&start.to_le_bytes());
-        self.buf
-            .extend_from_slice(&(ops.len() as u32).to_le_bytes());
-        for op in ops {
-            encode_op(&mut self.buf, op);
-        }
+        encode_ops(&mut self.buf, ops);
         let cf = self.db.cf_handle(CF_LOG).expect("log cf");
         let t = Instant::now();
         self.db
@@ -178,6 +177,25 @@ impl Log {
             db: self.db.clone(),
         }
     }
+}
+
+/// A batch as bytes: what a log frame holds after its start index, and
+/// what a replicated log entry carries.
+pub fn encode_ops(buf: &mut Vec<u8>, ops: &[Op]) {
+    buf.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+    for op in ops {
+        encode_op(buf, op);
+    }
+}
+
+/// The inverse of [`encode_ops`].
+pub fn decode_ops(payload: &[u8]) -> io::Result<Vec<Op>> {
+    let mut c = Cursor(payload);
+    let ops = decode_ops_at(&mut c)?;
+    if !c.0.is_empty() {
+        return Err(bad("batch has trailing bytes"));
+    }
+    Ok(ops)
 }
 
 fn encode_op(buf: &mut Vec<u8>, op: &Op) {
@@ -246,8 +264,16 @@ fn frame_start(payload: &[u8]) -> io::Result<u64> {
 fn decode_frame(payload: &[u8]) -> io::Result<(u64, Vec<Op>)> {
     let mut c = Cursor(payload);
     let start = c.u64()?;
+    let ops = decode_ops_at(&mut c)?;
+    if !c.0.is_empty() {
+        return Err(bad("frame has trailing bytes"));
+    }
+    Ok((start, ops))
+}
+
+fn decode_ops_at(c: &mut Cursor<'_>) -> io::Result<Vec<Op>> {
     let n = c.u32()? as usize;
-    let mut ops = Vec::with_capacity(n);
+    let mut ops = Vec::with_capacity(n.min(1 << 16));
     for _ in 0..n {
         let tag = c.u8()?;
         let kind = c.u8()?;
@@ -274,10 +300,7 @@ fn decode_frame(payload: &[u8]) -> io::Result<(u64, Vec<Op>)> {
             _ => return Err(bad("op tag")),
         });
     }
-    if !c.0.is_empty() {
-        return Err(bad("frame has trailing bytes"));
-    }
-    Ok((start, ops))
+    Ok(ops)
 }
 
 fn seq_of(key: &[u8]) -> io::Result<u64> {
@@ -313,46 +336,9 @@ pub fn snapshot(h: &LogHandle, reader: &Reader) -> io::Result<SnapshotReport> {
         db.drop_cf(&name).map_err(db_err)?;
     }
     db.create_cf(&name, &db_options()).map_err(db_err)?;
-    let cf = db.cf_handle(&name).expect("snapshot cf");
-    let unsynced = WriteOptions::default();
-    let mut batch = WriteBatch::default();
-    let mut batch_bytes = 0usize;
-    let mut count = 0u64;
-    let mut bytes = 0u64;
-    let mut key = Vec::with_capacity(256);
-    let mut val = Vec::with_capacity(1 << 14);
-    let mut err: Option<io::Error> = None;
-    reader.scan_at(snap, |ik, b, rv| {
-        if err.is_some() {
-            return;
-        }
-        let ns = reader.interner.resolve(ik.ns).unwrap_or_default();
-        let nm = reader.interner.resolve(ik.name).unwrap_or_default();
-        key.clear();
-        key.push(ik.kind);
-        key.extend_from_slice(&(ns.len() as u16).to_le_bytes());
-        key.extend_from_slice(ns.as_bytes());
-        key.extend_from_slice(nm.as_bytes());
-        val.clear();
-        val.extend_from_slice(&rv.to_le_bytes());
-        val.extend_from_slice(b);
-        batch.put_cf(&cf, &key, &val);
-        batch_bytes += key.len() + val.len();
-        count += 1;
-        bytes += b.len() as u64;
-        if batch_bytes >= 8 << 20 {
-            let full = std::mem::take(&mut batch);
-            batch_bytes = 0;
-            if let Err(e) = db.write_opt(full, &unsynced) {
-                err = Some(db_err(e));
-            }
-        }
-    });
+    let (count, bytes) = write_object_set(db, &name, reader, snap)?;
     drop(g);
-    if let Some(e) = err {
-        return Err(e);
-    }
-    db.write_opt(batch, &unsynced).map_err(db_err)?;
+    let unsynced = WriteOptions::default();
     // Making it current is the one synced write; the WAL sync covers
     // everything written before it.
     let meta = db.cf_handle(CF_META).expect("meta cf");
@@ -397,6 +383,74 @@ pub fn snapshot(h: &LogHandle, reader: &Reader) -> io::Result<SnapshotReport> {
         frames_removed: removed,
         elapsed: t0.elapsed(),
     })
+}
+
+/// Write the live object set of `snap` into the (existing, empty) column
+/// family `cf_name`, unsynced: key `kind, ns_len, ns, name`, value
+/// `rv, bytes`. The caller holds an epoch pin taken before it loaded
+/// `snap`. Returns (objects, object bytes).
+pub fn write_object_set(
+    db: &Db,
+    cf_name: &str,
+    reader: &Reader,
+    snap: super::index::Snap,
+) -> io::Result<(u64, u64)> {
+    let cf = db.cf_handle(cf_name).ok_or_else(|| bad("no such family"))?;
+    let unsynced = WriteOptions::default();
+    let mut batch = WriteBatch::default();
+    let mut batch_bytes = 0usize;
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    let mut key = Vec::with_capacity(256);
+    let mut val = Vec::with_capacity(1 << 14);
+    let mut err: Option<io::Error> = None;
+    reader.scan_at(snap, |ik, b, rv| {
+        if err.is_some() {
+            return;
+        }
+        let ns = reader.interner.resolve(ik.ns).unwrap_or_default();
+        let nm = reader.interner.resolve(ik.name).unwrap_or_default();
+        key.clear();
+        key.push(ik.kind);
+        key.extend_from_slice(&(ns.len() as u16).to_le_bytes());
+        key.extend_from_slice(ns.as_bytes());
+        key.extend_from_slice(nm.as_bytes());
+        val.clear();
+        val.extend_from_slice(&rv.to_le_bytes());
+        val.extend_from_slice(b);
+        batch.put_cf(&cf, &key, &val);
+        batch_bytes += key.len() + val.len();
+        count += 1;
+        bytes += b.len() as u64;
+        if batch_bytes >= 8 << 20 {
+            let full = std::mem::take(&mut batch);
+            batch_bytes = 0;
+            if let Err(e) = db.write_opt(full, &unsynced) {
+                err = Some(db_err(e));
+            }
+        }
+    });
+    if let Some(e) = err {
+        return Err(e);
+    }
+    db.write_opt(batch, &unsynced).map_err(db_err)?;
+    Ok((count, bytes))
+}
+
+/// Load one object of an object set (a key and value as
+/// [`write_object_set`] wrote them) into a machine at its version.
+pub fn load_object(m: &mut Machine, k: &[u8], v: &[u8]) -> io::Result<()> {
+    let mut c = Cursor(k);
+    let kind = c.u8()?;
+    let ns_len = c.u16()? as usize;
+    let ns = c.str(ns_len)?;
+    let name: Arc<str> = std::str::from_utf8(c.0)
+        .map(Arc::from)
+        .map_err(|_| bad("utf8"))?;
+    let mut vc = Cursor(v);
+    let rv = vc.u64()?;
+    m.load(&Key { kind, ns, name }, rv, vc.0)
+        .map_err(|e| bad(format!("snapshot load: {e:?}")))
 }
 
 fn snapshot_families(db: &Db) -> Vec<u64> {
@@ -459,17 +513,7 @@ pub fn recover(
             let mut loaded = 0u64;
             for item in db.iterator_cf(&cf, IteratorMode::Start) {
                 let (k, v) = item.map_err(db_err)?;
-                let mut c = Cursor(&k);
-                let kind = c.u8()?;
-                let ns_len = c.u16()? as usize;
-                let ns = c.str(ns_len)?;
-                let name: Arc<str> = std::str::from_utf8(c.0)
-                    .map(Arc::from)
-                    .map_err(|_| bad("utf8"))?;
-                let mut vc = Cursor(&v);
-                let rv = vc.u64()?;
-                m.load(&Key { kind, ns, name }, rv, vc.0)
-                    .map_err(|e| bad(format!("snapshot load: {e:?}")))?;
+                load_object(&mut m, &k, &v)?;
                 loaded += 1;
             }
             m.publish_loaded();

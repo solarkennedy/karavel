@@ -126,8 +126,6 @@ type Client struct {
 	ringHeader uint64
 	headAt     uint64
 	ringCap    uint64
-	// FirstIndex is the log index of ring position 0.
-	FirstIndex uint64
 
 	// Fallbacks counts optimistic reads that lost the race or pointed
 	// outside the arena file.
@@ -194,7 +192,6 @@ func Dial(path string, stagingMiB int) (*Client, error) {
 		ringHeader: f(10),
 		headAt:     f(11),
 		ringCap:    f(5),
-		FirstIndex: f(6),
 	}
 	if c.arena, err = syscall.Mmap(fds[0], 0, int(f(2)), syscall.PROT_READ, syscall.MAP_SHARED); err != nil {
 		conn.Close()
@@ -317,19 +314,30 @@ func (c *Client) Read(offset, seq uint64) ([]byte, bool) {
 	return out, true
 }
 
+// firstAt is where the ring's header holds the log index of position 0.
+// It changes when the gateway restores its state from a snapshot (a
+// replica catching up): the ring is emptied and every reader lists again.
+const firstAt = 16
+
+// FirstIndex is the log index of ring position 0.
+func (c *Client) FirstIndex() uint64 {
+	return atomic.LoadUint64(c.word(c.ring, firstAt))
+}
+
 // Head is the log index the ring has reached: every operation at or
 // below it has a record (while the ring still holds it).
 func (c *Client) Head() uint64 {
-	return c.FirstIndex + atomic.LoadUint64(c.word(c.ring, c.headAt)) - 1
+	return c.FirstIndex() + atomic.LoadUint64(c.word(c.ring, c.headAt)) - 1
 }
 
 // ReadRing copies the records for log indexes from `from` on into out
 // and returns how many. ErrGone if the ring has dropped them.
 func (c *Client) ReadRing(from uint64, out []Record) (int, error) {
-	if from < c.FirstIndex {
+	first := c.FirstIndex()
+	if first == ^uint64(0) || from < first {
 		return 0, ErrGone
 	}
-	pos := from - c.FirstIndex
+	pos := from - first
 	head := atomic.LoadUint64(c.word(c.ring, c.headAt))
 	if head > c.ringCap && pos < head-c.ringCap {
 		return 0, ErrGone
@@ -341,9 +349,9 @@ func (c *Client) ReadRing(from uint64, out []Record) (int, error) {
 		out[n] = *(*Record)(unsafe.Pointer(&c.ring[at]))
 		n++
 	}
-	// The writer may have lapped the copy.
+	// The writer may have lapped the copy, or reset the ring under it.
 	head = atomic.LoadUint64(c.word(c.ring, c.headAt))
-	if head > c.ringCap && pos < head-c.ringCap {
+	if c.FirstIndex() != first || (head > c.ringCap && pos < head-c.ringCap) {
 		return 0, ErrGone
 	}
 	return n, nil
@@ -353,8 +361,9 @@ func (c *Client) ReadRing(from uint64, out []Record) (int, error) {
 // the timeout passes. The head is a futex the applier wakes once per
 // batch; the wait is on this process's read-only mapping of it.
 func (c *Client) WaitRing(from uint64, timeout time.Duration) {
+	first := c.FirstIndex()
 	head := atomic.LoadUint64(c.word(c.ring, c.headAt))
-	if c.FirstIndex+head > from {
+	if first == ^uint64(0) || from < first || first+head > from {
 		return
 	}
 	ts := syscall.NsecToTimespec(int64(timeout))

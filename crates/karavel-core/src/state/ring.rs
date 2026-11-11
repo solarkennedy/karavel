@@ -29,12 +29,17 @@ pub const OP_DELETE: u8 = 2;
 
 /// Bytes before the first record: the header page.
 pub const RING_HEADER: usize = 4096;
+/// Where the log index of ring position 0 sits in the header.
+pub const RING_FIRST_AT: usize = 16;
 /// Where `head` sits in the header (a cache line of its own).
 pub const RING_HEAD_AT: usize = 64;
+/// `first` while the ring is being reset: every cursor is behind it.
+const RESETTING: u64 = u64::MAX;
 pub const RING_MAGIC: u64 = 0x4b52_564c_5249_4e47; // "KRVLRING"
 
-/// One mapping: a header page (`magic`, `capacity`, and at
-/// [`RING_HEAD_AT`] the head) followed by the records. Anonymous, or a
+/// One mapping: a header page (`magic`, `capacity`, at [`RING_FIRST_AT`]
+/// the log index of position 0, and at [`RING_HEAD_AT`] the head)
+/// followed by the records. Anonymous, or a
 /// memfd when the machine is shared (§8), which another process maps
 /// read-only and reads by the same protocol as [`Ring::read`].
 pub struct Ring {
@@ -147,6 +152,53 @@ impl Ring {
     #[inline]
     fn head_cell(&self) -> &AtomicU64 {
         unsafe { &*self.head }
+    }
+
+    #[inline]
+    fn first_cell(&self) -> &AtomicU64 {
+        unsafe { &*(self.base.add(RING_FIRST_AT) as *const AtomicU64) }
+    }
+
+    /// Log index of ring position 0. `u64::MAX` for the instant a reset
+    /// is in progress, which reads as "everything is gone".
+    #[inline]
+    pub fn first_index(&self) -> u64 {
+        self.first_cell().load(Acquire)
+    }
+
+    /// Writer only: empty the ring and make position 0 the record of log
+    /// index `first`. Every cursor from before is then behind the ring
+    /// (it gets `Gone` and its owner lists again), which is what a
+    /// machine restored from a snapshot wants: the history between a
+    /// cursor and the snapshot was never in this ring. Readers racing
+    /// the reset see the first index change and discard what they read.
+    pub fn reset(&self, first: u64) {
+        self.first_cell().store(RESETTING, Release);
+        self.head_cell().store(0, Release);
+        self.first_cell().store(first, Release);
+        self.wake();
+    }
+
+    /// Records for log indexes above `after`, at most `limit`. Returns
+    /// the last index read (or `after`); `Err(oldest)` with the oldest
+    /// log index still held when the ring no longer has them.
+    pub fn read_after(&self, after: u64, limit: usize, out: &mut Vec<Record>) -> Result<u64, u64> {
+        let first = self.first_index();
+        // Below the first index this ring holds (a restart or a restore
+        // from a snapshot there) the history is gone.
+        if first == RESETTING || after + 1 < first {
+            return Err(first);
+        }
+        let n0 = out.len();
+        let r = self.read(after + 1 - first, limit, out);
+        if self.first_index() != first {
+            out.truncate(n0);
+            return Err(self.first_index());
+        }
+        match r {
+            Ok(_) => Ok(after.max(out.last().map(|r| r.index).unwrap_or(after))),
+            Err(g) => Err(g.oldest + first),
+        }
     }
 
     pub fn capacity(&self) -> u64 {
