@@ -22,6 +22,17 @@ replicas while the leader is killed and brought back, twice, then checks
 that every acknowledged write is on every replica and that the replicas
 list the same objects at the same versions.
 
+`hack/repl/lincheck.sh [seconds] [faults]` is the linearizability check:
+clients on every replica writing, reading, listing and watching a few
+registers while a nemesis pauses and kills replicas, then
+`hack/repl/lincheck` (Go, standard library) decides whether any client
+saw something one copy of the store could not have shown it.
+`GATEWAY_ARGS=--unsafe-local-reads` turns the read barrier off, which
+the check must then fail; `GATEWAY_ARGS="--snapshot-log-kib 256
+--raft-keep-entries 50"` makes replicas snapshot, purge and send
+snapshots during the run. `curl http://127.0.0.1:645<i>/karavel/replica`
+is a replica's own view of the cluster.
+
 The full control plane on a replicated store: `REPLICAS=3
 hack/north/control-plane.sh start <run-dir> [kwok-procs]` (also
 `hack/north/smoke.sh`, `hack/sdk/bench.sh`). The gateway with the north

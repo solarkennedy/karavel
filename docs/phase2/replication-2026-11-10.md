@@ -18,9 +18,10 @@ acknowledged is lost by a quorum of healthy replicas. And the reason
 measurement 5 of Phase 0 existed: all of this rests on `apply()` being a
 pure function of the log.
 
-This is a first increment. It does what the sentence says and the kill
-test at the end holds; the section "Still open" is long and is the part
-to read before depending on it.
+This is a first increment. It does what the sentence says, the kill
+test holds, and reads are linearizable on every replica under the
+faults the checker injects; the section "Still open" is long and is the
+part to read before depending on it.
 
 ## What was built
 
@@ -109,6 +110,109 @@ applied; the store does not retry it, because only the client knows
 whether its write is safe to repeat. A Kubernetes client reads and
 retries, and its creates and versioned updates are safe either way.
 
+## Linearizable reads
+
+Added the same day, after the first increment: until then a follower
+answered from its own copy, a few entries behind as often as not, and a
+leader that had been paused answered from the past.
+
+**The barrier.** `Node::read_barrier` returns once this replica's
+machine holds every write that was acknowledged, on any replica, before
+the call; the caller then reads the local machine as before. It is
+Raft's ReadIndex (§6.4 of the dissertation), through openraft:
+
+- The leader takes its commit position (no lower than the first entry
+  of its own term) and confirms with a quorum, by a fresh round of
+  heartbeats, that it still leads: no other leader can have committed
+  past that position. It then waits to have applied it.
+- A follower asks the leader for that position over the transport
+  (`ReadIndex`, beside `Forward`) and waits to have applied it itself.
+  Comparing indexes is enough: a replica applies only committed entries
+  and the committed prefix is one.
+- A replica that finds no leader with a quorum within 5 s answers
+  `NoQuorum`. That is the replica that was cut off, or paused, and does
+  not know it; it still holds data and must not serve it as current.
+
+Readers share rounds: everyone waiting when a round starts rides it, and
+one that arrives during a round waits for the next, because a read index
+is only good for reads that began before it was taken. The position
+waited on is the state machine's own (`sm.rs`, published after the
+machine is), not Raft's metrics.
+
+**Where it is.** `Store::read_barrier`, a no-op on a store that is not a
+replica:
+
+| Read | Barrier |
+|---|---|
+| South door `GET` / `LIST` / `WATCH` without `resourceVersion` | yes: "as of now" is the cluster's now |
+| ... with `resourceVersion=N` | only if this replica is not at `N` yet |
+| ... with `resourceVersion=0` | no: "whatever you have", as in Kubernetes |
+| Seam `Range` (the apiserver's reads) | yes, unless `serializable` |
+| Seam progress notification on request | yes: the revision it carries is a promise that nothing below is still to come, and the apiserver serves its consistent reads from its cache on the strength of it |
+| A write's own re-read after a conflict | no round: a forwarded batch's answer carries the leader's applied index and the replica waits for its machine to reach it, so the retry sees the write that beat it |
+| SDK door list, ring | no: the client's stores are its own copy and its writes carry versions |
+
+Two more things came out of the same audit:
+
+- **Leading is re-proved.** A paused or partitioned leader goes on
+  believing it leads. What it would do meanwhile (take heartbeats, run
+  the scheduler) is the real leader's to do, so the leadership thread
+  confirms against a quorum five times a second and gives up `leading`
+  when it cannot (within 1 s).
+- **A follower refuses Lease reads** (503), as it refused writes: it has
+  no Leases, and "not found" would be a wrong answer, not an old one.
+
+### The checker
+
+`hack/repl/lincheck.sh` runs three gateways, nine clients (three bound
+to each replica) writing, reading and listing three registers
+(ConfigMaps) as fast as they can, a watcher on each replica, and a
+nemesis injecting one fault at a time: pause the leader for 2.5 s
+(SIGSTOP: it wakes still believing it leads, with clients waiting on
+it), kill the leader, pause a follower, kill a follower, pause both
+followers (a leader that cannot prove it leads), kill the leader and a
+follower (no quorum until they return).
+
+`hack/repl/lincheck` then checks the history. Every write is one
+operation in one log and its `resourceVersion` is its position; a read
+returns the version of what it saw. So every operation has a place in
+one order, and the history is linearizable exactly when that order
+agrees with real time: if A returned before B was called, B is not
+before A (strictly after, if B is a write); a list's own version is not
+before any write that had returned; a version always carries the value
+its writer wrote. A write with no answer is placed where a reader saw
+it, if one did. Watches are checked against what Karavel promises of
+them (COMPATIBILITY §3): in log order, each event once, each somebody's
+write, and a write left out only when a later write to the same object
+supersedes it.
+
+| Run, 2026-11-10 | Operations | Faults | Result |
+|---|---|---|---|
+| Before the barrier, no faults | 7,553 | none | **280 violations**, all stale reads on followers, 2–7 versions behind a write already acknowledged elsewhere |
+| Barrier, no faults | 7,503 | none | linearizable |
+| Barrier, all six faults | 27,410 | 12 | linearizable; watches complete |
+| Barrier, snapshot every 256 KiB of log, 50 entries kept | 28,433 | 12 | linearizable; watches complete; every replica built snapshots and installed one, a watcher was told `410` and listed again |
+| `--unsafe-local-reads` (the barrier off, kept for this) | about 6,000 | none | **197 violations**: the negative control |
+
+The first row is the checker's own test: a check that cannot fail
+proves nothing, and `--unsafe-local-reads` keeps that reproducible.
+`tests/cluster.rs` has the same in one process: 900 reads right after
+a write elsewhere, 237 of them behind without the barrier and none with
+it; 1,280 concurrent reads sharing rounds; a leader whose followers are
+stopped answering `NoQuorum` while still holding the data.
+
+**What it costs** (loopback, three replicas on one machine, the
+checker's workload): a read's median goes from 0.33 ms to 1.06 ms on
+the leader and 1.3 ms on a follower, p99 from 0.8 ms to 3–8 ms. That
+is one heartbeat round, shared. Writes are unchanged.
+
+What the checker does not show: a network partition (a pause is a
+replica that neither hears nor is heard, which is the stale-leader case,
+but an asymmetric or flapping network is not that), clock trouble
+(nothing here reads a clock for correctness: ReadIndex, not leases),
+disk faults, and anything on more than one machine. And passing runs
+are evidence, not proof.
+
 ## Tests
 
 - **openraft's storage suite** on the RocksDB log store and the state
@@ -185,22 +289,16 @@ followers **on the same machine and the same disk**.
 
 Correctness of what is there:
 
-- **Reads on a follower are not linearizable.** They are the follower's
-  own applied state, behind the leader by the replication lag
-  (milliseconds). A client reads its own writes on the replica it wrote
-  through, and that is the only guarantee; a `GET` on another replica
-  right after can miss the write. etcd's default, and what the
-  apiserver's consistent reads assume, is a quorum read. openraft has the
-  mechanism (`get_read_linearizer`); it is not wired to the etcd seam.
-  Until it is, the apiserver belongs beside the leader.
 - **Nothing checks determinism while running.** Phase 0 measured it and
   the tests here compare replicas, but a production cluster has no
   continuous check (a state hash carried in the log, compared on apply).
   A divergence would be silent.
 - **Leases are leader-only and not forwarded.** A kubelet connected to a
-  follower gets 503 on its heartbeat. Nodes must reach the leader; so
-  must the apiserver, whose own Leases (leader election of the stock
-  controllers, its identity) are writes like any other Lease. A gateway
+  follower gets 503 on its heartbeat, and on reading its Lease. Nodes
+  must reach the leader; so must the apiserver, whose own Leases (leader
+  election of the stock controllers, its identity) are Leases like any
+  other. With reads linearizable this is now the only reason an
+  apiserver cannot sit beside a follower. A gateway
   tier that forwards heartbeats is Phase 2b's.
 - **Membership is fixed at first start.** The peer list forms the
   cluster; there is no way to add, remove or replace a replica. openraft
@@ -221,6 +319,15 @@ Not measured:
   slow disk on one replica, a full disk.
 
 Loose ends:
+
+- While a replica installs a snapshot its per-kind object counts
+  (`MachineStats::live`, behind list `remainingItemCount` and the seam's
+  counts) are those of the load in progress; objects and versions flip
+  atomically, the counts do not.
+- An unconditional `PUT` (no `resourceVersion`) is a read-modify-write
+  retried eight times; nine writers on three objects exhaust that on a
+  follower often enough to see 409s (the checker counts them as
+  refused). The apiserver retries without limit.
 
 - The single-node durable path (`state/log.rs`) and the Raft path are two
   formats in one directory layout; a store cannot move from one to the

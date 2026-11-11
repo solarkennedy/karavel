@@ -172,8 +172,10 @@ replica takes writes and serves reads; Leases and the scheduler follow
 the leader. With three gateways and the leader killed twice under load,
 no acknowledged write was lost and the replicas ended identical, 1.6 s
 without a leader each time (`hack/repl/kill-test.sh`,
-[`docs/phase2/`](docs/phase2/)). Not yet: quorum reads on followers,
-membership changes, anything measured on more than one machine.
+[`docs/phase2/`](docs/phase2/)). Reads are linearizable on every replica,
+checked under pauses, kills and loss of quorum (`hack/repl/lincheck.sh`).
+Not yet: membership changes, Lease forwarding, anything measured on more
+than one machine.
 
 - [`docs/RESULTS.md`](docs/RESULTS.md) — the closing write-up: the pass
   table scored at 100k nodes, the stock comparison, what the 1M run

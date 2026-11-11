@@ -70,11 +70,39 @@ pub struct ListQuery {
     grace_period_seconds: Option<i64>,
 }
 
+/// This store's place in its cluster, for operators and the test
+/// harness: who it thinks leads, whether it is acting as leader, how far
+/// it has applied. Answered from local state without a quorum round, so
+/// a replica cut off from the others still answers (and may be wrong
+/// about who leads; `leading` is the one that is checked against a
+/// quorum).
+async fn replica_status(State(store): State<Arc<Store>>) -> Response<Body> {
+    let body = match store.replica_node() {
+        None => {
+            serde_json::json!({"replicated": false, "leading": true, "resourceVersion": store.current_rv()})
+        }
+        Some(n) => {
+            let st = n.status();
+            serde_json::json!({
+                "replicated": true, "id": st.id, "leader": st.leader, "leading": store.leading(),
+                "term": st.term, "lastLogIndex": st.last_log_index, "committedIndex": st.committed_index,
+                "appliedLogIndex": st.applied_log_index, "snapshotLogIndex": st.snapshot_log_index,
+                "purgedLogIndex": st.purged_log_index, "resourceVersion": st.applied,
+            })
+        }
+    };
+    Response::builder()
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
 pub fn router(store: Arc<Store>, proxy: Option<Arc<crate::proxy::Proxy>>) -> Router {
     let mut r = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(|| async { "ok" }))
-        .route("/livez", get(|| async { "ok" }));
+        .route("/livez", get(|| async { "ok" }))
+        .route("/karavel/replica", get(replica_status));
     // With a north door behind the gateway, discovery and everything the
     // gateway does not serve come from the apiserver, which knows the
     // whole API; alone, the gateway describes its own subset and answers
@@ -561,6 +589,20 @@ async fn collection(
             ) {
                 return r;
             }
+            // A list or a watch without a resourceVersion is "as of
+            // now", and on a replica now is the cluster's, not this
+            // copy's; one at a version waits for this copy to reach it.
+            // `resourceVersion=0` is "whatever you have".
+            let barrier = match q.resource_version.as_deref() {
+                None | Some("") => store.read_barrier().await,
+                Some(v) => match v.parse::<u64>() {
+                    Ok(v) if v > 0 => store.read_barrier_at(v).await,
+                    _ => Ok(()),
+                },
+            };
+            if let Err(e) = barrier.and_then(|_| store.lease_read_gate(k)) {
+                return error(e);
+            }
             if is_true(&q.watch) {
                 watch(
                     store,
@@ -1021,13 +1063,28 @@ async fn item_or_status(
         }
     }
     match method {
-        Method::GET => match store.get(k, ns, name) {
-            Some(o) => respond(&headers, StatusCode::OK, k, &o),
-            None => error(ApiError::not_found(&format!(
-                "{} \"{}\"",
-                kind.plural, name
-            ))),
-        },
+        Method::GET => {
+            let asked = params_query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("resourceVersion="));
+            let barrier = match asked {
+                None | Some("") => store.read_barrier().await,
+                Some(v) => match v.parse::<u64>() {
+                    Ok(v) if v > 0 => store.read_barrier_at(v).await,
+                    _ => Ok(()),
+                },
+            };
+            if let Err(e) = barrier.and_then(|_| store.lease_read_gate(k)) {
+                return error(e);
+            }
+            match store.get(k, ns, name) {
+                Some(o) => respond(&headers, StatusCode::OK, k, &o),
+                None => error(ApiError::not_found(&format!(
+                    "{} \"{}\"",
+                    kind.plural, name
+                ))),
+            }
+        }
         Method::PUT => {
             if !json_content(&headers) {
                 return unsupported_media(&headers);

@@ -55,10 +55,14 @@ enum Req {
         index: u64,
     },
     Forward(Batch),
+    /// A follower asking the leader for a read index: the log position a
+    /// replica must have applied before a read is linearizable.
+    ReadIndex,
 }
 
 #[derive(Serialize, Deserialize)]
 enum Resp {
+    ReadIndex(Result<u64, ForwardError>),
     Append(AppendEntriesResponse<TypeConfig>),
     Vote(VoteResponse<TypeConfig>),
     Snapshot(SnapshotResponse<TypeConfig>),
@@ -192,6 +196,38 @@ impl Net {
             Ok(_) => Err(ForwardError::Unknown("unexpected response".into())),
             Err(CallError::NotSent(_)) => Err(ForwardError::NotLeader(None)),
             Err(CallError::Lost(e)) => Err(ForwardError::Unknown(e.to_string())),
+        }
+    }
+}
+
+/// The leader's part of a linearizable read (Raft §6.4, ReadIndex): take
+/// the commit position (no lower than this term's first entry) and
+/// confirm with a quorum that this node still leads, so no other leader
+/// can have committed past it. `NotLeader` if it is not the leader or
+/// cannot reach a quorum.
+pub(crate) async fn read_index(raft: &Raft) -> Result<u64, ForwardError> {
+    use openraft::errors::LinearizableReadError;
+    use openraft::raft::ReadPolicy;
+    match raft.get_read_linearizer(ReadPolicy::ReadIndex).await {
+        Ok(lin) => Ok(lin.read_log_id().log_id().index()),
+        Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(f))) => {
+            Err(ForwardError::NotLeader(f.leader_id))
+        }
+        Err(RaftError::APIError(LinearizableReadError::QuorumNotEnough(_))) => {
+            Err(ForwardError::NotLeader(None))
+        }
+        Err(RaftError::Fatal(e)) => Err(ForwardError::Unknown(e.to_string())),
+    }
+}
+
+impl Net {
+    /// Ask this peer, as leader, for a read index.
+    pub async fn read_index(&mut self, ttl: Duration) -> Result<u64, ForwardError> {
+        match self.call(&Req::ReadIndex, ttl).await {
+            Ok(Resp::ReadIndex(r)) => r,
+            Ok(Resp::Failed(e)) => Err(ForwardError::Unknown(e)),
+            Ok(_) => Err(ForwardError::Unknown("unexpected response".into())),
+            Err(e) => Err(ForwardError::Unknown(e.into_io().to_string())),
         }
     }
 }
@@ -403,6 +439,7 @@ async fn serve_conn(mut s: TcpStream, me: u64, raft: Raft, sm: StateMachine) -> 
                     Err(e) => Resp::Failed(e.to_string()),
                 }
             }
+            Req::ReadIndex => Resp::ReadIndex(read_index(&raft).await),
             Req::Forward(batch) => Resp::Forward(match raft.client_write(batch).await {
                 Ok(r) => Ok(r.data),
                 Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f))) => {

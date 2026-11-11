@@ -57,7 +57,6 @@ fail_over() { # kill the leader, report the new one, bring the old one back
   local old new t0
   old=$($C leader "$RUN"); t0=$EPOCHREALTIME
   $C kill "$RUN" "$old"
-  echo "replica $old: no longer leading" >> "$RUN/logs/gw-$old.log"   # it cannot say so itself
   new=$($C leader "$RUN")
   pod "$new" "after-$1"
   printf 'kill %s: replica %s (leader) killed; replica %s leads after %.2f s; a pod created then is bound: %s\n' \

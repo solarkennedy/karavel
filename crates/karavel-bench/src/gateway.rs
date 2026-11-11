@@ -76,6 +76,18 @@ pub struct GatewayArgs {
     /// The same list on every replica.
     #[arg(long, value_delimiter = ',')]
     pub raft_peers: Vec<String>,
+    /// Serve reads from this replica's own copy without asking the
+    /// leader for a read index. NOT linearizable; for the checker's
+    /// negative control and for measuring the barrier.
+    #[arg(long, default_value_t = false)]
+    pub unsafe_local_reads: bool,
+    /// Log entries a replica keeps behind its snapshot (default 2000).
+    #[arg(long)]
+    pub raft_keep_entries: Option<u64>,
+    /// Snapshot after this many KiB of log instead of --snapshot-log-mib
+    /// (for tests that want snapshots often).
+    #[arg(long)]
+    pub snapshot_log_kib: Option<u64>,
     /// Prefer to lead: stand for election whenever this replica is up
     /// and is not the leader (for a replica that has the north door and
     /// the nodes beside it).
@@ -106,10 +118,11 @@ pub fn run(a: GatewayArgs) {
         .expect("advertise addr");
     std::fs::create_dir_all(&a.run_dir).expect("run dir");
     let dir = std::fs::canonicalize(&a.run_dir).unwrap();
-    let store = Arc::new(Store::with_opts(StoreOpts {
+    let sized = StoreOpts {
         data_dir: a.data_dir.clone(),
         fsync: a.fsync,
         shared: a.sdk_socket.is_some(),
+        unsafe_local_reads: a.unsafe_local_reads,
         repl: a.raft_id.map(|id| Replica {
             id,
             listen: a
@@ -124,8 +137,16 @@ pub fn run(a: GatewayArgs) {
                     (id.parse().expect("--raft-peers: id"), addr.to_string())
                 })
                 .collect(),
+            keep_entries: a.raft_keep_entries,
         }),
         ..a.store.opts(0)
+    };
+    let store = Arc::new(Store::with_opts(StoreOpts {
+        snapshot_log_bytes: a
+            .snapshot_log_kib
+            .map(|k| k << 10)
+            .unwrap_or(sized.snapshot_log_bytes),
+        ..sized
     }));
     if a.raft_campaign {
         if let Some(node) = store.replica_node().cloned() {

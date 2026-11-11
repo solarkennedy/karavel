@@ -82,6 +82,9 @@ struct Inner {
     /// The machine's applied operation index, for whoever waits to read
     /// its own write.
     applied: watch::Sender<u64>,
+    /// One past the index of the last log entry applied (0: none), for
+    /// linearizable reads: a reader waits here for a read index.
+    applied_log: watch::Sender<u64>,
     snap_jobs: Mutex<mpsc::Sender<SnapJob>>,
     seq: AtomicU64,
     stats: Arc<SmStats>,
@@ -163,6 +166,7 @@ impl StateMachine {
                     }),
                     db,
                     applied,
+                    applied_log: watch::channel(0).0,
                     snap_jobs: Mutex::new(tx),
                     seq,
                     stats,
@@ -170,6 +174,11 @@ impl StateMachine {
             },
             applied_rx,
         )
+    }
+
+    /// One past the index of the last log entry this machine has applied.
+    pub fn applied_log(&self) -> watch::Receiver<u64> {
+        self.inner.applied_log.subscribe()
     }
 
     pub fn stats(&self) -> Arc<SmStats> {
@@ -263,8 +272,12 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     {
         while let Some((entry, responder)) = entries.try_next().await? {
             let log_id = entry.log_id();
+            let at = |sm: &StateMachine| *sm.inner.applied.borrow();
             let response = match &entry.payload {
-                EntryPayload::Blank => Applied::default(),
+                EntryPayload::Blank => Applied {
+                    results: Vec::new(),
+                    index: at(self),
+                },
                 EntryPayload::Normal(batch) => {
                     // A batch that does not decode was never one this
                     // code proposed; refusing to go on is the only safe
@@ -272,17 +285,24 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                     let ops = batch.decode()?;
                     let mut m = self.inner.machine.lock().unwrap();
                     let results = m.apply(&ops);
-                    self.inner.applied.send_replace(m.applied_index());
+                    let index = m.applied_index();
+                    self.inner.applied.send_replace(index);
                     self.inner.stats.batches.fetch_add(1, Relaxed);
-                    Applied::from_results(&results)
+                    Applied::from_results(&results, index)
                 }
                 EntryPayload::Membership(mem) => {
                     self.inner.state.lock().unwrap().membership =
                         StoredMembership::new(Some(log_id), mem.clone());
-                    Applied::default()
+                    Applied {
+                        results: Vec::new(),
+                        index: at(self),
+                    }
                 }
             };
             self.inner.state.lock().unwrap().last = Some(log_id);
+            // The machine is published before the log position is: a
+            // reader released by the position finds the state there.
+            self.inner.applied_log.send_replace(log_id.index() + 1);
             if let Some(r) = responder {
                 r.send(response);
             }
@@ -373,6 +393,14 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             let mut s = sm.inner.state.lock().unwrap();
             s.last = meta.last_log_id;
             s.membership = meta.last_membership.clone();
+            let next = meta.last_log_id.map(|l| l.index() + 1).unwrap_or(0);
+            sm.inner.applied_log.send_if_modified(|cur| {
+                let grew = next > *cur;
+                if grew {
+                    *cur = next;
+                }
+                grew
+            });
             sm.inner.stats.snapshots_installed.fetch_add(1, Relaxed);
             Ok(())
         })

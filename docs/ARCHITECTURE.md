@@ -1231,9 +1231,12 @@ serves reads from its own copy. Leases, the scheduler and the lifecycle
 controller follow the leader. Three gateways with the leader killed
 twice under writes: 6,643 acknowledged, none missing, replicas
 identical, 1.6 s without a leader. 20,000 pods through the SDK door
-take the same 2 s on one replica or three. Open: quorum reads for
-followers, a running determinism check, Lease forwarding, membership
-changes, transport security, and any measurement on separate machines.
+take the same 2 s on one replica or three. Reads are linearizable on
+every replica (ReadIndex: the leader confirms itself with a quorum, a
+follower asks it and waits to have applied the position), checked by a
+linearizability checker under pauses, kills and loss of quorum. Open: a
+running determinism check, Lease forwarding, membership changes,
+transport security, and any measurement on separate machines.
 
 **Phase 2b — the south door at scale.** `karavel-gateway` serving the full
 kubelet whitelist, stock kwok at 1M nodes against a replicated core. This is

@@ -619,6 +619,7 @@ struct Parts {
     applied: watch::Receiver<u64>,
     leases: Arc<Leases>,
     node: Option<Arc<karavel_repl::Node>>,
+    unsafe_local_reads: bool,
     stats: Arc<Stats>,
     log_stats: Option<Arc<LogStats>>,
     recovery: Option<RecoveryReport>,
@@ -654,6 +655,13 @@ pub struct StoreOpts {
     /// from its own copy; Leases, the scheduler and the lifecycle
     /// controller follow the leader ([`Store::leading`]).
     pub repl: Option<Replica>,
+    /// On a replica, serve every read from the local copy without the
+    /// read barrier. **Not linearizable**: a follower answers from behind
+    /// and a deposed leader from the past. It exists so the
+    /// linearizability checker can be shown to fail
+    /// (`hack/repl/lincheck.sh`), and for measuring what the barrier
+    /// costs.
+    pub unsafe_local_reads: bool,
 }
 
 /// This replica's place in the cluster.
@@ -665,6 +673,10 @@ pub struct Replica {
     /// Every replica's id and address, this one's included; the same
     /// list on every replica.
     pub peers: BTreeMap<u64, String>,
+    /// Log entries kept behind a snapshot (default 2000): a replica no
+    /// further behind than this catches up from the log, one further
+    /// behind is sent the snapshot.
+    pub keep_entries: Option<u64>,
 }
 
 impl Default for StoreOpts {
@@ -681,6 +693,7 @@ impl Default for StoreOpts {
             fsync: true,
             shared: false,
             repl: None,
+            unsafe_local_reads: false,
         }
     }
 }
@@ -756,6 +769,7 @@ pub struct Store {
     node: Option<Arc<karavel_repl::Node>>,
     leading: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
+    unsafe_local_reads: bool,
     uid: AtomicU64,
     uid_prefix: String,
     /// Nodes and pods created here and not yet Ready / Running, for the
@@ -942,11 +956,29 @@ fn leadership(
     leading: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
 ) {
+    let mut confirmed = Instant::now();
     while !stopping.load(Relaxed) {
         let is = node.is_leader();
-        if is && !leading.load(Relaxed) {
+        if is && leading.load(Relaxed) {
+            // A leader that was paused, or cut off from the others, goes
+            // on believing it leads until it hears otherwise. What it
+            // would do meanwhile (take heartbeats, run the scheduler) is
+            // the real leader's to do, so leading is re-proved against a
+            // quorum several times a second and given up when it cannot
+            // be.
+            if confirmed.elapsed() >= Duration::from_millis(200) {
+                match node.read_barrier_blocking(Some(Duration::from_secs(1))) {
+                    Ok(()) => confirmed = Instant::now(),
+                    Err(e) => {
+                        leading.store(false, Relaxed);
+                        eprintln!("replica {}: no longer leading ({e})", node.id());
+                    }
+                }
+            }
+        } else if is && !leading.load(Relaxed) {
             if node.propose(&[]).is_ok() && node.is_leader() {
                 Store::reload_leases(&reader, &leases);
+                confirmed = Instant::now();
                 leading.store(true, Relaxed);
                 eprintln!("replica {}: leading", node.id());
             }
@@ -994,6 +1026,9 @@ impl Store {
             let mut ro = karavel_repl::ReplOpts::new(r.id, r.listen.clone(), r.peers.clone(), dir);
             ro.fsync = o.fsync;
             ro.snapshot_log_bytes = o.snapshot_log_bytes.max(1);
+            if let Some(k) = r.keep_entries {
+                ro.keep_entries = k;
+            }
             let (node, reader) = karavel_repl::Node::start(
                 ro,
                 MachineOpts {
@@ -1064,6 +1099,7 @@ impl Store {
             applied,
             leases,
             node: None,
+            unsafe_local_reads: false,
             stats,
             log_stats,
             recovery,
@@ -1095,6 +1131,7 @@ impl Store {
             applied: node.applied(),
             leases: Arc::new(Leases::empty(epoch_ms)),
             node: Some(node),
+            unsafe_local_reads: o.unsafe_local_reads,
             stats,
             log_stats: None,
             recovery: None,
@@ -1130,6 +1167,7 @@ impl Store {
             node: p.node,
             leading,
             stopping,
+            unsafe_local_reads: p.unsafe_local_reads,
             uid: AtomicU64::new(1),
             uid_prefix: format!("{:08x}-{:04x}", rand as u32, (rand >> 32) as u16),
             pending_ready: Mutex::new(HashMap::new()),
@@ -1205,6 +1243,17 @@ impl Store {
         self.node.as_ref()
     }
 
+    /// Leases exist as soft state on the leading replica only; anywhere
+    /// else a read would find none, which is a wrong answer rather than
+    /// an old one. Reads of the kind are refused there, like writes.
+    pub fn lease_read_gate(&self, k: usize) -> Result<(), ApiError> {
+        if k == LEASE {
+            self.lease_gate()
+        } else {
+            Ok(())
+        }
+    }
+
     fn lease_gate(&self) -> Result<(), ApiError> {
         if self.leading() {
             Ok(())
@@ -1243,6 +1292,33 @@ impl Store {
 
     pub fn reader(&self) -> &Reader {
         &self.reader
+    }
+
+    /// Before a read that must be current (Kubernetes' default: no
+    /// `resourceVersion` given; etcd's default: not `serializable`).
+    /// On a replica, returns once this store holds every write
+    /// acknowledged anywhere before the call (`Node::read_barrier`), or
+    /// 503 if no leader with a quorum can vouch for that: a replica that
+    /// has been cut off must not answer from what it has. On a single
+    /// node, nothing: the one copy is the current one.
+    pub async fn read_barrier(&self) -> Result<(), ApiError> {
+        match &self.node {
+            None => Ok(()),
+            Some(_) if self.unsafe_local_reads => Ok(()),
+            Some(n) => n.read_barrier().await.map_err(|e| {
+                ApiError::unavailable(format!("this replica cannot serve a current read: {e}"))
+            }),
+        }
+    }
+
+    /// As [`read_barrier`](Self::read_barrier), for a read that only has
+    /// to be at least as new as `version` (`resourceVersion=N`): nothing
+    /// if this store is already there.
+    pub async fn read_barrier_at(&self, version: u64) -> Result<(), ApiError> {
+        if self.current_rv() >= version {
+            return Ok(());
+        }
+        self.read_barrier().await
     }
 
     /// The published log index: the version a list is consistent with.

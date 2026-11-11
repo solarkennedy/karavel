@@ -338,6 +338,14 @@ impl Shim {
         }
     }
 
+    /// `Store::read_barrier`, failing the way etcd does without a leader.
+    async fn barrier(&self) -> Result<(), Status> {
+        self.store
+            .read_barrier()
+            .await
+            .map_err(|e| Status::unavailable(format!("etcdserver: no leader ({})", e.message)))
+    }
+
     fn header(&self, rev: u64) -> Option<ResponseHeader> {
         Some(ResponseHeader {
             cluster_id: 1,
@@ -706,6 +714,21 @@ fn apply_status(e: ApplyError) -> Status {
 #[tonic::async_trait]
 impl Kv for Shim {
     async fn range(&self, r: Request<RangeRequest>) -> Result<Response<RangeResponse>, Status> {
+        // etcd's default read is linearizable: it reflects every write
+        // completed before it, whichever member is asked. On a replica
+        // that takes a read index from the leader; the apiserver's
+        // consistent reads and its revision checks rest on it.
+        if !r.get_ref().serializable {
+            self.barrier().await?;
+        }
+        // Leases are the leading replica's soft state (and not behind the
+        // barrier: they are not in the log). Elsewhere there are none to
+        // range over, and saying so would be a wrong answer.
+        if kind_hint(utf8(&r.get_ref().key)?) == LEASE {
+            self.store.lease_read_gate(LEASE).map_err(|e| {
+                Status::unavailable(format!("etcdserver: no leader ({})", e.message))
+            })?;
+        }
         Ok(Response::new(Shim::range(self, r.get_ref()).await?))
     }
 
@@ -1021,6 +1044,16 @@ impl Watch for Shim {
                         // broadcasts one, but every kind here shares the
                         // log's space except Leases, so this is what a
                         // broadcast would mean.
+                        // The revision a progress notification carries
+                        // is a promise that nothing at or below it is
+                        // still to come, and the apiserver serves its
+                        // consistent reads from its cache on the strength
+                        // of it; on a replica that has to be the
+                        // cluster's revision, so the barrier comes first.
+                        // Without a quorum there is nothing to promise.
+                        if shim.barrier().await.is_err() {
+                            continue;
+                        }
                         watches.retain(|_, (h, _, _)| !h.is_finished());
                         if watches.is_empty() {
                             let r = WatchResponse {

@@ -3,7 +3,7 @@
 //! batch and read the machine.
 
 use crate::logstore::{open_db, LogStats, LogStore};
-use crate::net::{serve, ForwardError, Net, NetFactory};
+use crate::net::{read_index, serve, ForwardError, Net, NetFactory};
 use crate::sm::{SmStats, StateMachine};
 use crate::types::{Applied, Batch, Raft, TypeConfig};
 use karavel_core::state::{ApplyError, Machine, MachineOpts, Op, Reader};
@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 
 #[derive(Clone, Debug)]
 pub struct ReplOpts {
@@ -42,6 +42,8 @@ pub struct ReplOpts {
     pub keep_entries: u64,
     /// How long a proposal waits for a leader before giving up.
     pub propose_timeout: Duration,
+    /// How long a linearizable read waits for a leader with a quorum.
+    pub read_timeout: Duration,
 }
 
 impl ReplOpts {
@@ -62,6 +64,7 @@ impl ReplOpts {
             snapshot_log_bytes: 1 << 30,
             keep_entries: 2000,
             propose_timeout: Duration::from_secs(10),
+            read_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -90,6 +93,27 @@ impl std::fmt::Display for ProposeError {
     }
 }
 
+/// Why a linearizable read could not be served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadError {
+    /// No leader confirmed by a quorum within the timeout: this replica
+    /// cannot tell whether what it holds is current.
+    NoQuorum,
+    /// This node's Raft has stopped.
+    Fatal(String),
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadError::NoQuorum => write!(f, "no leader with a quorum"),
+            ReadError::Fatal(e) => write!(f, "replication stopped: {e}"),
+        }
+    }
+}
+
+type ReadWaiter = oneshot::Sender<Result<(), ReadError>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct Status {
     pub id: u64,
@@ -112,6 +136,11 @@ pub struct Node {
     peers: BTreeMap<u64, String>,
     forwarders: tokio::sync::Mutex<HashMap<u64, Net>>,
     propose_timeout: Duration,
+    read_timeout: Duration,
+    /// Readers waiting for the next read-index round.
+    readers: mpsc::UnboundedSender<ReadWaiter>,
+    pub read_rounds: Arc<AtomicU64>,
+    pub reads: Arc<AtomicU64>,
     pub log_stats: Arc<LogStats>,
     pub sm_stats: Arc<SmStats>,
     pub forwarded: AtomicU64,
@@ -197,11 +226,47 @@ impl Node {
                 }
             });
         }
+        // Linearizable reads. Every reader waiting when a round starts
+        // shares it; one that arrives during a round waits for the next,
+        // because a read index is only good for reads that began before
+        // it was taken.
+        let (readers, mut waiting) = mpsc::unbounded_channel::<ReadWaiter>();
+        let (read_rounds, reads) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        {
+            let round = ReadRound {
+                id,
+                raft: raft.clone(),
+                peers: opts.peers.clone(),
+                applied_log: sm.applied_log(),
+                timeout: opts.read_timeout,
+                net: HashMap::new(),
+            };
+            let (rounds, served) = (read_rounds.clone(), reads.clone());
+            rt.spawn(async move {
+                let mut round = round;
+                while let Some(first) = waiting.recv().await {
+                    let mut batch = vec![first];
+                    while let Ok(more) = waiting.try_recv() {
+                        batch.push(more);
+                    }
+                    let r = round.run().await;
+                    rounds.fetch_add(1, Relaxed);
+                    served.fetch_add(batch.len() as u64, Relaxed);
+                    for w in batch {
+                        let _ = w.send(r.clone());
+                    }
+                }
+            });
+        }
         Ok((
             Node {
                 id,
                 raft,
                 rt,
+                read_timeout: opts.read_timeout,
+                readers,
+                read_rounds,
+                reads,
                 applied,
                 peers: opts.peers,
                 forwarders: Default::default(),
@@ -284,7 +349,7 @@ impl Node {
                 match self.forward(leader, &batch, deadline).await {
                     Ok(applied) => {
                         self.forwarded.fetch_add(1, Relaxed);
-                        self.wait_applied(applied.last_version(), deadline).await;
+                        self.wait_applied(applied.index, deadline).await;
                         return Ok(applied);
                     }
                     Err(ForwardError::NotLeader(_)) => {}
@@ -319,6 +384,47 @@ impl Node {
         net.forward(batch, ttl).await
     }
 
+    /// The barrier of a linearizable read: returns once this replica's
+    /// machine holds every write that was acknowledged, on any replica,
+    /// before the call. The caller then reads the local machine.
+    ///
+    /// The leader confirms with a quorum that it still leads and names
+    /// its commit position (Raft's ReadIndex); a follower asks the
+    /// leader for that and waits to have applied it. A replica that
+    /// cannot find a leader with a quorum within the timeout answers
+    /// `NoQuorum` rather than serve what it has: that is the replica
+    /// that was partitioned away, or paused, and does not know it.
+    ///
+    /// Safe from any runtime or thread; it only waits on a channel.
+    pub async fn read_barrier(&self) -> Result<(), ReadError> {
+        let (tx, rx) = oneshot::channel();
+        if self.readers.send(tx).is_err() {
+            return Err(ReadError::Fatal("node is shut down".into()));
+        }
+        match tokio::time::timeout(self.read_timeout + Duration::from_secs(1), rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err(ReadError::Fatal("node is shut down".into())),
+            Err(_) => Err(ReadError::NoQuorum),
+        }
+    }
+
+    /// [`read_barrier`](Self::read_barrier) for a thread outside any
+    /// runtime, giving up after `timeout` (or the node's read timeout).
+    pub fn read_barrier_blocking(&self, timeout: Option<Duration>) -> Result<(), ReadError> {
+        let (tx, rx) = oneshot::channel();
+        if self.readers.send(tx).is_err() {
+            return Err(ReadError::Fatal("node is shut down".into()));
+        }
+        let wait = timeout.unwrap_or(self.read_timeout + Duration::from_secs(1));
+        self.rt.block_on(async {
+            match tokio::time::timeout(wait, rx).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(_)) => Err(ReadError::Fatal("node is shut down".into())),
+                Err(_) => Err(ReadError::NoQuorum),
+            }
+        })
+    }
+
     /// Wait until the local machine has applied up to `version`. A batch
     /// the leader answered for is committed; if this replica is slow to
     /// apply it the write still stands, so the wait is bounded and its
@@ -332,6 +438,70 @@ impl Node {
     pub fn shutdown(self) {
         let _ = self.rt.block_on(self.raft.shutdown());
         self.rt.shutdown_timeout(Duration::from_secs(2));
+    }
+}
+
+/// One read-index round at a time, for everyone waiting.
+struct ReadRound {
+    id: u64,
+    raft: Raft,
+    peers: BTreeMap<u64, String>,
+    applied_log: watch::Receiver<u64>,
+    timeout: Duration,
+    /// Connections for read-index calls, apart from the ones batches are
+    /// forwarded on: a read must not queue behind a write in flight.
+    net: HashMap<u64, Net>,
+}
+
+impl ReadRound {
+    async fn run(&mut self) -> Result<(), ReadError> {
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            // Here first: the leader answers, anyone else says who is.
+            let leader = match read_index(&self.raft).await {
+                Ok(index) => return self.wait_applied(index, deadline).await,
+                Err(ForwardError::NotLeader(l)) => l,
+                Err(ForwardError::Unknown(e)) => return Err(ReadError::Fatal(e)),
+            };
+            if let Some(leader) = leader.filter(|l| *l != self.id) {
+                if let Some(addr) = self.peers.get(&leader) {
+                    let ttl = deadline
+                        .saturating_duration_since(Instant::now())
+                        .clamp(Duration::from_millis(50), Duration::from_secs(1));
+                    let id = self.id;
+                    let net = self
+                        .net
+                        .entry(leader)
+                        .or_insert_with(|| Net::new(id, leader, addr.clone()));
+                    // Whatever goes wrong with the one we asked, the
+                    // answer is the same: ask again, whoever leads then.
+                    if let Ok(index) = net.read_index(ttl).await {
+                        return self.wait_applied(index, deadline).await;
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(ReadError::NoQuorum);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Wait for this machine to have applied the entry at `index`. A
+    /// read index is a promise about the committed log, so the wait
+    /// always ends on a replica that is receiving it; one that is not
+    /// (cut off after the leader answered) gives up at the deadline.
+    async fn wait_applied(&mut self, index: u64, deadline: Instant) -> Result<(), ReadError> {
+        match tokio::time::timeout_at(
+            deadline.into(),
+            self.applied_log.wait_for(|next| *next > index),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) => Err(ReadError::Fatal("state machine is gone".into())),
+            Err(_) => Err(ReadError::NoQuorum),
+        }
     }
 }
 

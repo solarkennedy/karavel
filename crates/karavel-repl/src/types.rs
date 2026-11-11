@@ -42,6 +42,12 @@ impl fmt::Display for Batch {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Applied {
     pub results: Vec<(u8, u64)>,
+    /// The machine's operation index once this entry was applied. A
+    /// replica that forwarded the batch waits for its own machine to
+    /// reach it, so what it reads next is no older than what the leader
+    /// answered from: its own writes are there, and after a conflict so
+    /// is the write that beat it.
+    pub index: u64,
 }
 
 const OK: u8 = 0;
@@ -52,8 +58,9 @@ const DECODE: u8 = 4;
 const CAPACITY: u8 = 5;
 
 impl Applied {
-    pub fn from_results(results: &[Result<u64, ApplyError>]) -> Applied {
+    pub fn from_results(results: &[Result<u64, ApplyError>], index: u64) -> Applied {
         Applied {
+            index,
             results: results
                 .iter()
                 .map(|r| match r {
@@ -80,16 +87,6 @@ impl Applied {
                 _ => Err(ApplyError::Decode("rejected by the applier")),
             })
             .collect()
-    }
-
-    /// The highest version this batch produced, 0 if none.
-    pub fn last_version(&self) -> u64 {
-        self.results
-            .iter()
-            .filter(|(st, _)| *st == OK)
-            .map(|(_, v)| *v)
-            .max()
-            .unwrap_or(0)
     }
 }
 

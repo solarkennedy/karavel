@@ -7,7 +7,7 @@ use bytes::Bytes;
 use karavel_core::state::{ApplyError, ArenaOpts, Key, MachineOpts, Op, Reader, KIND_POD};
 use karavel_k8s_proto::k8s::io::api::core::v1 as core;
 use karavel_k8s_proto::k8s::io::apimachinery::pkg::apis::meta::v1 as meta;
-use karavel_repl::{Node, ReplOpts};
+use karavel_repl::{Node, ReadError, ReplOpts};
 use prost::Message;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -122,6 +122,7 @@ impl Cluster {
         o.election_ms = 250;
         o.keep_entries = self.keep_entries;
         o.propose_timeout = Duration::from_secs(8);
+        o.read_timeout = Duration::from_millis(1500);
         self.nodes
             .insert(id, Node::start(o, machine_opts()).expect("start"));
     }
@@ -342,4 +343,92 @@ fn lagging_replica_catches_up_by_snapshot() {
     // is told to list again rather than handed a history with a hole.
     let mut recs = Vec::new();
     assert!(c.reader(away).records_after(cursor, 10, &mut recs).is_err());
+}
+
+/// A read behind the barrier sees every write acknowledged before it,
+/// on whichever replica it is made; a replica that cannot reach a
+/// quorum refuses rather than answer from what it has.
+#[test]
+fn linearizable_reads() {
+    let mut c = Cluster::new("reads", 2000);
+    let leader = c.leader();
+    let followers: Vec<u64> = c.nodes.keys().copied().filter(|id| *id != leader).collect();
+    c.node(leader).propose(&[put("r", "n0", Some(0))]).unwrap();
+
+    // Write through one replica, read at once on each of the others.
+    // Without the barrier the followers are a few entries behind as
+    // often as not.
+    let mut behind_without = 0;
+    let mut version = 1;
+    for i in 0..300u64 {
+        let via = [leader, followers[0], followers[1]][(i % 3) as usize];
+        let r = c
+            .node(via)
+            .propose(&[put("r", &format!("n{i}"), None)])
+            .unwrap();
+        version = *r[0].as_ref().unwrap();
+        for id in c.nodes.keys() {
+            if c.reader(*id).rv(&key("r")) != Some(version) {
+                behind_without += 1;
+            }
+        }
+        for id in c.nodes.keys() {
+            c.node(*id).read_barrier_blocking(None).unwrap();
+            assert_eq!(
+                c.reader(*id).rv(&key("r")),
+                Some(version),
+                "replica {id} read behind the barrier and missed a write acknowledged through {via}"
+            );
+        }
+    }
+    println!("reads without the barrier that were behind: {behind_without} of 900");
+
+    // Many readers at once share rounds.
+    let rounds0 = c
+        .node(followers[0])
+        .read_rounds
+        .load(std::sync::atomic::Ordering::Relaxed);
+    std::thread::scope(|s| {
+        for _ in 0..64 {
+            s.spawn(|| {
+                for _ in 0..20 {
+                    c.node(followers[0]).read_barrier_blocking(None).unwrap();
+                }
+            });
+        }
+    });
+    let rounds = c
+        .node(followers[0])
+        .read_rounds
+        .load(std::sync::atomic::Ordering::Relaxed)
+        - rounds0;
+    assert!(
+        rounds < 1280,
+        "1280 reads took {rounds} rounds: nothing was shared"
+    );
+
+    // The leader alone: it still holds the data and still believes it
+    // leads for a while, but it cannot prove it, so it does not answer.
+    c.stop(followers[0]);
+    c.stop(followers[1]);
+    let t = Instant::now();
+    assert_eq!(
+        c.node(leader).read_barrier_blocking(None),
+        Err(ReadError::NoQuorum)
+    );
+    assert!(t.elapsed() < Duration::from_secs(4));
+    assert_eq!(c.reader(leader).rv(&key("r")), Some(version));
+
+    // One follower back is a quorum again.
+    c.start(followers[0]);
+    let t = Instant::now();
+    while c.node(followers[0]).read_barrier_blocking(None).is_err() {
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "no quorum after a follower returned"
+        );
+    }
+    assert_eq!(c.reader(followers[0]).rv(&key("r")), Some(version));
+    let l = c.leader();
+    c.node(l).read_barrier_blocking(None).unwrap();
 }

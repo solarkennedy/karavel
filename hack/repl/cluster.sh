@@ -7,6 +7,9 @@
 # Usage: hack/repl/cluster.sh start <run-dir>            all three
 #        hack/repl/cluster.sh start-one <run-dir> <i>    one (again, after a kill)
 #        hack/repl/cluster.sh kill <run-dir> <i>         kill -9 replica i
+#        hack/repl/cluster.sh pause|resume <run-dir> <i> SIGSTOP / SIGCONT replica i (a replica
+#                                                        that stops hearing and being heard, then
+#                                                        wakes believing nothing has changed)
 #        hack/repl/cluster.sh leader <run-dir>           print the leading replica's number
 #        hack/repl/cluster.sh status <run-dir>           each replica's last status line
 #        hack/repl/cluster.sh stop <run-dir>
@@ -27,13 +30,13 @@ start_one() {
     >> "$RUN/logs/gw-$i.log" 2>&1 &
   echo $! > "$RUN/gw-$i.pid"
 }
+# The replica that says it is leading, among those that answer (a killed
+# or paused one does not).
 leader() {
   local i
-  for _ in $(seq 1 100); do
+  for _ in $(seq 1 150); do
     for i in 1 2 3; do
-      # The last word on leadership each replica has printed.
-      if [ "$(grep -E "^replica $i: (leading|no longer leading)" "$RUN/logs/gw-$i.log" 2>/dev/null | tail -1)" = "replica $i: leading" ] \
-         && kill -0 "$(cat "$RUN/gw-$i.pid" 2>/dev/null)" 2>/dev/null; then echo "$i"; return 0; fi
+      [ "$(curl -s --max-time 0.3 "http://127.0.0.1:645$i/karavel/replica" 2>/dev/null | jq -r '.leading' 2>/dev/null)" = true ] && { echo "$i"; return 0; }
     done
     sleep 0.1
   done
@@ -48,6 +51,8 @@ start)
   ;;
 start-one) RUN=$(cd "$RUN" && pwd); start_one "$3";;
 kill) kill -9 "$(cat "$RUN/gw-$3.pid")" 2>/dev/null || true;;
+pause) kill -STOP "$(cat "$RUN/gw-$3.pid")" 2>/dev/null || true;;
+resume) kill -CONT "$(cat "$RUN/gw-$3.pid")" 2>/dev/null || true;;
 leader) leader;;
 status)
   for i in 1 2 3; do
@@ -63,5 +68,5 @@ stop)
   done
   echo stopped
   ;;
-*) echo "usage: $0 start|start-one|kill|leader|status|stop <run-dir> [i]" >&2; exit 2;;
+*) echo "usage: $0 start|start-one|kill|pause|resume|leader|status|stop <run-dir> [i]" >&2; exit 2;;
 esac
