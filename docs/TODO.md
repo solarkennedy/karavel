@@ -41,10 +41,15 @@ fixes behaviour gets a check that fails first.
 
 ## 2. Scheduler
 
-- [ ] 2.1 **Topology spread and inter-pod affinity from live pods**
-      (implemented in the scheduler, not fed by the gateway).
-- [ ] 2.2 **Deferred selectors:** `namespaceSelector`, `matchLabelKeys`,
-      `NotIn` / `Exists` / `DoesNotExist`, every node-affinity term.
+- [x] 2.1 **Topology spread and inter-pod affinity from live pods.**
+      Done 2026-11-11 (`karavel-gateway/src/sched.rs`;
+      `hack/north/constraints.sh`). Left: counts follow binds and
+      deletes, not later label changes on pods or nodes.
+- [ ] 2.2 **Deferred selectors.** Done with 2.1: `NotIn` / `Exists` /
+      `DoesNotExist`, `matchLabelKeys`, `mismatchLabelKeys` on pod
+      affinity and spread selectors. Still to do: `namespaceSelector`,
+      `minDomains`, every node-affinity term (only the first is read)
+      and its operators beyond `In`.
 - [ ] 2.3 **`hostPort` and volume filters** (volume binding, zone,
       limits), or a clean hand-off to the stock scheduler for pods that
       need them.

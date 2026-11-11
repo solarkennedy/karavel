@@ -56,6 +56,27 @@ impl SpreadIndex {
         (self.groups.len() - 1) as u32
     }
 
+    /// Make room in every group for the domains its topology key has
+    /// come to have since the group was registered (nodes are added to a
+    /// running cluster; the benchmark's table is built once). A new
+    /// domain holds no member, so it is the group's minimum. Between
+    /// scheduling cycles only: nothing reads the counters meanwhile.
+    pub fn sync_domains(&mut self, nodes: &NodeTable) {
+        for g in &mut self.groups {
+            let want = nodes.topology(g.key).domains as usize;
+            let have = g.counts.len();
+            if want > have {
+                g.counts.extend((have..want).map(|_| AtomicU32::new(0)));
+                let hist = g.hist.get_mut().unwrap();
+                if hist.is_empty() {
+                    hist.push(0);
+                }
+                hist[0] += (want - have) as u32;
+                *g.min.get_mut() = 0;
+            }
+        }
+    }
+
     #[inline]
     pub fn group(&self, g: u32) -> &SpreadGroup {
         &self.groups[g as usize]
@@ -66,7 +87,10 @@ impl SpreadIndex {
         if domain == NO_DOMAIN {
             return 0;
         }
-        self.groups[g as usize].counts[domain as usize].load(Relaxed)
+        self.groups[g as usize]
+            .counts
+            .get(domain as usize)
+            .map_or(0, |c| c.load(Relaxed))
     }
 
     /// Minimum count over all domains of the group. O(1).

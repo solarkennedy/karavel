@@ -12,20 +12,29 @@
 //! went away), so no node is ever overcommitted by this scheduler.
 //!
 //! Scope today: resource requests, `nodeSelector`, required node affinity
-//! `In` terms, tolerations, Ready and unschedulable flags. Topology spread
-//! and inter-pod affinity are implemented in the scheduler but not yet
-//! fed from live pods; priorities and preemption are not implemented
-//! (COMPATIBILITY.md). Pods naming another scheduler are left alone.
+//! `In` terms, tolerations, Ready and unschedulable flags, and the
+//! constraints between pods: `topologySpreadConstraints` and
+//! `podAffinity` / `podAntiAffinity`, required and preferred, own and
+//! symmetric. Those are counters per (namespaces, selector, topology
+//! key) kept in `karavel_core::sched::SpreadIndex`; this file registers a
+//! group the first time a pod names one, counts into it the bound pods
+//! that match (those already there, then each as it is bound or goes),
+//! and re-checks the hard ones under the binder's lock before a write.
+//! Priorities and preemption are not implemented (COMPATIBILITY.md).
+//! Pods naming another scheduler are left alone.
 
 use crate::store::{EventType, Filter, Store, WatchErr, WatchRx, EVENT, NODE, POD};
 use karavel_core::sched::{
-    quantity, Binder, Binding, Effect, NodeSpec, NodeTable, PodRequest, PodTable, Resources,
-    Scheduler, SchedulerConfig, SpreadIndex, Taint, Toleration, Verdict,
+    quantity, AffinityTerm, Binder, Binding, Effect, NodeSpec, NodeTable, PodRequest, PodTable,
+    Resources, Scheduler, SchedulerConfig, SpreadConstraint, SpreadIndex, SymTerm, Taint,
+    Toleration, Verdict, NO_DOMAIN,
 };
 use karavel_k8s_proto::k8s::io::api::core::v1 as core;
+use karavel_k8s_proto::k8s::io::apimachinery::pkg::apis::meta::v1 as metav1;
 use prost::Message;
 use rustc_hash::FxHashMap;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -123,6 +132,272 @@ struct Pending {
     toleration_set: u32,
     attempts: u32,
     next_try: Instant,
+    between: Arc<Between>,
+}
+
+/// One requirement of a label selector, values sorted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Req {
+    key: String,
+    /// `In` or `NotIn` with `values`; `Exists` or `DoesNotExist` without.
+    op: &'static str,
+    values: Vec<String>,
+}
+
+/// A label selector as a pod carries one (`matchLabels` and
+/// `matchExpressions`), in one canonical form, so that two pods naming
+/// the same pods name the same group.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Sel(Vec<Req>);
+
+impl Sel {
+    /// `Ok(None)`: no selector, which matches no pod. `Err`: an operator
+    /// this does not know.
+    fn of(ls: Option<&metav1::LabelSelector>) -> Result<Option<Sel>, String> {
+        let Some(ls) = ls else {
+            return Ok(None);
+        };
+        let mut reqs: Vec<Req> = ls
+            .match_labels
+            .iter()
+            .map(|(k, v)| Req {
+                key: k.clone(),
+                op: "In",
+                values: vec![v.clone()],
+            })
+            .collect();
+        for e in &ls.match_expressions {
+            let op = match e.operator.as_deref() {
+                Some("In") => "In",
+                Some("NotIn") => "NotIn",
+                Some("Exists") => "Exists",
+                Some("DoesNotExist") => "DoesNotExist",
+                other => return Err(format!("label selector operator {other:?}")),
+            };
+            let mut values = e.values.clone();
+            values.sort();
+            values.dedup();
+            reqs.push(Req {
+                key: e.key.clone().unwrap_or_default(),
+                op,
+                values,
+            });
+        }
+        let mut sel = Sel(reqs);
+        sel.canon();
+        Ok(Some(sel))
+    }
+
+    fn canon(&mut self) {
+        self.0
+            .sort_by(|a, b| (&a.key, a.op, &a.values).cmp(&(&b.key, b.op, &b.values)));
+        self.0.dedup();
+    }
+
+    /// One more requirement: the label `key` is, or is not, `value`
+    /// (`matchLabelKeys`, `mismatchLabelKeys`).
+    fn and(&mut self, key: &str, value: &str, equal: bool) {
+        self.0.push(Req {
+            key: key.to_string(),
+            op: if equal { "In" } else { "NotIn" },
+            values: vec![value.to_string()],
+        });
+        self.canon();
+    }
+
+    fn matches(&self, labels: &BTreeMap<String, String>) -> bool {
+        self.0.iter().all(|r| {
+            let has = labels.get(&r.key);
+            match r.op {
+                "In" => has.is_some_and(|v| r.values.contains(v)),
+                "NotIn" => has.is_none_or(|v| !r.values.contains(v)),
+                "Exists" => has.is_some(),
+                _ => has.is_none(),
+            }
+        })
+    }
+
+    /// The pods of `ns` this selects, for counting the ones already
+    /// bound when a group is first registered: through the label index
+    /// when the selector has an equality in it.
+    fn list(&self, store: &Store, ns: &str) -> Vec<Arc<crate::store::Obj>> {
+        let exact = self
+            .0
+            .iter()
+            .find(|r| r.op == "In" && r.values.len() == 1)
+            .and_then(|r| {
+                crate::selector::LabelSelector::parse(&format!("{}={}", r.key, r.values[0])).ok()
+            });
+        let filter = Filter {
+            labels: exact,
+            fields: None,
+        };
+        let (_, pods) = store.list(POD, Some(ns), &filter);
+        pods.into_iter()
+            .filter(|p| self.matches(&p.meta.labels))
+            .collect()
+    }
+}
+
+/// A `topologySpreadConstraints` entry.
+#[derive(Debug, Clone, PartialEq)]
+struct SpreadSpec {
+    sel: Sel,
+    key: String,
+    max_skew: u32,
+    hard: bool,
+}
+
+/// A `podAffinity` or `podAntiAffinity` term: the pods it names
+/// (`namespaces`, sorted, the carrier's own when the term lists none;
+/// `sel`), where (`key`), which way, and required (`weight` `None`) or
+/// preferred.
+#[derive(Debug, Clone, PartialEq)]
+struct TermSpec {
+    namespaces: Vec<String>,
+    sel: Sel,
+    key: String,
+    anti: bool,
+    weight: Option<i32>,
+}
+
+/// What a pod asks of the pods around it, and what it offers them: its
+/// labels.
+#[derive(Debug, Default)]
+struct Between {
+    labels: BTreeMap<String, String>,
+    spread: Vec<SpreadSpec>,
+    terms: Vec<TermSpec>,
+    /// A constraint this scheduler does not implement: the pod is left
+    /// pending and says so, rather than placed as if it had not asked.
+    unsupported: Option<String>,
+}
+
+impl Between {
+    fn of(ns: &str, labels: &BTreeMap<String, String>, spec: &core::PodSpec) -> Between {
+        let mut b = Between {
+            labels: labels.clone(),
+            ..Default::default()
+        };
+        let unsupported = |b: &mut Between, what: String| {
+            b.unsupported.get_or_insert(what);
+        };
+        for c in &spec.topology_spread_constraints {
+            let mut sel = match Sel::of(c.label_selector.as_ref()) {
+                Ok(Some(s)) => s,
+                // No selector counts no pod: nothing to keep even.
+                Ok(None) => continue,
+                Err(e) => {
+                    unsupported(&mut b, format!("topologySpreadConstraints: {e}"));
+                    continue;
+                }
+            };
+            for k in &c.match_label_keys {
+                if let Some(v) = labels.get(k) {
+                    sel.and(k, v, true);
+                }
+            }
+            if c.min_domains.is_some_and(|m| m > 1) {
+                unsupported(&mut b, "topologySpreadConstraints: minDomains".into());
+            }
+            b.spread.push(SpreadSpec {
+                sel,
+                key: c.topology_key.clone().unwrap_or_default(),
+                max_skew: c.max_skew.unwrap_or(1).max(1) as u32,
+                hard: c.when_unsatisfiable.as_deref() != Some("ScheduleAnyway"),
+            });
+        }
+        let Some(aff) = &spec.affinity else {
+            return b;
+        };
+        let term = |b: &mut Between, t: &core::PodAffinityTerm, anti: bool, weight: Option<i32>| {
+            if t.namespace_selector.is_some() {
+                unsupported(b, "pod affinity: namespaceSelector".into());
+                return;
+            }
+            let mut sel = match Sel::of(t.label_selector.as_ref()) {
+                Ok(Some(s)) => s,
+                Ok(None) => return,
+                Err(e) => {
+                    unsupported(b, format!("pod affinity: {e}"));
+                    return;
+                }
+            };
+            for k in &t.match_label_keys {
+                if let Some(v) = labels.get(k) {
+                    sel.and(k, v, true);
+                }
+            }
+            for k in &t.mismatch_label_keys {
+                if let Some(v) = labels.get(k) {
+                    sel.and(k, v, false);
+                }
+            }
+            let mut namespaces = if t.namespaces.is_empty() {
+                vec![ns.to_string()]
+            } else {
+                t.namespaces.clone()
+            };
+            namespaces.sort();
+            namespaces.dedup();
+            b.terms.push(TermSpec {
+                namespaces,
+                sel,
+                key: t.topology_key.clone().unwrap_or_default(),
+                anti,
+                weight,
+            });
+        };
+        if let Some(a) = &aff.pod_affinity {
+            for t in &a.required_during_scheduling_ignored_during_execution {
+                term(&mut b, t, false, None);
+            }
+            for w in &a.preferred_during_scheduling_ignored_during_execution {
+                if let Some(t) = &w.pod_affinity_term {
+                    term(&mut b, t, false, Some(w.weight.unwrap_or(1)));
+                }
+            }
+        }
+        if let Some(a) = &aff.pod_anti_affinity {
+            for t in &a.required_during_scheduling_ignored_during_execution {
+                term(&mut b, t, true, None);
+            }
+            for w in &a.preferred_during_scheduling_ignored_during_execution {
+                if let Some(t) = &w.pod_affinity_term {
+                    term(&mut b, t, true, Some(w.weight.unwrap_or(1)));
+                }
+            }
+        }
+        b
+    }
+}
+
+/// A group of the spread index that counts, per domain of `key`, the
+/// bound pods in `namespaces` that `sel` selects. A spread constraint
+/// and an affinity term naming the same pods over the same key share
+/// one.
+struct MatchGroup {
+    namespaces: Vec<String>,
+    sel: Sel,
+    key: String,
+    group: u32,
+}
+
+/// A group that counts, per domain, the bound pods *carrying* a term:
+/// what a pod the term selects has to respect (the symmetric side).
+struct TermRec {
+    spec: TermSpec,
+    carrier: u32,
+}
+
+/// A bound pod as the scheduler accounts for it: where, what it holds
+/// there, and the (group, domain) counters it was counted into, which
+/// are given back when it goes.
+struct Bound {
+    slot: u32,
+    gen: u32,
+    req: Resources,
+    counted: Vec<(u32, u32)>,
 }
 
 struct Live {
@@ -136,9 +411,11 @@ struct Live {
     slot_gen: Vec<u32>,
     pods: PodTable,
     spread: SpreadIndex,
+    groups: Vec<MatchGroup>,
+    terms: Vec<TermRec>,
     pending: FxHashMap<PodKey, Pending>,
-    /// Bound pods whose requests are reserved: node slot, slot generation.
-    bound: FxHashMap<PodKey, (u32, u32, Resources)>,
+    /// Bound pods whose requests are reserved.
+    bound: FxHashMap<PodKey, Bound>,
     node_rx: Option<WatchRx>,
     pod_rx: Option<WatchRx>,
     nodes_changed: bool,
@@ -265,6 +542,8 @@ impl Live {
             slot_gen: Vec::new(),
             pods: PodTable::new(),
             spread: SpreadIndex::new(),
+            groups: Vec::new(),
+            terms: Vec::new(),
             pending: FxHashMap::default(),
             bound: FxHashMap::default(),
             node_rx: None,
@@ -278,6 +557,9 @@ impl Live {
     fn resync(&mut self) {
         self.nodes = NodeTable::new();
         self.slot_gen.clear();
+        self.spread = SpreadIndex::new();
+        self.groups.clear();
+        self.terms.clear();
         self.pending.clear();
         self.bound.clear();
         let (nodes, node_rx) = self
@@ -318,6 +600,8 @@ impl Live {
                 if slot as usize >= self.slot_gen.len() {
                     self.slot_gen.resize(slot as usize + 1, 0);
                 }
+                // A node may bring a zone, or a host, no group has seen.
+                self.spread.sync_domains(&self.nodes);
             }
         }
         self.stats.nodes.store(self.nodes.live() as u64, Relaxed);
@@ -331,9 +615,12 @@ impl Live {
         );
         if ty == EventType::Deleted {
             self.pending.remove(&key);
-            if let Some((slot, gen, req)) = self.bound.remove(&key) {
-                if self.slot_gen.get(slot as usize) == Some(&gen) {
-                    self.nodes.release(slot, &req);
+            if let Some(b) = self.bound.remove(&key) {
+                if self.slot_gen.get(b.slot as usize) == Some(&b.gen) {
+                    self.nodes.release(b.slot, &b.req);
+                }
+                for (g, d) in b.counted {
+                    self.spread.on_unbind(g, d);
                 }
             }
             return;
@@ -363,8 +650,30 @@ impl Live {
                     if !self.nodes.reserve(slot, &req) {
                         self.nodes.force_reserve(slot, &req);
                     }
-                    self.bound
-                        .insert(key, (slot, self.slot_gen[slot as usize], req));
+                    // It counts toward every group that selects it, and
+                    // toward the terms it carries, which are registered
+                    // here if this is the first pod seen with them.
+                    let between = Between::of(&key.0, &obj.meta.labels, &spec);
+                    let carried: Vec<u32> = between
+                        .terms
+                        .iter()
+                        .filter_map(|t| self.term_for(t))
+                        .collect();
+                    let counted =
+                        self.domains(slot, self.member_of(&key.0, &between.labels, &carried));
+                    for &(g, d) in &counted {
+                        self.spread.on_bind(g, d);
+                    }
+                    let gen = self.slot_gen[slot as usize];
+                    self.bound.insert(
+                        key,
+                        Bound {
+                            slot,
+                            gen,
+                            req,
+                            counted,
+                        },
+                    );
                 }
             }
             return;
@@ -426,9 +735,11 @@ impl Live {
             .collect();
         let toleration_set = self.pods.intern_tolerations(tolerations);
         let attempts = self.pending.get(&key).map(|p| p.attempts).unwrap_or(0);
+        let between = Arc::new(Between::of(&key.0, &obj.meta.labels, &spec));
         self.pending.insert(
             key,
             Pending {
+                between,
                 rv: obj.rv,
                 uid,
                 req: requests(&spec),
@@ -438,6 +749,85 @@ impl Live {
                 next_try: Instant::now(),
             },
         );
+    }
+
+    /// The group counting, per domain of `key`, the bound pods of
+    /// `namespaces` that `sel` selects; registered on first use, with the
+    /// pods already bound counted in. `None`: no node carries `key`, so
+    /// there is no domain to count in.
+    fn group_for(&mut self, namespaces: &[String], sel: &Sel, key: &str) -> Option<u32> {
+        if let Some(g) = self
+            .groups
+            .iter()
+            .find(|g| g.namespaces == namespaces && g.sel == *sel && g.key == key)
+        {
+            return Some(g.group);
+        }
+        let kid = self.nodes.topology_key(key)?;
+        let group = self.spread.register(&self.nodes, kid);
+        self.groups.push(MatchGroup {
+            namespaces: namespaces.to_vec(),
+            sel: sel.clone(),
+            key: key.to_string(),
+            group,
+        });
+        // The pods this scheduler already accounts for as bound, and
+        // only those: one it has not seen bound yet is counted when its
+        // event arrives, with this group among those that select it.
+        for ns in namespaces {
+            for p in sel.list(&self.store, ns) {
+                let k: PodKey = (Arc::from(ns.as_str()), Arc::from(p.meta.name.as_str()));
+                if let Some(b) = self.bound.get_mut(&k) {
+                    let d = self.nodes.topology(kid).domain_of[b.slot as usize];
+                    if d != NO_DOMAIN {
+                        self.spread.on_bind(group, d);
+                        b.counted.push((group, d));
+                    }
+                }
+            }
+        }
+        Some(group)
+    }
+
+    /// The group counting the bound pods that carry term `t`.
+    fn term_for(&mut self, t: &TermSpec) -> Option<u32> {
+        if let Some(r) = self.terms.iter().find(|r| r.spec == *t) {
+            return Some(r.carrier);
+        }
+        let kid = self.nodes.topology_key(&t.key)?;
+        let carrier = self.spread.register(&self.nodes, kid);
+        self.terms.push(TermRec {
+            spec: t.clone(),
+            carrier,
+        });
+        Some(carrier)
+    }
+
+    /// The groups a pod of `ns` with `labels` counts toward: those that
+    /// select it, and the terms it carries.
+    fn member_of(&self, ns: &str, labels: &BTreeMap<String, String>, carried: &[u32]) -> Vec<u32> {
+        let mut m: Vec<u32> = self
+            .groups
+            .iter()
+            .filter(|g| g.namespaces.iter().any(|n| n == ns) && g.sel.matches(labels))
+            .map(|g| g.group)
+            .chain(carried.iter().copied())
+            .collect();
+        m.sort_unstable();
+        m.dedup();
+        m
+    }
+
+    /// Each group with the domain a pod on `slot` is in for it.
+    fn domains(&self, slot: u32, groups: Vec<u32>) -> Vec<(u32, u32)> {
+        groups
+            .into_iter()
+            .map(|g| {
+                let key = self.spread.group(g).key;
+                (g, self.nodes.topology(key).domain_of[slot as usize])
+            })
+            .filter(|&(_, d)| d != NO_DOMAIN)
+            .collect()
     }
 
     /// Drain the cursors, waiting at most `wait` for the first event.
@@ -559,35 +949,119 @@ impl Live {
             return;
         }
         keys.sort();
+        // What the pods ask of each other, first: every group and term a
+        // pod of this cycle names is registered before any membership is
+        // worked out, so a pod counts toward a group another pod of the
+        // same cycle brought.
+        let between: Vec<Arc<Between>> = keys
+            .iter()
+            .map(|k| self.pending[k].between.clone())
+            .collect();
+        // Per pod: its constraints against registered groups, or why it
+        // cannot be placed at all.
+        type Asked = (Vec<SpreadConstraint>, Vec<AffinityTerm>, Vec<u32>);
+        let mut asked: Vec<Result<Asked, String>> = Vec::with_capacity(keys.len());
+        for (k, b) in keys.iter().zip(&between) {
+            if let Some(what) = &b.unsupported {
+                asked.push(Err(format!("{what} is not supported by this scheduler")));
+                continue;
+            }
+            let own_ns = vec![k.0.to_string()];
+            let mut spread = Vec::new();
+            let mut affinity = Vec::new();
+            let mut carried = Vec::new();
+            let mut cannot = None;
+            for c in &b.spread {
+                match self.group_for(&own_ns, &c.sel, &c.key) {
+                    Some(group) => spread.push(SpreadConstraint {
+                        group,
+                        max_skew: c.max_skew,
+                        hard: c.hard,
+                    }),
+                    // Upstream filters out every node without the key.
+                    None if c.hard => {
+                        cannot = Some(format!("no node has the topology key {}", c.key))
+                    }
+                    None => {}
+                }
+            }
+            for t in &b.terms {
+                match self.group_for(&t.namespaces, &t.sel, &t.key) {
+                    Some(group) => {
+                        affinity.push(AffinityTerm {
+                            group,
+                            anti: t.anti,
+                            weight: t.weight,
+                            self_match: t.namespaces.iter().any(|n| **n == *k.0)
+                                && t.sel.matches(&b.labels),
+                        });
+                        carried.extend(self.term_for(t));
+                    }
+                    // Required affinity to pods in a domain no node has.
+                    None if !t.anti && t.weight.is_none() => {
+                        cannot = Some(format!("no node has the topology key {}", t.key))
+                    }
+                    None => {}
+                }
+            }
+            asked.push(match cannot {
+                Some(why) => Err(why),
+                None => Ok((spread, affinity, carried)),
+            });
+        }
         let reqs: Vec<PodRequest> = keys
             .iter()
             .enumerate()
             .map(|(i, k)| {
                 let p = &self.pending[k];
+                let mut required: Vec<Vec<u32>> = p
+                    .required
+                    .iter()
+                    .map(|term| {
+                        term.iter()
+                            .filter_map(|kv| self.nodes.label_kv.lookup(kv))
+                            .collect()
+                    })
+                    .collect();
+                let (spread, affinity, carried) = match &asked[i] {
+                    Ok(a) => a.clone(),
+                    Err(_) => {
+                        // An empty OR: no node satisfies it.
+                        required.push(Vec::new());
+                        Default::default()
+                    }
+                };
+                let b = &between[i];
                 PodRequest {
                     id: i as u32,
                     req: p.req,
-                    required: p
-                        .required
-                        .iter()
-                        .map(|term| {
-                            term.iter()
-                                .filter_map(|kv| self.nodes.label_kv.lookup(kv))
-                                .collect()
-                        })
-                        .collect(),
+                    required,
                     preferred: vec![],
                     toleration_set: p.toleration_set,
-                    spread: vec![],
-                    member_of: vec![],
-                    affinity: vec![],
-                    sym: vec![],
+                    spread,
+                    member_of: self.member_of(&k.0, &b.labels, &carried),
+                    affinity,
+                    // Terms that bound pods carry and that select this one.
+                    sym: self
+                        .terms
+                        .iter()
+                        .filter(|t| {
+                            t.spec.namespaces.iter().any(|n| **n == *k.0)
+                                && t.spec.sel.matches(&b.labels)
+                        })
+                        .map(|t| SymTerm {
+                            group: t.carrier,
+                            anti: t.spec.anti,
+                            weight: t.spec.weight,
+                        })
+                        .collect(),
                 }
             })
             .collect();
         let binder = StoreBinder {
             store: &self.store,
             nodes: &self.nodes,
+            spread: &self.spread,
             keys: &keys,
             rvs: keys.iter().map(|k| self.pending[k].rv).collect(),
             lock: Mutex::new(()),
@@ -600,7 +1074,7 @@ impl Live {
         let mut unschedulable = 0u64;
         // Pods found unschedulable on their first attempt get the
         // PodScheduled=False condition upstream's scheduler sets, once.
-        let mut marks: Vec<(PodKey, u64)> = Vec::new();
+        let mut marks: Vec<(PodKey, u64, Option<String>)> = Vec::new();
         let mut scheduled: Vec<(PodKey, String, String)> = Vec::new();
         for (i, k) in keys.iter().enumerate() {
             match outcome[i] {
@@ -613,8 +1087,18 @@ impl Live {
                             self.nodes.name(slot).to_string(),
                         ));
                     }
-                    self.bound
-                        .insert(k.clone(), (slot, self.slot_gen[slot as usize], p.req));
+                    // The binder counted it into its groups as it bound it.
+                    let counted = self.domains(slot, reqs[i].member_of.clone());
+                    let gen = self.slot_gen[slot as usize];
+                    self.bound.insert(
+                        k.clone(),
+                        Bound {
+                            slot,
+                            gen,
+                            req: p.req,
+                            counted,
+                        },
+                    );
                 }
                 Some(Err(())) => {
                     // The conditional write lost: the pod changed under us.
@@ -637,15 +1121,25 @@ impl Live {
                     p.next_try = Instant::now() + self.opts.retry_after;
                     unschedulable += 1;
                     if p.attempts == 1 {
-                        marks.push((k.clone(), p.rv));
+                        marks.push((k.clone(), p.rv, asked[i].as_ref().err().cloned()));
                     }
                 }
             }
         }
-        if !marks.is_empty() {
-            let n = self.nodes.len();
-            let message = format!("0/{n} nodes are available: no node fits the pod's constraints.");
-            let results = self.store.mark_unschedulable(&marks, &message);
+        // One write per distinct reason: nearly always the one.
+        let n = self.nodes.len();
+        let mut by_reason: BTreeMap<String, Vec<(PodKey, u64)>> = BTreeMap::new();
+        for (k, rv, why) in marks {
+            let message = match why {
+                Some(why) => format!("0/{n} nodes are available: {why}."),
+                None => {
+                    format!("0/{n} nodes are available: no node fits the pod's constraints.")
+                }
+            };
+            by_reason.entry(message).or_default().push((k, rv));
+        }
+        for (message, marks) in &by_reason {
+            let results = self.store.mark_unschedulable(marks, message);
             for ((k, _), r) in marks.iter().zip(results) {
                 // The pod moved on under us; the next intake refines it.
                 if let (Ok(rv), Some(p)) = (r, self.pending.get_mut(k)) {
@@ -653,13 +1147,13 @@ impl Live {
                 }
             }
             if self.opts.events {
-                for (k, _) in &marks {
+                for (k, _) in marks {
                     let uid = self
                         .pending
                         .get(k)
                         .map(|p| p.uid.clone())
                         .unwrap_or_default();
-                    self.event(k, &uid, "Warning", "FailedScheduling", &message);
+                    self.event(k, &uid, "Warning", "FailedScheduling", message);
                 }
             }
         }
@@ -681,10 +1175,12 @@ impl Live {
     }
 }
 
-/// The apply side: capacity under one lock, then the conditional write.
+/// The apply side: capacity and the hard constraints between pods under
+/// one lock, then the conditional write.
 struct StoreBinder<'a> {
     store: &'a Store,
     nodes: &'a NodeTable,
+    spread: &'a SpreadIndex,
     keys: &'a [PodKey],
     rvs: Vec<u64>,
     lock: Mutex<()>,
@@ -693,13 +1189,51 @@ struct StoreBinder<'a> {
     stats: &'a LiveStats,
 }
 
+impl StoreBinder<'_> {
+    fn domain(&self, group: u32, node: u32) -> u32 {
+        let key = self.spread.group(group).key;
+        self.nodes.topology(key).domain_of[node as usize]
+    }
+
+    /// What the scheduler threads filtered on, against the counters as
+    /// they are now, with every earlier binding of this cycle in them:
+    /// the skew of each DoNotSchedule constraint, and no member of an
+    /// anti-affinity group in the node's domain. Under the lock.
+    fn between_ok(&self, b: &Binding) -> bool {
+        b.hard_spread.iter().all(|c| {
+            let d = self.domain(c.group, b.node);
+            d != NO_DOMAIN && self.spread.count(c.group, d) < self.spread.min(c.group) + c.max_skew
+        }) && b.anti_groups.iter().all(|&g| {
+            let d = self.domain(g, b.node);
+            d == NO_DOMAIN || self.spread.count(g, d) == 0
+        })
+    }
+
+    fn count(&self, b: &Binding, bind: bool) {
+        for &g in &b.member_of {
+            let d = self.domain(g, b.node);
+            if bind {
+                self.spread.on_bind(g, d);
+            } else {
+                self.spread.on_unbind(g, d);
+            }
+        }
+    }
+}
+
 impl Binder for StoreBinder<'_> {
     fn bind(&self, batch: &[Binding], out: &mut Vec<Verdict>) {
         let mut reserved: Vec<bool> = Vec::with_capacity(batch.len());
         {
             let _g = self.lock.lock().unwrap();
             for b in batch {
-                reserved.push(self.nodes.reserve(b.node, &b.req));
+                let ok = self.between_ok(b) && self.nodes.reserve(b.node, &b.req);
+                if ok {
+                    // Counted now, so the next binding sees it; given
+                    // back below if the write does not go through.
+                    self.count(b, true);
+                }
+                reserved.push(ok);
             }
         }
         let binds: Vec<crate::store::Bind> = batch
@@ -738,6 +1272,8 @@ impl Binder for StoreBinder<'_> {
                     let (ns, name) = &self.keys[b.pod as usize];
                     eprintln!("scheduler: bind of {ns}/{name} dropped: {e:?}");
                     self.nodes.release(b.node, &b.req);
+                    let _g = self.lock.lock().unwrap();
+                    self.count(b, false);
                     outcome[b.pod as usize] = Some(Err(()));
                     out.push(Verdict::Dropped);
                 }
@@ -932,6 +1468,306 @@ mod tests {
         wait(&store, || store.stats.pods_bound.load(Relaxed) >= 8); // the pinned pod was the 7th
         assert!(!bound("big").is_empty());
         assert_eq!(sched.stats.dropped.load(Relaxed), 0);
+        sched.stop();
+    }
+
+    // ---- Constraints between pods, fed from the pods that exist ----------
+
+    fn znode(name: &str, zone: &str, cpu: &str) -> Value {
+        json!({
+            "metadata": {"name": name, "labels": {"zone": zone, "host": name}},
+            "status": {
+                "allocatable": {"cpu": cpu, "memory": "64Gi", "pods": "100"},
+                "conditions": [{"type": "Ready", "status": "True"}],
+            },
+        })
+    }
+
+    fn lpod(name: &str, app: &str) -> Value {
+        json!({
+            "metadata": {"name": name, "labels": {"app": app}},
+            "spec": {"containers": [{"name": "c", "image": "x",
+                "resources": {"requests": {"cpu": "100m", "memory": "10Mi"}}}]},
+        })
+    }
+
+    fn node_of(store: &Store, name: &str) -> String {
+        store
+            .get(POD, "default", name)
+            .map(|o| o.meta.node_name.clone())
+            .unwrap_or_default()
+    }
+
+    fn unschedulable(store: &Store, name: &str) -> bool {
+        store.get(POD, "default", name).is_some_and(|o| {
+            let v: Value = serde_json::from_slice(&o.json()).unwrap();
+            o.meta.node_name.is_empty()
+                && v["status"]["conditions"].as_array().is_some_and(|c| {
+                    c.iter()
+                        .any(|c| c["type"] == "PodScheduled" && c["status"] == "False")
+                })
+        })
+    }
+
+    /// `topologySpreadConstraints`, DoNotSchedule: nine pods over three
+    /// zones go three to a zone, though one zone's node is sixteen times
+    /// the size of the others and would otherwise take them all. A pod
+    /// bound by someone else counts; a deleted one stops counting.
+    #[test]
+    fn spreads_over_zones() {
+        let store = Arc::new(Store::new());
+        store.create(NODE, "", znode("a1", "a", "64")).unwrap();
+        store.create(NODE, "", znode("b1", "b", "4")).unwrap();
+        store.create(NODE, "", znode("c1", "c", "4")).unwrap();
+        let spread = |name: &str| {
+            let mut p = lpod(name, "s");
+            p["spec"]["topologySpreadConstraints"] = json!([{
+                "maxSkew": 1, "topologyKey": "zone", "whenUnsatisfiable": "DoNotSchedule",
+                "labelSelector": {"matchLabels": {"app": "s"}},
+            }]);
+            p
+        };
+        // One already there, put on zone a by hand.
+        let mut pre = lpod("pre", "s");
+        pre["spec"]["nodeName"] = json!("a1");
+        store.create(POD, "default", pre).unwrap();
+        let sched = LiveScheduler::spawn(store.clone(), LiveOpts::default());
+        for i in 0..8 {
+            store
+                .create(POD, "default", spread(&format!("s{i}")))
+                .unwrap();
+        }
+        wait(&store, || {
+            (0..8).all(|i| !node_of(&store, &format!("s{i}")).is_empty())
+        });
+        let per_zone = |store: &Store| {
+            let mut z = std::collections::BTreeMap::<String, u32>::new();
+            let (_, pods) = store.list(POD, Some("default"), &Filter::default());
+            for p in pods.iter().filter(|p| !p.meta.node_name.is_empty()) {
+                *z.entry(p.meta.node_name[..1].to_string()).or_default() += 1;
+            }
+            z.into_values().collect::<Vec<u32>>()
+        };
+        assert_eq!(per_zone(&store), vec![3, 3, 3]);
+        // Zone c loses one: the next pod can only go there (anywhere else
+        // would make the skew 2).
+        let gone = (0..8)
+            .map(|i| format!("s{i}"))
+            .find(|n| node_of(&store, n) == "c1")
+            .unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(store.delete(POD, "default", &gone, Some(0)))
+            .unwrap();
+        wait(&store, || store.get(POD, "default", &gone).is_none());
+        store.create(POD, "default", spread("late")).unwrap();
+        wait(&store, || !node_of(&store, "late").is_empty());
+        assert_eq!(node_of(&store, "late"), "c1");
+        sched.stop();
+    }
+
+    /// Required `podAntiAffinity` against the pod's own label, by host:
+    /// one to a node, the fourth of three waits and is marked
+    /// unschedulable, and takes the node a deleted one leaves.
+    #[test]
+    fn anti_affinity_puts_one_on_a_node() {
+        let store = Arc::new(Store::new());
+        for n in ["n1", "n2", "n3"] {
+            store.create(NODE, "", znode(n, "z", "8")).unwrap();
+        }
+        let sched = LiveScheduler::spawn(store.clone(), LiveOpts::default());
+        for i in 0..4 {
+            let mut p = lpod(&format!("x{i}"), "x");
+            p["spec"]["affinity"] = json!({"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
+                "labelSelector": {"matchExpressions": [{"key": "app", "operator": "In", "values": ["x", "y"]}]},
+                "topologyKey": "host",
+            }]}});
+            store.create(POD, "default", p).unwrap();
+        }
+        let placed = |store: &Store| -> Vec<String> {
+            let mut v: Vec<String> = (0..4)
+                .map(|i| node_of(store, &format!("x{i}")))
+                .filter(|n| !n.is_empty())
+                .collect();
+            v.sort();
+            v
+        };
+        wait(&store, || placed(&store).len() == 3);
+        wait(&store, || {
+            (0..4).any(|i| unschedulable(&store, &format!("x{i}")))
+        });
+        assert_eq!(placed(&store), vec!["n1", "n2", "n3"]);
+        let waiting = (0..4)
+            .map(|i| format!("x{i}"))
+            .find(|n| node_of(&store, n).is_empty())
+            .unwrap();
+        let victim = (0..4)
+            .map(|i| format!("x{i}"))
+            .find(|n| node_of(&store, n) == "n2")
+            .unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(store.delete(POD, "default", &victim, Some(0)))
+            .unwrap();
+        wait(&store, || node_of(&store, &waiting) == "n2");
+        sched.stop();
+    }
+
+    /// Required `podAffinity` follows the pods it names to their zone; a
+    /// pod that an existing pod's anti-affinity names stays off that
+    /// pod's node, though it carries no constraint itself; and affinity
+    /// to pods that do not exist is not satisfied by any node.
+    #[test]
+    fn affinity_follows_and_is_symmetric() {
+        let store = Arc::new(Store::new());
+        store.create(NODE, "", znode("a1", "a", "4")).unwrap();
+        store.create(NODE, "", znode("b1", "b", "64")).unwrap();
+        store.create(NODE, "", znode("b2", "b", "64")).unwrap();
+        // The database, on the small node in zone a, wants no noisy pod
+        // beside it.
+        let mut db = lpod("db", "db");
+        db["spec"]["nodeName"] = json!("a1");
+        db["spec"]["affinity"] = json!({"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
+            "labelSelector": {"matchLabels": {"app": "noisy"}}, "topologyKey": "host",
+        }]}});
+        store.create(POD, "default", db).unwrap();
+        let sched = LiveScheduler::spawn(store.clone(), LiveOpts::default());
+        let near = |name: &str, app: &str, to: &str| {
+            let mut p = lpod(name, app);
+            p["spec"]["affinity"] = json!({"podAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
+                "labelSelector": {"matchLabels": {"app": to}}, "topologyKey": "zone",
+            }]}});
+            p
+        };
+        for i in 0..3 {
+            store
+                .create(POD, "default", near(&format!("web{i}"), "web", "db"))
+                .unwrap();
+        }
+        // Many noisy pods: enough that the big empty nodes would not be
+        // the only place the scorer ever looks.
+        for i in 0..6 {
+            store
+                .create(POD, "default", lpod(&format!("noisy{i}"), "noisy"))
+                .unwrap();
+        }
+        store
+            .create(POD, "default", near("lonely", "lonely", "nobody"))
+            .unwrap();
+        wait(&store, || {
+            (0..3).all(|i| !node_of(&store, &format!("web{i}")).is_empty())
+                && (0..6).all(|i| !node_of(&store, &format!("noisy{i}")).is_empty())
+                && unschedulable(&store, "lonely")
+        });
+        for i in 0..3 {
+            assert_eq!(
+                node_of(&store, &format!("web{i}")),
+                "a1",
+                "web{i} is not with the database"
+            );
+        }
+        for i in 0..6 {
+            assert_ne!(
+                node_of(&store, &format!("noisy{i}")),
+                "a1",
+                "noisy{i} is beside the database"
+            );
+        }
+        sched.stop();
+    }
+
+    /// A selector as pods write them: every operator, in one canonical
+    /// form whatever order it was written in; `matchLabelKeys` narrows
+    /// it to the pod's own value.
+    #[test]
+    fn selectors() {
+        // (matchLabels, matchExpressions as key, operator, values)
+        let sel = |eq: &[(&str, &str)], exprs: &[(&str, &str, &[&str])]| -> Sel {
+            let ls = metav1::LabelSelector {
+                match_labels: eq
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                match_expressions: exprs
+                    .iter()
+                    .map(|(k, op, vals)| metav1::LabelSelectorRequirement {
+                        key: Some(k.to_string()),
+                        operator: Some(op.to_string()),
+                        values: vals.iter().map(|v| v.to_string()).collect(),
+                    })
+                    .collect(),
+            };
+            Sel::of(Some(&ls)).unwrap().unwrap()
+        };
+        let labels = |kv: &[(&str, &str)]| -> BTreeMap<String, String> {
+            kv.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let s = sel(
+            &[("app", "web")],
+            &[
+                ("tier", "NotIn", &["canary", "debug"]),
+                ("team", "Exists", &[]),
+                ("legacy", "DoesNotExist", &[]),
+            ],
+        );
+        assert!(s.matches(&labels(&[("app", "web"), ("team", "a")])));
+        assert!(s.matches(&labels(&[("app", "web"), ("team", "a"), ("tier", "prod")])));
+        assert!(!s.matches(&labels(&[("app", "web"), ("team", "a"), ("tier", "debug")])));
+        assert!(!s.matches(&labels(&[("app", "web")])));
+        assert!(!s.matches(&labels(&[("app", "web"), ("team", "a"), ("legacy", "")])));
+        assert!(!s.matches(&labels(&[("app", "db"), ("team", "a")])));
+        // The same pods, written another way, are the same group.
+        let t = sel(
+            &[],
+            &[
+                ("legacy", "DoesNotExist", &[]),
+                ("team", "Exists", &[]),
+                ("tier", "NotIn", &["debug", "canary", "debug"]),
+                ("app", "In", &["web"]),
+            ],
+        );
+        assert_eq!(s, t);
+        // An empty selector selects every pod; a missing one, none.
+        assert!(sel(&[], &[]).matches(&labels(&[])));
+        assert_eq!(Sel::of(None), Ok(None));
+        let mut narrowed = sel(&[("app", "web")], &[]);
+        narrowed.and("pod-template-hash", "abc", true);
+        assert!(narrowed.matches(&labels(&[("app", "web"), ("pod-template-hash", "abc")])));
+        assert!(!narrowed.matches(&labels(&[("app", "web"), ("pod-template-hash", "old")])));
+    }
+
+    /// A constraint this scheduler does not implement keeps the pod
+    /// Pending, with the reason in its condition, rather than placing it
+    /// as if it had not asked.
+    #[test]
+    fn an_unsupported_constraint_is_said_not_ignored() {
+        let store = Arc::new(Store::new());
+        store.create(NODE, "", znode("n1", "a", "8")).unwrap();
+        let sched = LiveScheduler::spawn(store.clone(), LiveOpts::default());
+        let mut p = lpod("picky", "x");
+        p["spec"]["affinity"] = json!({"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
+            "labelSelector": {"matchLabels": {"app": "y"}}, "topologyKey": "host",
+            "namespaceSelector": {"matchLabels": {"team": "a"}},
+        }]}});
+        store.create(POD, "default", p).unwrap();
+        store.create(POD, "default", lpod("plain", "x")).unwrap();
+        wait(&store, || {
+            unschedulable(&store, "picky") && !node_of(&store, "plain").is_empty()
+        });
+        let v: Value =
+            serde_json::from_slice(&store.get(POD, "default", "picky").unwrap().json()).unwrap();
+        let msg = v["status"]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["type"] == "PodScheduled")
+            .unwrap()["message"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(msg.contains("namespaceSelector is not supported"), "{msg}");
         sched.stop();
     }
 }

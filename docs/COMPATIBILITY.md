@@ -21,7 +21,7 @@ Sources: `ARCHITECTURE.md` (section numbers below), `docs/phase0/`,
 | **Every node status report as a version** | Pod status patches from nodes are coalesced by the applier: versions are proportional to transitions, not reports. | Status churn is the second largest write source; intermediate reports that change nothing observable cost entries for nothing (§4). **Consequence:** a watcher is not guaranteed to see every intermediate status a kubelet sent, only every change. |
 | **Node traffic through the Kubernetes API server** | Kubelets and kwok talk to `karavel-gateway`, a Rust server for the kubelet's API subset; the north door (stock apiserver code, Go) accepts top-level intent from hundreds of clients, not millions. | Everything k8s-1M measured as the ceiling (watch cache contention, Go GC, 256 GiB heaps) lives in the apiserver's node-facing paths (§2, §6b). |
 | **Scoring every feasible node** | Upstream's own sampling knobs (`percentageOfNodesToScore`, `minFeasibleNodesToFind`) with the same semantics and the same defaults, so comparisons use identical values on both sides. | Scoring 1M nodes per pod would put the per-pod cost back into milliseconds. Upstream does not do it either (§6). |
-| **Inter-pod affinity in full** | Implemented on the spread-group counters: own affinity/anti-affinity terms, the symmetric check against existing pods' anti-affinity terms, preferred terms scored by weight × count, required anti-affinity re-checked by the applier. Explicit `namespaces` lists are honoured. **Not** `namespaceSelector`, `matchLabelKeys`, or selector operators other than `In`; those pods are reported unsupported rather than mis-scheduled. | The plugin's read set is pods, not nodes, which resists the columnar layout; the counter form keeps it O(domains) per pod. `namespaceSelector` would need a namespace-label index on every counter group. Measured 50–300× upstream's `scheduler_perf` thresholds (§6; `phase0/sched`). |
+| **Inter-pod affinity in full** | Implemented on the spread-group counters: own affinity/anti-affinity terms, the symmetric check against existing pods' anti-affinity terms, preferred terms scored by weight × count, required anti-affinity re-checked by the applier. Explicit `namespaces` lists are honoured, and every selector operator (`In`, `NotIn`, `Exists`, `DoesNotExist`), `matchLabelKeys` and `mismatchLabelKeys`. **Not** `namespaceSelector`, nor `minDomains` on a spread constraint; those pods stay Pending and say why (`FailedScheduling`: "... is not supported by this scheduler") rather than being mis-scheduled. | The plugin's read set is pods, not nodes, which resists the columnar layout; the counter form keeps it O(domains) per pod. `namespaceSelector` would need a namespace-label index on every counter group. Measured 50–300× upstream's `scheduler_perf` thresholds (§6; `phase0/sched`). |
 | **Preemption** | Out for v1. Pods carrying priority classes schedule normally; nothing is evicted to make room. | Preemption is a second scheduling pass over victims per pod; k8s-1M did not exercise it either, so it is off the comparison path (§6). |
 | **Per-shard or per-kind `resourceVersion`** | One global monotonic version from a single applier. | Deliberately *kept* for compatibility: controllers list at an RV and watch from it across resources, which per-shard versions would break. The consequence is that the applier is the bottleneck to make cheaper, never to shard (§13). |
 | **Weaker durability than etcd** | Not done: an acknowledged write is fsynced on a quorum before the response and survives restart, exactly etcd's guarantee, no more and no less. The one fsync is per applied batch (group commit), so the cost is amortized rather than skipped. | Deliberately *kept*: controllers and kubelets assume an acknowledged write stays. Stronger guarantees are unobservable to a client; weaker ones (k8s-1M's `mem_etcd` had none) make the benchmark comparison dishonest (§4 "Durability"). |
@@ -35,7 +35,7 @@ Sources: `ARCHITECTURE.md` (section numbers below), `docs/phase0/`,
 
 | Feature | Status |
 |---|---|
-| `namespaceSelector` on affinity and topology-spread terms, `matchLabelKeys`, `NotIn`/`Exists`/`DoesNotExist` in affinity selectors | Reported unsupported by the scheduler today. The index work is known (`phase0/sched`, §12). |
+| `namespaceSelector` on affinity terms; `minDomains`, `nodeAffinityPolicy` and `nodeTaintsPolicy` on spread constraints | The first two are reported unsupported by the scheduler (the pod stays Pending with the reason). The two policies are ignored: every node's domain counts, whatever the pod's node affinity or the node's taints. The index work is known (`phase0/sched`, §12). |
 | Scheduling of pods with volumes, `hostPort`, node allocatable strategies | Filters not implemented; `scheduler_perf` workloads needing them are reported unsupported. |
 | `resourceVersionMatch=Exact` and list-at-RV | Immutable versions make it possible until truncation; whether to serve it or answer `410 Gone` is open (§12). |
 | Streaming lists (`sendInitialEvents`) | Either implemented or rejected the way client-go falls back from; not decided (§6b). |
@@ -81,10 +81,15 @@ stock kubelet v1.37.1 with the following known holes (`phase0/kubelet`,
 - The live scheduler (`karavel-gateway::sched`) feeds the in-process
   scheduler with resource requests, `nodeSelector`, required node affinity
   `In` expressions of the first term, tolerations, `unschedulable` and the
-  Ready condition. Topology spread and inter-pod affinity are implemented
-  in the scheduler (`phase0/sched`) but not yet built from live pods, so
-  such pods are placed without those constraints; a pod naming another
-  `schedulerName` is left alone. A binding writes `spec.nodeName` and the
+  Ready condition, and, since 2026-11-11, with what pods ask of each
+  other: `topologySpreadConstraints` and `podAffinity` /
+  `podAntiAffinity`, required and preferred, counted from the pods that
+  are bound (by this scheduler or anyone) and given back when they go
+  (`hack/north/constraints.sh`). The counts follow binds and deletes
+  only: a bound pod whose labels are changed afterwards, a node moved to
+  another zone by relabelling, and the pods of a node that was deleted
+  go on being counted as they were until those pods go. A pod naming
+  another `schedulerName` is left alone. A binding writes `spec.nodeName` and the
   `PodScheduled=True` condition (what the Binding subresource sets
   upstream); a pod no node fits gets `PodScheduled=False`, reason
   `Unschedulable`, on its first attempt (2026-11-09), with the Events

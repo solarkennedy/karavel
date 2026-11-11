@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Constraints between pods, end to end (COMPATIBILITY.md §3, the live
+# scheduler): the stock apiserver and controller manager over the
+# gateway's store, six kwok nodes in three zones, and three Deployments
+# whose pods Karavel's scheduler has to place by what other pods are
+# where:
+#   spread  nine replicas, topologySpreadConstraints over zones, maxSkew
+#           1, DoNotSchedule: three to a zone;
+#   solo    eight replicas, required podAntiAffinity to their own label
+#           by hostname: six Running, one to a node, two Pending with a
+#           FailedScheduling event;
+#   near    four replicas, required podAffinity by zone to a pod pinned
+#           in zone b: all four in zone b.
+# Then a node's worth of `solo` is deleted and a waiting replica takes
+# the place.
+# Usage: hack/north/constraints.sh
+# Env: RUN (target/north-run), REPLICAS, LEADER, SDK as hack/north/control-plane.sh.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+PROCS=${PROCS:-2}
+RUN=${RUN:-target/north-run}
+K="target/tools/kubectl --kubeconfig $PWD/$RUN/apiserver/kubeconfig-admin"
+hack/north/control-plane.sh stop "$RUN" > /dev/null 2>&1 || true
+rm -rf "$RUN"; mkdir -p "$RUN"
+trap 'hack/north/control-plane.sh stop "$RUN" > /dev/null 2>&1 || true' EXIT
+hack/north/control-plane.sh start "$RUN" "$PROCS" > /dev/null
+for _ in $(seq 1 60); do $K get --raw /readyz > /dev/null 2>&1 && break; sleep 0.5; done
+fail() { echo "FAIL: $*" >&2; $K get pods -o wide 2>&1 | head -40 >&2; exit 1; }
+
+N=6
+for i in $(seq 0 $((N - 1))); do
+zone=$(echo abc | cut -c$((i % 3 + 1)))
+cat <<YAML
+---
+apiVersion: v1
+kind: Node
+metadata:
+  name: kwok-node-$i
+  annotations: {node.alpha.kubernetes.io/ttl: "300", kwok.x-k8s.io/node: fake}
+  labels: {kubernetes.io/arch: amd64, kubernetes.io/os: linux, kubernetes.io/hostname: kwok-node-$i,
+           topology.kubernetes.io/zone: $zone, type: kwok, kwok-group: "$((i % PROCS))"}
+spec:
+  taints: [{key: kwok.x-k8s.io/node, value: fake, effect: NoSchedule}]
+status:
+  capacity: {cpu: "32", memory: 256Gi, pods: "110"}
+  allocatable: {cpu: "32", memory: 256Gi, pods: "110"}
+  nodeInfo: {architecture: amd64, operatingSystem: linux, kubeletVersion: fake, kubeProxyVersion: fake}
+  phase: Running
+YAML
+done | $K apply -f - > /dev/null
+for _ in $(seq 1 120); do [ "$($K get nodes --no-headers 2> /dev/null | awk '$2=="Ready"' | wc -l)" -ge "$N" ] && break; sleep 0.5; done
+[ "$($K get nodes --no-headers | awk '$2=="Ready"' | wc -l)" -ge "$N" ] || fail "nodes not Ready"
+echo "$N kwok nodes Ready, two to a zone"
+
+deploy() { # <name> <replicas> <extra pod spec yaml, indented 6>
+cat <<YAML | $K apply -f - > /dev/null
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: $1, namespace: default}
+spec:
+  replicas: $2
+  selector: {matchLabels: {app: $1}}
+  template:
+    metadata: {labels: {app: $1}}
+    spec:
+      tolerations: [{key: kwok.x-k8s.io/node, operator: Exists, effect: NoSchedule}]
+      containers: [{name: c, image: registry.k8s.io/pause:3.10, resources: {requests: {cpu: 100m, memory: 16Mi}}}]
+$3
+YAML
+}
+# name -> "node zone" per bound pod of a Deployment
+placed() { $K get pods -l app="$1" -o json | jq -r '.items[] | select(.spec.nodeName != null) | .spec.nodeName' | while read -r n; do echo "$n $(echo abc | cut -c$((${n##*-} % 3 + 1)))"; done; }
+bound() { placed "$1" | wc -l; }
+wait_bound() { for _ in $(seq 1 120); do [ "$(bound "$1")" -ge "$2" ] && return 0; sleep 0.25; done; fail "$1: $(bound "$1") of $2 bound"; }
+
+deploy spread 9 '      topologySpreadConstraints:
+      - {maxSkew: 1, topologyKey: topology.kubernetes.io/zone, whenUnsatisfiable: DoNotSchedule, labelSelector: {matchLabels: {app: spread}}}'
+wait_bound spread 9
+got=$(placed spread | awk '{print $2}' | sort | uniq -c | awk '{printf "%s=%s ", $2, $1}')
+[ "$got" = "a=3 b=3 c=3 " ] || fail "spread by zone: $got"
+echo "spread: nine replicas, by zone $got"
+
+deploy solo 8 '      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - {topologyKey: kubernetes.io/hostname, labelSelector: {matchLabels: {app: solo}}}'
+wait_bound solo 6
+sleep 1.5
+[ "$(bound solo)" = 6 ] || fail "solo: $(bound solo) bound, six nodes"
+[ "$(placed solo | awk '{print $1}' | sort -u | wc -l)" = 6 ] || fail "solo: two on one node"
+pending=$($K get pods -l app=solo --field-selector=status.phase=Pending --no-headers | wc -l)
+[ "$pending" = 2 ] || fail "solo: $pending Pending, wanted 2"
+ev=$($K get events --field-selector reason=FailedScheduling -o json | jq -r '[.items[] | select(.involvedObject.name | startswith("solo-"))] | length')
+[ "$ev" -ge 2 ] || fail "solo: $ev FailedScheduling events"
+echo "solo: six replicas on six nodes, two Pending with FailedScheduling"
+
+cat <<YAML | $K apply -f - > /dev/null
+apiVersion: v1
+kind: Pod
+metadata: {name: anchor, namespace: default, labels: {app: anchor}}
+spec:
+  nodeSelector: {topology.kubernetes.io/zone: b}
+  tolerations: [{key: kwok.x-k8s.io/node, operator: Exists, effect: NoSchedule}]
+  containers: [{name: c, image: registry.k8s.io/pause:3.10}]
+YAML
+deploy near 4 '      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - {topologyKey: topology.kubernetes.io/zone, labelSelector: {matchLabels: {app: anchor}}}'
+wait_bound near 4
+got=$(placed near | awk '{print $2}' | sort -u | tr '\n' ' ')
+[ "$got" = "b " ] || fail "near: in zones $got, the anchor is in b"
+echo "near: four replicas in zone b, with the pod they name"
+
+# A place opens: the ReplicaSet controller does not replace the deleted
+# pod while two of its eight exist unbound, so one of those takes it.
+victim=$($K get pods -l app=solo -o json | jq -r '[.items[] | select(.spec.nodeName != null)][0].metadata.name')
+node=$($K get pod "$victim" -o jsonpath='{.spec.nodeName}')
+$K delete pod "$victim" --wait=false > /dev/null
+for _ in $(seq 1 80); do
+  [ "$($K get pods -l app=solo -o json | jq -r --arg n "$node" --arg v "$victim" '[.items[] | select(.spec.nodeName == $n and .metadata.name != $v)] | length')" = 1 ] && break
+  sleep 0.25
+done
+[ "$($K get pods -l app=solo -o json | jq -r --arg n "$node" --arg v "$victim" '[.items[] | select(.spec.nodeName == $n and .metadata.name != $v)] | length')" = 1 ] || fail "solo: nobody took $node after $victim was deleted"
+[ "$(placed solo | awk '{print $1}' | sort | uniq -d | wc -l)" = 0 ] || fail "solo: two on one node after the delete"
+echo "solo: $victim deleted from $node, a waiting replica took its place"
+echo PASS
