@@ -399,6 +399,14 @@ impl ApiError {
     }
 }
 
+/// How long a write that pins no version is retried against other
+/// writers before it is given up as a conflict. Each attempt reads the
+/// state the one that beat it left, so some writer always gets through;
+/// this is the bound on being the unlucky one, not a number of tries
+/// (eight, until 2026-11-11, which sixty-four writers on one object
+/// exhausted half the time).
+const UNCONDITIONAL_RETRY: Duration = Duration::from_secs(10);
+
 /// One binding for `Store::bind_pods`.
 #[derive(Debug, Clone)]
 pub struct Bind {
@@ -2067,7 +2075,7 @@ impl Store {
         let kind = &KINDS[k];
         let key = Self::key(k, ns, name);
         let skey = Self::skey(k, ns, name);
-        let mut attempt = 0;
+        let give_up = Instant::now() + UNCONDITIONAL_RETRY;
         loop {
             let old = self
                 .get(k, ns, name)
@@ -2098,8 +2106,9 @@ impl Store {
                         self.pending_ready.lock().unwrap().remove(&skey);
                         return Ok(Self::encode_obj(k, next, rv, None, None));
                     }
-                    Err(ApplyError::Conflict { .. }) if sent_rv.is_none() && attempt < 8 => {
-                        attempt += 1;
+                    Err(ApplyError::Conflict { .. })
+                        if sent_rv.is_none() && Instant::now() < give_up =>
+                    {
                         continue;
                     }
                     Err(e) => return Err(Self::api_err(kind, name, e)),
@@ -2117,8 +2126,9 @@ impl Store {
                     self.on_write(k, &skey, &obj, false);
                     return Ok(obj);
                 }
-                Err(ApplyError::Conflict { .. }) if sent_rv.is_none() && attempt < 8 => {
-                    attempt += 1;
+                Err(ApplyError::Conflict { .. })
+                    if sent_rv.is_none() && Instant::now() < give_up =>
+                {
                     self.stats.conflicts.fetch_add(1, Relaxed);
                 }
                 Err(e) => return Err(Self::api_err(kind, name, e)),
@@ -2373,7 +2383,7 @@ impl Store {
                 .await;
         }
         let key = Self::key(k, ns, name);
-        let mut attempt = 0;
+        let give_up = Instant::now() + UNCONDITIONAL_RETRY;
         loop {
             let old = self
                 .get(k, ns, name)
@@ -2390,7 +2400,7 @@ impl Store {
                         .remove(&Self::skey(k, ns, name));
                     return Ok(old.with_rv(rv, None));
                 }
-                Err(ApplyError::Conflict { .. }) if attempt < 8 => attempt += 1,
+                Err(ApplyError::Conflict { .. }) if Instant::now() < give_up => {}
                 Err(e) => return Err(Self::api_err(kind, name, e)),
             }
         }
@@ -4402,6 +4412,56 @@ mod tests {
         assert_eq!(l.meta.namespace, "kube-node-lease");
         let (_, items) = s.list(LEASE, Some("kube-node-lease"), &Filter::default());
         assert_eq!(items.len(), 1);
+    }
+
+    /// A replace or a delete that pins no version cannot conflict: it is
+    /// the store's to retry against whoever got in first, as the
+    /// apiserver does, however many writers there are.
+    #[test]
+    fn an_unconditional_write_is_not_refused() {
+        let s = Arc::new(Store::new());
+        s.create(
+            CONFIGMAP,
+            "default",
+            json!({"metadata": {"name": "c"}, "data": {"k": "0"}}),
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(8)
+            .enable_all()
+            .build()
+            .unwrap();
+        let refused = Arc::new(AtomicU64::new(0));
+        let done = rt.block_on(async {
+            let mut tasks = Vec::new();
+            for t in 0..64u64 {
+                let (s, refused) = (s.clone(), refused.clone());
+                tasks.push(tokio::spawn(async move {
+                    for i in 0..60u64 {
+                        let body = json!({"data": {"k": format!("{t}-{i}")}});
+                        if s.update_as(CONFIGMAP, "default", "c", body, false, None)
+                            .await
+                            .is_err()
+                        {
+                            refused.fetch_add(1, Relaxed);
+                        }
+                    }
+                }));
+            }
+            let mut n = 0;
+            for t in tasks {
+                t.await.unwrap();
+                n += 1;
+            }
+            n
+        });
+        assert_eq!(done, 64);
+        assert_eq!(
+            refused.load(Relaxed),
+            0,
+            "of {} unconditional replaces",
+            64 * 60
+        );
     }
 
     #[test]

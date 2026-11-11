@@ -687,14 +687,13 @@ Not measured:
 
 Loose ends:
 
-- While a replica installs a snapshot its per-kind object counts
-  (`MachineStats::live`, behind list `remainingItemCount` and the seam's
-  counts) are those of the load in progress; objects and versions flip
-  atomically, the counts do not.
-- An unconditional `PUT` (no `resourceVersion`) is a read-modify-write
-  retried eight times; nine writers on three objects exhaust that on a
-  follower often enough to see 409s (the checker counts them as
-  refused). The apiserver retries without limit.
+- Fixed 2026-11-11: per-kind object counts follow the published state
+  (the applier keeps its own and writes them out when it publishes, so
+  a snapshot being loaded no longer shows through them); a write that
+  pins no version is retried against other writers for 10 s, not eight
+  times (sixty-four writers on one object had 1,827 of 3,840 replaces
+  refused; now none); a 503 carries `Retry-After: 1`, without which
+  client-go surfaces it instead of waiting out an election.
 
 - The single-node durable path (`state/log.rs`) is still there, for the
   measurements built on it, and is a different format from a replica's.
@@ -703,6 +702,5 @@ Loose ends:
 - A failover restarts the scheduler from the store. Bindings in flight
   at the kill are proposed again by the new one; nothing is lost, the
   pods wait an election longer.
-- `Unavailable` at the south door is a 503 without `Retry-After`.
 - The etcd seam's per-connection state (its Lease table for Event TTLs,
   retained snapshots for paginated lists) is each replica's own.

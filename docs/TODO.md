@@ -35,9 +35,9 @@ fixes behaviour gets a check that fails first.
       single-node path itself (a gateway without `--raft-*` still runs
       it; the Phase 0 harnesses measure it); changing a replica's
       address.
-- [ ] 1.6 **Loose ends:** object counts atomic with a snapshot install;
-      unconditional PUT retried without the 8-attempt limit;
-      `Retry-After` on 503.
+- [x] 1.6 **Loose ends.** Done 2026-11-11: object counts follow the
+      published state; a write that pins no version is retried for
+      10 s instead of eight times; `Retry-After` on 503.
 
 ## 2. Scheduler
 

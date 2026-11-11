@@ -347,10 +347,20 @@ fn status_body(code: u16, reason: &str, message: &str) -> Bytes {
 }
 
 pub(crate) fn error(e: ApiError) -> Response<Body> {
-    json_response(
+    let mut r = json_response(
         StatusCode::from_u16(e.code).unwrap(),
         status_body(e.code, e.reason, &e.message),
-    )
+    );
+    // Unavailable is "not now": no leader yet, or a leader change under
+    // the request. client-go retries a 5xx by itself only when the
+    // answer says when (`Retry-After`), which is also how the apiserver
+    // answers while it cannot serve; without it every kubelet and
+    // controller surfaces the error instead of waiting out an election.
+    if e.code == 503 {
+        r.headers_mut()
+            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    }
+    r
 }
 
 fn parse_filter(q: &ListQuery) -> Result<Filter, ApiError> {
@@ -1284,3 +1294,19 @@ async fn item_or_status(
 
 #[allow(dead_code)]
 fn _assert_event_send(_: Arc<Event>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "Not now" says when: client-go waits and retries a 503 only if it
+    /// carries `Retry-After`. Other errors do not.
+    #[test]
+    fn unavailable_says_when_to_come_back() {
+        let r = error(ApiError::unavailable("no leader".into()));
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r.headers().get(header::RETRY_AFTER).unwrap(), "1");
+        let r = error(ApiError::conflict("x".into()));
+        assert!(r.headers().get(header::RETRY_AFTER).is_none());
+    }
+}

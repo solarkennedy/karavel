@@ -127,16 +127,50 @@ impl KindCounts {
         self.0[kind as usize].load(Relaxed)
     }
     #[inline]
-    fn add(&self, kind: u8) {
-        self.0[kind as usize].fetch_add(1, Relaxed);
+    fn set(&self, kind: u8, n: u64) {
+        self.0[kind as usize].store(n, Relaxed);
+    }
+}
+
+/// The applier's own per-kind counts, written out to the shared ones
+/// (`MachineStats::live`) when a batch is published and not before: a
+/// reader's counts are those of the state it can read. While a replica
+/// loads a snapshot that is the difference between the old state's
+/// counts and a tally of the load in progress.
+struct Live {
+    counts: Box<[u64; 256]>,
+    /// Kinds changed since the last publish, one bit each.
+    dirty: [u64; 4],
+}
+
+impl Live {
+    fn new() -> Live {
+        Live {
+            counts: Box::new([0; 256]),
+            dirty: [0; 4],
+        }
     }
     #[inline]
-    fn sub(&self, kind: u8) {
-        self.0[kind as usize].fetch_sub(1, Relaxed);
+    fn add(&mut self, kind: u8) {
+        self.counts[kind as usize] += 1;
+        self.dirty[(kind >> 6) as usize] |= 1 << (kind & 63);
     }
-    fn clear(&self) {
-        for c in &self.0 {
-            c.store(0, Relaxed);
+    #[inline]
+    fn sub(&mut self, kind: u8) {
+        self.counts[kind as usize] -= 1;
+        self.dirty[(kind >> 6) as usize] |= 1 << (kind & 63);
+    }
+    fn clear(&mut self) {
+        *self.counts = [0; 256];
+        self.dirty = [u64::MAX; 4];
+    }
+    fn publish(&mut self, to: &KindCounts) {
+        for (w, word) in self.dirty.iter_mut().enumerate() {
+            while *word != 0 {
+                let kind = (w * 64 + word.trailing_zeros() as usize) as u8;
+                to.set(kind, self.counts[kind as usize]);
+                *word &= *word - 1;
+            }
         }
     }
 }
@@ -196,6 +230,7 @@ pub struct Machine {
     /// after publish.
     retiring: Vec<u64>,
     label_buf: String,
+    live: Live,
     pub stats: Arc<MachineStats>,
 }
 
@@ -223,6 +258,7 @@ struct Batch<'a> {
     next_id: &'a mut u32,
     free_ids: &'a mut Vec<u32>,
     label_buf: &'a mut String,
+    live: &'a mut Live,
     stats: &'a MachineStats,
 }
 
@@ -274,6 +310,7 @@ impl Machine {
                 free_ids: Vec::new(),
                 retiring,
                 label_buf: String::new(),
+                live: Live::new(),
                 stats,
             },
             reader,
@@ -310,6 +347,7 @@ impl Machine {
                 next_id: &mut self.next_id,
                 free_ids: &mut self.free_ids,
                 label_buf: &mut self.label_buf,
+                live: &mut self.live,
                 stats: &self.stats,
             };
             for op in ops {
@@ -330,6 +368,7 @@ impl Machine {
         let published = self.next_index - 1;
         let tf = Instant::now();
         self.index.publish(published);
+        self.live.publish(&self.stats.live);
         let flip = tf.elapsed().as_nanos() as u64;
         self.ring.wake();
         self.batch += 1;
@@ -388,6 +427,7 @@ impl Machine {
             next_id: &mut self.next_id,
             free_ids: &mut self.free_ids,
             label_buf: &mut self.label_buf,
+            live: &mut self.live,
             stats: &self.stats,
         };
         let ik = b.ikey(key);
@@ -409,7 +449,7 @@ impl Machine {
             b.free_ids.push(id);
             return Err(ApplyError::CapacityExceeded);
         }
-        b.stats.live.add(key.kind);
+        b.live.add(key.kind);
         *b.digest = b
             .digest
             .wrapping_add(object_digest(key.kind, &key.ns, &key.name, rv, bytes));
@@ -443,7 +483,7 @@ impl Machine {
                 self.free_ids.push(e.id);
             }
         }
-        self.stats.live.clear();
+        self.live.clear();
         self.digest = 0;
         self.next_index = index + 1;
         self.ring.reset(index + 1);
@@ -519,7 +559,7 @@ impl Batch<'_> {
         }
         *self.next_index += 1;
         if cur.is_none() {
-            self.stats.live.add(key.kind);
+            self.live.add(key.kind);
         }
         let t5 = Instant::now();
         self.ring.append(Record {
@@ -566,7 +606,7 @@ impl Batch<'_> {
         *self.next_index += 1;
         self.index.remove(&mut self.cow, ik, cur.id);
         self.free_ids.push(cur.id);
-        self.stats.live.sub(key.kind);
+        self.live.sub(key.kind);
         self.ring.append(Record {
             index: rv,
             offset: cur.offset,
@@ -1090,6 +1130,10 @@ mod tests {
         m.reset_to(100);
         m.load(&key("x"), 40, &pod("x", "n2", "db")).unwrap();
         m.load(&key("b"), 97, &pod("b", "n2", "db")).unwrap();
+        // Until the load is published a reader has the old state, and
+        // the old state's counts with it.
+        assert_eq!(r.len(), 3);
+        assert_eq!(r.stats.live.get(KIND_POD), 3);
         m.publish_loaded();
         assert_eq!(r.index(), 100);
         assert_eq!(r.len(), 2);
