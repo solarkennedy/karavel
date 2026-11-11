@@ -45,11 +45,13 @@ fixes behaviour gets a check that fails first.
       Done 2026-11-11 (`karavel-gateway/src/sched.rs`;
       `hack/north/constraints.sh`). Left: counts follow binds and
       deletes, not later label changes on pods or nodes.
-- [ ] 2.2 **Deferred selectors.** Done with 2.1: `NotIn` / `Exists` /
-      `DoesNotExist`, `matchLabelKeys`, `mismatchLabelKeys` on pod
-      affinity and spread selectors. Still to do: `namespaceSelector`,
-      `minDomains`, every node-affinity term (only the first is read)
-      and its operators beyond `In`.
+- [x] 2.2 **Deferred selectors.** Done 2026-11-11: every selector
+      operator, `matchLabelKeys`, `mismatchLabelKeys`, `namespaceSelector`
+      and `minDomains` on pod affinity and spread; required node
+      affinity in full (every term, six operators, `matchFields`);
+      preferred node affinity of one `In` expression. Left:
+      `nodeAffinityPolicy` / `nodeTaintsPolicy`; preferred terms of
+      several expressions.
 - [ ] 2.3 **`hostPort` and volume filters** (volume binding, zone,
       limits), or a clean hand-off to the stock scheduler for pods that
       need them.

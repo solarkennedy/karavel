@@ -57,6 +57,10 @@ pub struct PodRequest {
     pub id: u32,
     pub req: Resources,
     pub required: Vec<Vec<u32>>,
+    /// The nodes a requirement `required` cannot express leaves (node
+    /// affinity with several terms, or operators other than `In`),
+    /// worked out by whoever built the request; `None`: all of them.
+    pub eligible: Option<std::sync::Arc<roaring::RoaringBitmap>>,
     pub preferred: Vec<(u32, i32)>,
     pub toleration_set: u32,
     /// `topologySpreadConstraints`, each resolved to a registered group.

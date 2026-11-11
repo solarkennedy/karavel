@@ -39,6 +39,11 @@ impl<T: Hash + Eq + Clone> Interner<T> {
         self.items.len()
     }
 
+    /// Every value with its id, in id order.
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &T)> {
+        self.items.iter().enumerate().map(|(i, v)| (i as u32, v))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }

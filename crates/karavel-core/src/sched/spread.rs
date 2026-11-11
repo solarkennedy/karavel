@@ -99,6 +99,18 @@ impl SpreadIndex {
         self.groups[g as usize].min.load(Relaxed)
     }
 
+    /// The minimum a constraint's skew is measured from: the group's,
+    /// unless the key has fewer domains than the constraint's
+    /// `minDomains`, when it is 0 (upstream's "global minimum").
+    #[inline]
+    pub fn floor(&self, nodes: &NodeTable, c: &SpreadConstraint) -> u32 {
+        if nodes.topology(self.groups[c.group as usize].key).domains < c.min_domains {
+            0
+        } else {
+            self.min(c.group)
+        }
+    }
+
     /// Total members across all domains.
     #[inline]
     pub fn total(&self, g: u32) -> u32 {
@@ -160,4 +172,7 @@ pub struct SpreadConstraint {
     pub max_skew: u32,
     /// `whenUnsatisfiable: DoNotSchedule`. `ScheduleAnyway` only scores.
     pub hard: bool,
+    /// `minDomains`: while the topology key has fewer domains than this,
+    /// the emptiest domain is taken to hold nothing. 0 or 1: off.
+    pub min_domains: u32,
 }

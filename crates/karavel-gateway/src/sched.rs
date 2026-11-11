@@ -23,7 +23,7 @@
 //! Priorities and preemption are not implemented (COMPATIBILITY.md).
 //! Pods naming another scheduler are left alone.
 
-use crate::store::{EventType, Filter, Store, WatchErr, WatchRx, EVENT, NODE, POD};
+use crate::store::{EventType, Filter, Store, WatchErr, WatchRx, EVENT, NAMESPACE, NODE, POD};
 use karavel_core::sched::{
     quantity, AffinityTerm, Binder, Binding, Effect, NodeSpec, NodeTable, PodRequest, PodTable,
     Resources, Scheduler, SchedulerConfig, SpreadConstraint, SpreadIndex, SymTerm, Taint,
@@ -128,11 +128,76 @@ struct Pending {
     /// For the Events' involvedObject.
     uid: String,
     req: Resources,
+    /// `nodeSelector`: every pair.
     required: Vec<Vec<(String, String)>>,
+    /// Required node affinity: any of these terms, each all of its
+    /// expressions. Empty: none asked.
+    node_terms: Arc<Vec<Vec<NodeExpr>>>,
+    /// Preferred node affinity, where a term is one `In` expression:
+    /// each `key=value` it names, with the term's weight. (A term of
+    /// several expressions is not scored.)
+    preferred: Vec<((String, String), i32)>,
     toleration_set: u32,
     attempts: u32,
     next_try: Instant,
     between: Arc<Between>,
+}
+
+/// One expression of a node selector term, on a label or (`matchFields`)
+/// on the node's name, which the table carries as the label
+/// `metadata.name`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct NodeExpr {
+    key: String,
+    /// `In`, `NotIn`, `Exists`, `DoesNotExist`, `Gt`, `Lt`.
+    op: String,
+    values: Vec<String>,
+}
+
+/// The nodes a required node affinity leaves: any term, all of its
+/// expressions (upstream's `NodeSelector`; a term with no expression
+/// selects nothing).
+fn eligible(nodes: &NodeTable, terms: &[Vec<NodeExpr>]) -> roaring::RoaringBitmap {
+    use roaring::RoaringBitmap;
+    let live = nodes.live_slots();
+    let with = |e: &NodeExpr, keep: &dyn Fn(&str) -> bool| -> RoaringBitmap {
+        let mut bm = RoaringBitmap::new();
+        for (v, on) in nodes.label_values(&e.key) {
+            if keep(v) {
+                bm |= on;
+            }
+        }
+        bm
+    };
+    let number = |e: &NodeExpr| e.values.first().and_then(|v| v.parse::<i64>().ok());
+    let mut any = RoaringBitmap::new();
+    for term in terms {
+        if term.is_empty() {
+            continue;
+        }
+        let mut all = live.clone();
+        for e in term {
+            all &= match e.op.as_str() {
+                "In" => with(e, &|v| e.values.iter().any(|x| x == v)),
+                "NotIn" => &live - with(e, &|v| e.values.iter().any(|x| x == v)),
+                "Exists" => with(e, &|_| true),
+                "DoesNotExist" => &live - with(e, &|_| true),
+                // Integers both sides, as upstream: anything else
+                // matches no node.
+                "Gt" => match number(e) {
+                    Some(n) => with(e, &|v| v.parse::<i64>().is_ok_and(|v| v > n)),
+                    None => RoaringBitmap::new(),
+                },
+                "Lt" => match number(e) {
+                    Some(n) => with(e, &|v| v.parse::<i64>().is_ok_and(|v| v < n)),
+                    None => RoaringBitmap::new(),
+                },
+                _ => RoaringBitmap::new(),
+            };
+        }
+        any |= all;
+    }
+    any
 }
 
 /// One requirement of a label selector, values sorted.
@@ -246,6 +311,7 @@ struct SpreadSpec {
     key: String,
     max_skew: u32,
     hard: bool,
+    min_domains: u32,
 }
 
 /// A `podAffinity` or `podAntiAffinity` term: the pods it names
@@ -255,6 +321,10 @@ struct SpreadSpec {
 #[derive(Debug, Clone, PartialEq)]
 struct TermSpec {
     namespaces: Vec<String>,
+    /// `namespaceSelector`, until it is resolved against the namespaces
+    /// there are (`Live::resolve`): the term then also names the pods of
+    /// every namespace it selects. `None` in a registered term.
+    ns_sel: Option<Sel>,
     sel: Sel,
     key: String,
     anti: bool,
@@ -297,10 +367,8 @@ impl Between {
                     sel.and(k, v, true);
                 }
             }
-            if c.min_domains.is_some_and(|m| m > 1) {
-                unsupported(&mut b, "topologySpreadConstraints: minDomains".into());
-            }
             b.spread.push(SpreadSpec {
+                min_domains: c.min_domains.unwrap_or(0).max(0) as u32,
                 sel,
                 key: c.topology_key.clone().unwrap_or_default(),
                 max_skew: c.max_skew.unwrap_or(1).max(1) as u32,
@@ -311,10 +379,13 @@ impl Between {
             return b;
         };
         let term = |b: &mut Between, t: &core::PodAffinityTerm, anti: bool, weight: Option<i32>| {
-            if t.namespace_selector.is_some() {
-                unsupported(b, "pod affinity: namespaceSelector".into());
-                return;
-            }
+            let ns_sel = match Sel::of(t.namespace_selector.as_ref()) {
+                Ok(s) => s,
+                Err(e) => {
+                    unsupported(b, format!("pod affinity namespaceSelector: {e}"));
+                    return;
+                }
+            };
             let mut sel = match Sel::of(t.label_selector.as_ref()) {
                 Ok(Some(s)) => s,
                 Ok(None) => return,
@@ -333,7 +404,9 @@ impl Between {
                     sel.and(k, v, false);
                 }
             }
-            let mut namespaces = if t.namespaces.is_empty() {
+            // The pod's own namespace when the term names none, by list
+            // or by selector.
+            let mut namespaces = if t.namespaces.is_empty() && ns_sel.is_none() {
                 vec![ns.to_string()]
             } else {
                 t.namespaces.clone()
@@ -342,6 +415,7 @@ impl Between {
             namespaces.dedup();
             b.terms.push(TermSpec {
                 namespaces,
+                ns_sel,
                 sel,
                 key: t.topology_key.clone().unwrap_or_default(),
                 anti,
@@ -657,7 +731,7 @@ impl Live {
                     let carried: Vec<u32> = between
                         .terms
                         .iter()
-                        .filter_map(|t| self.term_for(t))
+                        .filter_map(|t| self.term_for(&self.resolve(t)))
                         .collect();
                     let counted =
                         self.domains(slot, self.member_of(&key.0, &between.labels, &carried));
@@ -682,11 +756,12 @@ impl Live {
             self.pending.remove(&key);
             return;
         }
-        let mut required: Vec<Vec<(String, String)>> = spec
+        let required: Vec<Vec<(String, String)>> = spec
             .node_selector
             .iter()
             .map(|(k, v)| vec![(k.clone(), v.clone())])
             .collect();
+        let mut node_terms: Vec<Vec<NodeExpr>> = Vec::new();
         if let Some(req) = spec
             .affinity
             .as_ref()
@@ -696,26 +771,40 @@ impl Live {
                     .as_ref()
             })
         {
-            // One term (AND of expressions); several terms are an OR
-            // upstream, which the request model does not express yet.
-            if let Some(term) = req.node_selector_terms.first() {
-                for e in &term.match_expressions {
-                    if e.operator.as_deref() == Some("In") {
-                        let k = e.key.clone().unwrap_or_default();
-                        required.push(e.values.iter().map(|v| (k.clone(), v.clone())).collect());
-                    }
-                }
-                // Upstream supports `metadata.name` alone here.
-                for e in &term.match_fields {
-                    if e.operator.as_deref() == Some("In")
-                        && e.key.as_deref() == Some("metadata.name")
-                    {
-                        required.push(
-                            e.values
-                                .iter()
-                                .map(|v| ("metadata.name".to_string(), v.clone()))
-                                .collect(),
-                        );
+            let expr = |e: &core::NodeSelectorRequirement| NodeExpr {
+                key: e.key.clone().unwrap_or_default(),
+                op: e.operator.clone().unwrap_or_default(),
+                values: e.values.clone(),
+            };
+            for term in &req.node_selector_terms {
+                node_terms.push(
+                    term.match_expressions
+                        .iter()
+                        .map(expr)
+                        // Upstream supports `metadata.name` alone here.
+                        .chain(term.match_fields.iter().map(expr))
+                        .collect(),
+                );
+            }
+            // Asked, with no term that can match: no node.
+            if node_terms.is_empty() {
+                node_terms.push(Vec::new());
+            }
+        }
+        let mut preferred: Vec<((String, String), i32)> = Vec::new();
+        for w in spec
+            .affinity
+            .as_ref()
+            .and_then(|a| a.node_affinity.as_ref())
+            .map(|na| &na.preferred_during_scheduling_ignored_during_execution[..])
+            .unwrap_or_default()
+        {
+            let Some(term) = &w.preference else { continue };
+            if let ([e], []) = (&term.match_expressions[..], &term.match_fields[..]) {
+                if e.operator.as_deref() == Some("In") {
+                    let k = e.key.clone().unwrap_or_default();
+                    for v in &e.values {
+                        preferred.push(((k.clone(), v.clone()), w.weight.unwrap_or(1)));
                     }
                 }
             }
@@ -744,6 +833,8 @@ impl Live {
                 uid,
                 req: requests(&spec),
                 required,
+                node_terms: Arc::new(node_terms),
+                preferred,
                 toleration_set,
                 attempts,
                 next_try: Instant::now(),
@@ -787,6 +878,31 @@ impl Live {
             }
         }
         Some(group)
+    }
+
+    /// A term with its `namespaceSelector` turned into the namespaces it
+    /// selects now, added to the ones it lists. A namespace created or
+    /// relabelled later is picked up when a pending pod is next tried;
+    /// a term a bound pod carries keeps the namespaces it had when the
+    /// pod was bound.
+    fn resolve(&self, t: &TermSpec) -> TermSpec {
+        let Some(ns_sel) = &t.ns_sel else {
+            return t.clone();
+        };
+        let (_, all) = self.store.list(NAMESPACE, None, &Filter::default());
+        let mut namespaces = t.namespaces.clone();
+        namespaces.extend(
+            all.iter()
+                .filter(|n| ns_sel.matches(&n.meta.labels))
+                .map(|n| n.meta.name.clone()),
+        );
+        namespaces.sort();
+        namespaces.dedup();
+        TermSpec {
+            namespaces,
+            ns_sel: None,
+            ..t.clone()
+        }
     }
 
     /// The group counting the bound pods that carry term `t`.
@@ -977,6 +1093,7 @@ impl Live {
                         group,
                         max_skew: c.max_skew,
                         hard: c.hard,
+                        min_domains: c.min_domains,
                     }),
                     // Upstream filters out every node without the key.
                     None if c.hard => {
@@ -986,6 +1103,7 @@ impl Live {
                 }
             }
             for t in &b.terms {
+                let t = &self.resolve(t);
                 match self.group_for(&t.namespaces, &t.sel, &t.key) {
                     Some(group) => {
                         affinity.push(AffinityTerm {
@@ -1008,6 +1126,17 @@ impl Live {
                 Some(why) => Err(why),
                 None => Ok((spread, affinity, carried)),
             });
+        }
+        // Node affinity beyond one pair per key: the nodes it leaves,
+        // worked out once per distinct affinity in the cycle (a
+        // Deployment's pods all carry the same one).
+        let mut eligible_for: FxHashMap<Arc<Vec<Vec<NodeExpr>>>, Arc<roaring::RoaringBitmap>> =
+            FxHashMap::default();
+        for k in &keys {
+            let terms = &self.pending[k].node_terms;
+            if !terms.is_empty() && !eligible_for.contains_key(terms) {
+                eligible_for.insert(terms.clone(), Arc::new(eligible(&self.nodes, terms)));
+            }
         }
         let reqs: Vec<PodRequest> = keys
             .iter()
@@ -1036,7 +1165,12 @@ impl Live {
                     id: i as u32,
                     req: p.req,
                     required,
-                    preferred: vec![],
+                    eligible: eligible_for.get(&p.node_terms).cloned(),
+                    preferred: p
+                        .preferred
+                        .iter()
+                        .filter_map(|(kv, w)| Some((self.nodes.label_kv.lookup(kv)?, *w)))
+                        .collect(),
                     toleration_set: p.toleration_set,
                     spread,
                     member_of: self.member_of(&k.0, &b.labels, &carried),
@@ -1202,7 +1336,8 @@ impl StoreBinder<'_> {
     fn between_ok(&self, b: &Binding) -> bool {
         b.hard_spread.iter().all(|c| {
             let d = self.domain(c.group, b.node);
-            d != NO_DOMAIN && self.spread.count(c.group, d) < self.spread.min(c.group) + c.max_skew
+            d != NO_DOMAIN
+                && self.spread.count(c.group, d) < self.spread.floor(self.nodes, c) + c.max_skew
         }) && b.anti_groups.iter().all(|&g| {
             let d = self.domain(g, b.node);
             d == NO_DOMAIN || self.spread.count(g, d) == 0
@@ -1410,13 +1545,18 @@ mod tests {
         assert!(cpu_a <= 4000 && cpu_b <= 4000);
         // Both are retried every second; under a loaded test host the
         // first attempt can take a while to be counted.
+        // The counter is the last cycle's, and a cycle takes the pods
+        // whose back-off has run out, which may be one of the two: the
+        // most seen is what is checked, not the latest.
         let t0 = Instant::now();
-        while sched.stats.unschedulable.load(Relaxed) < 2 && t0.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(50));
+        let mut most = 0;
+        while most < 2 && t0.elapsed() < Duration::from_secs(5) {
+            most = most.max(sched.stats.unschedulable.load(Relaxed));
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(bound("notol"), "", "untolerated taint");
         assert_eq!(bound("huge"), "", "does not fit");
-        assert_eq!(sched.stats.unschedulable.load(Relaxed), 2);
+        assert_eq!(most, 2);
         // The conditions upstream sets: PodScheduled=True from the bind,
         // PodScheduled=False/Unschedulable on the pods without a node.
         let cond = |name: &str| -> (String, String) {
@@ -1748,8 +1888,8 @@ mod tests {
         let sched = LiveScheduler::spawn(store.clone(), LiveOpts::default());
         let mut p = lpod("picky", "x");
         p["spec"]["affinity"] = json!({"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
-            "labelSelector": {"matchLabels": {"app": "y"}}, "topologyKey": "host",
-            "namespaceSelector": {"matchLabels": {"team": "a"}},
+            "labelSelector": {"matchExpressions": [{"key": "app", "operator": "Near", "values": ["y"]}]},
+            "topologyKey": "host",
         }]}});
         store.create(POD, "default", p).unwrap();
         store.create(POD, "default", lpod("plain", "x")).unwrap();
@@ -1767,7 +1907,216 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        assert!(msg.contains("namespaceSelector is not supported"), "{msg}");
+        assert!(
+            msg.contains("Near") && msg.contains("is not supported"),
+            "{msg}"
+        );
+        sched.stop();
+    }
+
+    /// Required node affinity as upstream reads it: the terms are
+    /// alternatives, a term is every one of its expressions, and an
+    /// expression is any of the six operators, on labels or on the
+    /// node's name.
+    #[test]
+    fn node_affinity_in_full() {
+        let store = Arc::new(Store::new());
+        let n = |name: &str, labels: Value| {
+            let mut v = znode(name, "z", "8");
+            v["metadata"]["labels"] = labels;
+            store.create(NODE, "", v).unwrap();
+        };
+        n("n1", json!({"zone": "a", "disk": "ssd", "gen": "3"}));
+        n("n2", json!({"zone": "b", "disk": "hdd", "gen": "5"}));
+        n("n3", json!({"zone": "c", "gen": "7"}));
+        let sched = LiveScheduler::spawn(store.clone(), LiveOpts::default());
+        let e = |key: &str, op: &str, values: &[&str]| json!({"key": key, "operator": op, "values": values});
+        let p = |name: &str, terms: Value| {
+            let mut v = lpod(name, name);
+            v["spec"]["affinity"] = json!({"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
+                "nodeSelectorTerms": terms}}});
+            store.create(POD, "default", v).unwrap();
+        };
+        let exprs = |x: Vec<Value>| json!({"matchExpressions": x});
+        // The second term is as good as the first.
+        p(
+            "or",
+            json!([
+                exprs(vec![e("zone", "In", &["nowhere"])]),
+                exprs(vec![e("zone", "In", &["b"])])
+            ]),
+        );
+        p(
+            "notin",
+            json!([exprs(vec![
+                e("disk", "NotIn", &["ssd"]),
+                e("zone", "In", &["a", "b"])
+            ])]),
+        );
+        p(
+            "exists",
+            json!([exprs(vec![
+                e("disk", "Exists", &[]),
+                e("zone", "NotIn", &["a"])
+            ])]),
+        );
+        p(
+            "absent",
+            json!([exprs(vec![e("disk", "DoesNotExist", &[])])]),
+        );
+        p("gt", json!([exprs(vec![e("gen", "Gt", &["5"])])]));
+        p("lt", json!([exprs(vec![e("gen", "Lt", &["5"])])]));
+        p(
+            "fields",
+            json!([{"matchFields": [e("metadata.name", "NotIn", &["n1", "n2"])]}]),
+        );
+        p(
+            "none",
+            json!([
+                exprs(vec![e("zone", "In", &["nowhere"])]),
+                exprs(vec![e("disk", "In", &["tape"])])
+            ]),
+        );
+        // A node selector and an affinity both hold.
+        let mut both = lpod("both", "both");
+        both["spec"]["nodeSelector"] = json!({"disk": "hdd"});
+        both["spec"]["affinity"] = json!({"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
+            "nodeSelectorTerms": [exprs(vec![e("gen", "Gt", &["1"])])]}}});
+        store.create(POD, "default", both).unwrap();
+        let want = [
+            ("or", "n2"),
+            ("notin", "n2"),
+            ("exists", "n2"),
+            ("absent", "n3"),
+            ("gt", "n3"),
+            ("lt", "n1"),
+            ("fields", "n3"),
+            ("both", "n2"),
+        ];
+        wait(&store, || {
+            want.iter().all(|(p, _)| !node_of(&store, p).is_empty())
+                && unschedulable(&store, "none")
+        });
+        for (p, node) in want {
+            assert_eq!(node_of(&store, p), node, "{p}");
+        }
+        sched.stop();
+    }
+
+    /// `minDomains`: with fewer zones than it asks for, the emptiest
+    /// zone is taken to hold nothing, so a zone takes `maxSkew` pods and
+    /// no more until there are zones enough.
+    #[test]
+    fn min_domains_holds_pods_back() {
+        let store = Arc::new(Store::new());
+        store.create(NODE, "", znode("a1", "a", "8")).unwrap();
+        store.create(NODE, "", znode("b1", "b", "8")).unwrap();
+        let sched = LiveScheduler::spawn(store.clone(), LiveOpts::default());
+        for i in 0..4 {
+            let mut p = lpod(&format!("m{i}"), "m");
+            p["spec"]["topologySpreadConstraints"] = json!([{
+                "maxSkew": 1, "minDomains": 3, "topologyKey": "zone", "whenUnsatisfiable": "DoNotSchedule",
+                "labelSelector": {"matchLabels": {"app": "m"}},
+            }]);
+            store.create(POD, "default", p).unwrap();
+        }
+        let bound = |store: &Store| {
+            (0..4)
+                .filter(|i| !node_of(store, &format!("m{i}")).is_empty())
+                .count()
+        };
+        wait(&store, || {
+            bound(&store) == 2
+                && (0..4)
+                    .filter(|i| unschedulable(&store, &format!("m{i}")))
+                    .count()
+                    == 2
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            bound(&store),
+            2,
+            "one to a zone while there are two zones of three"
+        );
+        // A third zone: one more pod, there.
+        store.create(NODE, "", znode("c1", "c", "8")).unwrap();
+        wait(&store, || bound(&store) >= 3);
+        // And with three zones the minimum counts again: the fourth
+        // follows (1,1,1 then any zone to 2).
+        wait(&store, || bound(&store) == 4);
+        sched.stop();
+    }
+
+    /// `namespaceSelector` on an affinity term: the pods it names are
+    /// those of the namespaces it selects (all of them when it is
+    /// empty), not of the pod's own.
+    #[test]
+    fn affinity_across_namespaces() {
+        let store = Arc::new(Store::new());
+        for (ns, team) in [("default", ""), ("team-a", "a"), ("team-b", "b")] {
+            let mut v = json!({"metadata": {"name": ns}});
+            if !team.is_empty() {
+                v["metadata"]["labels"] = json!({"team": team});
+            }
+            store.create(NAMESPACE, "", v).unwrap();
+        }
+        store.create(NODE, "", znode("n1", "z", "8")).unwrap();
+        store.create(NODE, "", znode("n2", "z", "8")).unwrap();
+        // A database in each team's namespace, on a node each.
+        for (ns, node) in [("team-a", "n1"), ("team-b", "n2")] {
+            let mut db = lpod("db", "db");
+            db["spec"]["nodeName"] = json!(node);
+            store.create(POD, ns, db).unwrap();
+        }
+        let sched = LiveScheduler::spawn(store.clone(), LiveOpts::default());
+        let away_from = |name: &str, ns_sel: Value| {
+            let mut p = lpod(name, name);
+            p["spec"]["affinity"] = json!({"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
+                "labelSelector": {"matchLabels": {"app": "db"}}, "topologyKey": "host",
+                "namespaceSelector": ns_sel,
+            }]}});
+            store.create(POD, "default", p).unwrap();
+        };
+        // Away from team a's database only: n2, beside team b's.
+        away_from("not-a", json!({"matchLabels": {"team": "a"}}));
+        // Away from every namespace's: nowhere.
+        away_from("not-any", json!({}));
+        // Its own namespace has no database: anywhere (no selector).
+        let mut own = lpod("own", "own");
+        own["spec"]["affinity"] = json!({"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
+            "labelSelector": {"matchLabels": {"app": "db"}}, "topologyKey": "host",
+        }]}});
+        store.create(POD, "default", own).unwrap();
+        wait(&store, || {
+            !node_of(&store, "not-a").is_empty()
+                && !node_of(&store, "own").is_empty()
+                && unschedulable(&store, "not-any")
+        });
+        assert_eq!(node_of(&store, "not-a"), "n2");
+        sched.stop();
+    }
+
+    /// Preferred node affinity tips the choice among nodes that all fit.
+    #[test]
+    fn preferred_node_affinity_is_scored() {
+        let store = Arc::new(Store::new());
+        for (n, zone) in [("a1", "a"), ("b1", "b"), ("c1", "c")] {
+            store.create(NODE, "", znode(n, zone, "64")).unwrap();
+        }
+        let sched = LiveScheduler::spawn(store.clone(), LiveOpts::default());
+        for i in 0..6 {
+            let mut p = lpod(&format!("f{i}"), "f");
+            p["spec"]["affinity"] = json!({"nodeAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [
+                {"weight": 100, "preference": {"matchExpressions": [{"key": "zone", "operator": "In", "values": ["b"]}]}},
+            ]}});
+            store.create(POD, "default", p).unwrap();
+        }
+        wait(&store, || {
+            (0..6).all(|i| !node_of(&store, &format!("f{i}")).is_empty())
+        });
+        for i in 0..6 {
+            assert_eq!(node_of(&store, &format!("f{i}")), "b1", "f{i}");
+        }
         sched.stop();
     }
 }

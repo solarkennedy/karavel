@@ -102,6 +102,8 @@ struct Worker<'a> {
     tol_cache_for: u32,
     /// Last required-terms bitmap, reused across a run of pods with the same terms.
     last_required: Option<(Vec<Vec<u32>>, RoaringBitmap)>,
+    /// The `eligible` set `last_required` was computed with.
+    last_eligible: Option<std::sync::Arc<RoaringBitmap>>,
     rng: fastrand::Rng,
     /// Feasible slots with the free vector observed during filtering.
     feasible: Vec<(u32, Resources)>,
@@ -137,6 +139,7 @@ impl<'a> Worker<'a> {
             tol_cache: Vec::new(),
             tol_cache_for: u32::MAX,
             last_required: None,
+            last_eligible: None,
             rng: fastrand::Rng::with_seed(0x5eed ^ idx as u64),
             feasible: Vec::new(),
             pending_spread: FxHashMap::default(),
@@ -396,15 +399,21 @@ impl<'a> Worker<'a> {
     }
 
     fn required_bitmap(&mut self, pod: &PodRequest) -> Option<&RoaringBitmap> {
-        if pod.required.is_empty() {
+        if pod.required.is_empty() && pod.eligible.is_none() {
             return None;
         }
+        let same_eligible = match (&self.last_eligible, &pod.eligible) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        };
         let stale = match &self.last_required {
-            Some((terms, _)) => *terms != pod.required,
+            Some((terms, _)) => *terms != pod.required || !same_eligible,
             None => true,
         };
         if stale {
-            let mut acc: Option<RoaringBitmap> = None;
+            self.last_eligible = pod.eligible.clone();
+            let mut acc: Option<RoaringBitmap> = pod.eligible.as_deref().cloned();
             for term in &pod.required {
                 let mut or = RoaringBitmap::new();
                 for kv in term {
@@ -439,7 +448,12 @@ impl<'a> Worker<'a> {
         );
         self.spread_min.clear();
         for c in &pod.spread {
-            let m = self.spread_min_with_pending(c.group);
+            let key = self.spread.group(c.group).key;
+            let m = if self.nodes.topology(key).domains < c.min_domains {
+                0
+            } else {
+                self.spread_min_with_pending(c.group)
+            };
             self.spread_min.push(m);
         }
         let want = self.num_to_find;
@@ -740,6 +754,7 @@ mod tests {
                 id: i,
                 req: Resources::new(100, 500 << 20, 1),
                 required: vec![],
+                eligible: None,
                 preferred: vec![],
                 toleration_set: tol,
                 spread: vec![],
@@ -781,6 +796,7 @@ mod tests {
                 id: 0,
                 req,
                 required: vec![],
+                eligible: None,
                 preferred: vec![],
                 toleration_set: none,
                 spread: vec![],
@@ -792,6 +808,7 @@ mod tests {
                 id: 1,
                 req,
                 required: vec![vec![z1]],
+                eligible: None,
                 preferred: vec![],
                 toleration_set: all,
                 spread: vec![],
@@ -829,12 +846,14 @@ mod tests {
                 id: i,
                 req,
                 required: vec![],
+                eligible: None,
                 preferred: vec![],
                 toleration_set: tol,
                 spread: vec![SpreadConstraint {
                     group: g,
                     max_skew: 1,
                     hard: true,
+                    min_domains: 0,
                 }],
                 member_of: vec![g],
                 affinity: vec![],
@@ -880,6 +899,7 @@ mod tests {
                 id: i,
                 req,
                 required: vec![],
+                eligible: None,
                 preferred: vec![],
                 toleration_set: tol,
                 spread: vec![],
@@ -932,6 +952,7 @@ mod tests {
                 id: i,
                 req,
                 required: vec![],
+                eligible: None,
                 preferred: vec![],
                 toleration_set: tol,
                 spread: vec![],

@@ -107,6 +107,7 @@ pub fn build_pods(
                     group: g,
                     max_skew: skew,
                     hard: true,
+                    min_domains: 0,
                 }];
                 member_of = vec![g];
             }
@@ -139,6 +140,7 @@ pub fn build_pods(
             id: first_id + i as u32,
             req,
             required: required.clone(),
+            eligible: None,
             preferred: vec![],
             toleration_set: tol,
             spread: spread.clone(),

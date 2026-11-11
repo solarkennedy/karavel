@@ -292,6 +292,7 @@ impl Build {
                 group: g,
                 max_skew: c.max_skew,
                 hard: c.hard,
+                min_domains: 0,
             });
         }
         let mut affinity = Vec::new();
@@ -362,6 +363,7 @@ impl Build {
                 id: first + i as u32,
                 req: shape.req,
                 required: required.clone(),
+                eligible: None,
                 preferred: preferred.clone(),
                 toleration_set: tol,
                 spread: spread.clone(),

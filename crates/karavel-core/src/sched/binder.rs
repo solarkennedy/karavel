@@ -91,7 +91,7 @@ impl<'a> MemBinder<'a> {
             if d == NO_DOMAIN {
                 return false;
             }
-            if self.spread.count(c.group, d) + 1 > self.spread.min(c.group) + c.max_skew {
+            if self.spread.count(c.group, d) + 1 > self.spread.floor(self.nodes, c) + c.max_skew {
                 return false;
             }
         }

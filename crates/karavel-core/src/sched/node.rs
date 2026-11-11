@@ -384,6 +384,29 @@ impl NodeTable {
         &self.node_labels[slot as usize]
     }
 
+    /// Every node in the table (removed slots excluded).
+    pub fn live_slots(&self) -> RoaringBitmap {
+        self.by_name.values().copied().collect()
+    }
+
+    /// The values label `key` takes on the nodes that carry it, each
+    /// with the nodes carrying it: what a selector operator other than
+    /// `In` is evaluated over (`Exists`, `Gt`, `Lt`, and the complements).
+    pub fn label_values(&self, key: &str) -> Vec<(&str, &RoaringBitmap)> {
+        let Some(k) = self.topology_keys.lookup(&key.to_string()) else {
+            return Vec::new();
+        };
+        self.topologies[k as usize]
+            .values
+            .iter()
+            .filter_map(|(_, v)| {
+                let kv = self.label_kv.lookup(&(key.to_string(), v.clone()))?;
+                let nodes = self.label_index.get(kv as usize)?;
+                (!nodes.is_empty()).then_some((v.as_str(), nodes))
+            })
+            .collect()
+    }
+
     /// Nodes carrying `key=value`, or an empty bitmap if no node does.
     pub fn nodes_with_label(&self, kv_id: u32) -> Option<&RoaringBitmap> {
         self.label_index.get(kv_id as usize)

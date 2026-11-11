@@ -1066,6 +1066,7 @@ dependencies = [
  "prost 0.13.5",
  "prost-reflect",
  "rcgen",
+ "roaring",
  "rustc-hash",
  "rustls",
  "rustls-pemfile",
