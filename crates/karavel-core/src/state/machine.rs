@@ -141,6 +141,7 @@ impl KindCounts {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct MachineOpts {
     pub arena: ArenaOpts,
     pub ring_capacity: usize,

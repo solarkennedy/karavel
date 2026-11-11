@@ -59,11 +59,35 @@ pub struct Check {
     pub digest: u128,
 }
 
+/// Objects put in place at the versions they already have, not written
+/// as new: a single-node store's contents, taken over by the first
+/// replica of a replicated one (`Node::start`, the import). The pairs
+/// are an object set's keys and values
+/// (`karavel_core::state::log::write_object_set`). The first chunk
+/// empties the machine and moves it to the store's log index; each
+/// chunk publishes what it loaded, so the state after any entry is a
+/// state: a snapshot taken between two chunks, and the entries after it,
+/// rebuild the same thing.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Load {
+    /// On the first chunk: the operation index (resourceVersion) the
+    /// store was at.
+    pub reset: Option<u64>,
+    pub objects: Vec<(serde_bytes::ByteBuf, serde_bytes::ByteBuf)>,
+}
+
+impl fmt::Debug for Load {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Load({} objects)", self.objects.len())
+    }
+}
+
 /// A log entry's payload.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Cmd {
     Batch(Batch),
     Check(Check),
+    Load(Load),
 }
 
 impl fmt::Display for Cmd {
@@ -71,6 +95,7 @@ impl fmt::Display for Cmd {
         match self {
             Cmd::Batch(b) => b.fmt(f),
             Cmd::Check(c) => write!(f, "Check(at {} rv {})", c.at, c.index),
+            Cmd::Load(l) => write!(f, "{l:?}"),
         }
     }
 }

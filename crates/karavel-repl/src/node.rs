@@ -2,13 +2,16 @@
 //! their own, behind the two things a store does with them: propose a
 //! batch and read the machine.
 
-use crate::logstore::{open_db, LogStats, LogStore};
+use crate::logstore::{open_db, LogStats, LogStore, CF_META, IMPORTED};
 use crate::net::{
     read_index, read_stream_frame, serve, AppCall, AppHandlers, AppStream, ForwardError, Net,
     NetFactory,
 };
 use crate::sm::{diverged_marker, Divergence, SmStats, StateMachine};
-use crate::types::{Applied, Batch, Check, Cmd, Raft, TypeConfig};
+use crate::types::{Applied, Batch, Check, Cmd, Load, Raft, TypeConfig};
+use karavel_core::state::log::{
+    db_err, drop_single_node_store, export_for_import, is_single_node_store, Db,
+};
 use karavel_core::state::{ApplyError, Machine, MachineOpts, Op, Reader};
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::errors::{ClientWriteError, RaftError};
@@ -49,6 +52,10 @@ pub struct ReplOpts {
     pub read_timeout: Duration,
     /// TLS between replicas: every replica of a cluster has it, or none.
     pub tls: Option<crate::tls::TlsOpts>,
+    /// For the import's test: fail the start after this many chunks of a
+    /// single-node store have been taken over, as a crash there would.
+    #[doc(hidden)]
+    pub import_fail_after: Option<usize>,
     /// Join a cluster that exists instead of forming one: start with no
     /// membership and wait for the leader to add this node
     /// ([`Node::add_replica`], called there). `peers` may then be empty.
@@ -80,6 +87,7 @@ impl ReplOpts {
             read_timeout: Duration::from_secs(5),
             check_every: Some(Duration::from_secs(5)),
             tls: None,
+            import_fail_after: None,
             join: false,
         }
     }
@@ -261,6 +269,36 @@ impl Node {
                 why.lines().next().unwrap_or_default()
             )));
         }
+        // A directory that holds a single-node store (`karavel_core::
+        // state::log`) is taken over: its objects are exported here, and
+        // put through this replica's own log below, at the versions
+        // they have. Until that is finished and recorded the old store
+        // is left as it was, so a start that dies on the way begins
+        // again from it.
+        let import = {
+            let db = open_db(&opts.dir)?;
+            let meta = db.cf_handle(CF_META).expect("raft meta family");
+            let done = db.get_cf(&meta, IMPORTED).map_err(db_err)?.is_some();
+            drop(meta);
+            let old = is_single_node_store(&opts.dir);
+            if done && old {
+                drop_single_node_store(&db)?;
+            }
+            drop(db);
+            if old && !done {
+                if opts.join || opts.peers.len() != 1 || !opts.peers.contains_key(&opts.id) {
+                    return Err(io::Error::other(format!(
+                        "{} holds a single-node store: it can only be started as the one replica \
+                         of a new cluster (peers naming replica {} alone); add the others once it runs",
+                        opts.dir.display(),
+                        opts.id
+                    )));
+                }
+                export_for_import(&opts.dir, machine.clone())?
+            } else {
+                None
+            }
+        };
         let db = open_db(&opts.dir)?;
         machine.first_index = 1;
         let (m, reader) = Machine::new(machine);
@@ -336,6 +374,52 @@ impl Node {
                     let _ = raft.initialize(members).await;
                 }
             });
+        }
+        // A cluster of one has nobody to wait for: stand at once instead
+        // of sitting out an election timeout on every start.
+        {
+            let (raft, me) = (raft.clone(), id);
+            rt.spawn(async move {
+                for _ in 0..200 {
+                    if let Ok(true) = raft.is_initialized().await {
+                        let m = raft.metrics().borrow_watched().membership_config.clone();
+                        if m.voter_ids().eq([me]) && !raft.is_leader() {
+                            let _ = raft.trigger().elect(false).await;
+                        }
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+        }
+        if let Some((index, family)) = import {
+            let taken = rt.block_on(import_store(
+                &raft,
+                &db,
+                index,
+                &family,
+                opts.import_fail_after,
+            ));
+            if let Err(e) = taken {
+                let _ = rt.block_on(raft.shutdown());
+                return Err(io::Error::other(format!(
+                    "taking over the single-node store in {}: {e}",
+                    opts.dir.display()
+                )));
+            }
+            // The one write that says it is done; what is left of the
+            // old store goes after it (and at the next start if not now).
+            let meta = db.cf_handle(CF_META).expect("raft meta family");
+            let mut synced = rocksdb::WriteOptions::default();
+            synced.set_sync(true);
+            db.put_cf_opt(&meta, IMPORTED, index.to_le_bytes(), &synced)
+                .map_err(db_err)?;
+            drop(meta);
+            drop_single_node_store(&db)?;
+            eprintln!(
+                "replica {id}: took over the single-node store in {} at resourceVersion {index}",
+                opts.dir.display()
+            );
         }
         // Snapshot by log volume, on every node: each purges its own log
         // behind its own snapshot.
@@ -834,6 +918,64 @@ impl Node {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
+}
+
+/// Put a single-node store's objects (the family `family`, exported at
+/// operation index `index`) through this replica's log, as the leader of
+/// a cluster of one: `Load` entries of a few megabytes each.
+async fn import_store(
+    raft: &Raft,
+    db: &Arc<Db>,
+    index: u64,
+    family: &str,
+    fail_after: Option<usize>,
+) -> io::Result<()> {
+    let t = Instant::now();
+    while !raft.is_leader() {
+        if t.elapsed() > Duration::from_secs(30) {
+            return Err(io::Error::other("this replica did not come to lead"));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let cf = db
+        .cf_handle(family)
+        .ok_or_else(|| io::Error::other("the exported object set is gone"))?;
+    let mut reset = Some(index);
+    let mut chunk: Vec<(serde_bytes::ByteBuf, serde_bytes::ByteBuf)> = Vec::new();
+    let mut bytes = 0usize;
+    let mut sent = 0usize;
+    let mut send = async |chunk: &mut Vec<_>, reset: &mut Option<u64>| -> io::Result<()> {
+        if fail_after.is_some_and(|n| sent >= n) {
+            return Err(io::Error::other("stopped by the test"));
+        }
+        let load = Load {
+            reset: reset.take(),
+            objects: std::mem::take(chunk),
+        };
+        raft.client_write(Cmd::Load(load))
+            .await
+            .map_err(io::Error::other)?;
+        sent += 1;
+        Ok(())
+    };
+    for item in db.iterator_cf(&cf, rocksdb::IteratorMode::Start) {
+        let (k, v) = item.map_err(db_err)?;
+        bytes += k.len() + v.len();
+        chunk.push((
+            serde_bytes::ByteBuf::from(k.into_vec()),
+            serde_bytes::ByteBuf::from(v.into_vec()),
+        ));
+        if bytes >= 4 << 20 {
+            bytes = 0;
+            send(&mut chunk, &mut reset).await?;
+        }
+    }
+    // The last chunk, or the only one: an empty store still has an
+    // index to move to.
+    if !chunk.is_empty() || reset.is_some() {
+        send(&mut chunk, &mut reset).await?;
+    }
+    Ok(())
 }
 
 /// One read-index round at a time, for everyone waiting.

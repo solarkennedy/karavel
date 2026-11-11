@@ -465,6 +465,69 @@ fn snapshot_families(db: &Db) -> Vec<u64> {
         .collect()
 }
 
+/// The family prefix of an object set exported for import into a
+/// replicated store ([`export_for_import`]).
+pub const IMPORT_PREFIX: &str = "import-";
+
+/// Whether the database at `dir` holds a store in this module's format
+/// (the single-node log), whatever else it holds.
+pub fn is_single_node_store(dir: &std::path::Path) -> bool {
+    Db::list_cf(&db_options(), dir)
+        .unwrap_or_default()
+        .iter()
+        .any(|c| c == CF_LOG)
+}
+
+/// For a single-node store that is to become the first replica of a
+/// replicated one (`karavel-repl`): recover it, and write its live
+/// object set (keys, versions, bytes, as [`write_object_set`] writes
+/// them) into a family of its own, `import-<index>`, synced. Returns the
+/// log index the store was at and the family's name; the log and the
+/// snapshot it was recovered from are left as they were, so this can be
+/// run again from the start after a crash. `None` if `dir` holds no
+/// single-node store.
+pub fn export_for_import(
+    dir: &std::path::Path,
+    mut opts: MachineOpts,
+) -> io::Result<Option<(u64, String)>> {
+    if !is_single_node_store(dir) {
+        return Ok(None);
+    }
+    opts.arena.shared = false;
+    let (m, reader, log, _) = recover(LogOpts::new(dir), opts)?;
+    let db = &log.db;
+    let index = m.applied_index();
+    let name = format!("{IMPORT_PREFIX}{index:020}");
+    for old in Db::list_cf(&db_options(), dir).unwrap_or_default() {
+        if old.starts_with(IMPORT_PREFIX) {
+            db.drop_cf(&old).map_err(db_err)?;
+        }
+    }
+    db.create_cf(&name, &db_options()).map_err(db_err)?;
+    {
+        let _g = reader.pin();
+        write_object_set(db, &name, &reader, reader.snapshot())?;
+    }
+    db.flush_wal(true).map_err(db_err)?;
+    Ok(Some((index, name)))
+}
+
+/// Remove what a single-node store kept in `db` (its log, its meta, its
+/// snapshots, an exported object set), once a replicated store has taken
+/// its contents over. The replicated store's own families, snapshots
+/// included (`snap-<index>-<n>`), are not touched.
+pub fn drop_single_node_store(db: &Db) -> io::Result<()> {
+    for cf in Db::list_cf(&db_options(), db.path()).unwrap_or_default() {
+        let old_snapshot = cf
+            .strip_prefix(SNAP_PREFIX)
+            .is_some_and(|i| i.parse::<u64>().is_ok());
+        if cf == CF_LOG || cf == CF_META || cf.starts_with(IMPORT_PREFIX) || old_snapshot {
+            db.drop_cf(&cf).map_err(db_err)?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct RecoveryReport {
     /// Index of the snapshot loaded, 0 if none.

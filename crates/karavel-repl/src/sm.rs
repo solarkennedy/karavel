@@ -432,6 +432,22 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                         index: at(self),
                     }
                 }
+                EntryPayload::Normal(Cmd::Load(load)) => {
+                    let mut m = self.inner.machine.lock().unwrap();
+                    if let Some(index) = load.reset {
+                        m.reset_to(index);
+                    }
+                    for (k, v) in &load.objects {
+                        load_object(&mut m, k, v)?;
+                    }
+                    m.publish_loaded();
+                    let index = m.applied_index();
+                    self.inner.applied.send_replace(index);
+                    Applied {
+                        results: Vec::new(),
+                        index,
+                    }
+                }
                 EntryPayload::Normal(Cmd::Batch(batch)) => {
                     // A batch that does not decode was never one this
                     // code proposed; refusing to go on is the only safe

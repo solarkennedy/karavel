@@ -28,6 +28,9 @@ pub const CF_META: &str = "raft-meta";
 const VOTE: &[u8] = b"vote";
 const PURGED: &[u8] = b"purged";
 const COMMITTED: &[u8] = b"committed";
+/// Set once a single-node store's contents have been taken over
+/// (`Node::start`): the log index it was at.
+pub(crate) const IMPORTED: &[u8] = b"imported";
 
 /// Open (or create) the database a replica keeps everything in: the Raft
 /// log, its metadata, and the snapshot families already there.

@@ -1033,3 +1033,111 @@ fn replicas_speak_tls() {
     let r = c.node(l).propose(&[put("e", "n1", Some(0))]).unwrap();
     c.converged(*r[0].as_ref().unwrap());
 }
+
+/// A single-node store, written the way the single-node gateway writes
+/// one (`karavel_core::state::log`), in `dir`: creates, replaces and
+/// deletes, a snapshot in the middle, frames after it. Returns what a
+/// reader saw at the end.
+fn single_node_store(dir: &std::path::Path) -> (u64, State) {
+    use karavel_core::state::log::{recover, snapshot, LogOpts};
+    let (mut m, r, mut log, _) = recover(LogOpts::new(dir), machine_opts()).unwrap();
+    let handle = log.handle();
+    let mut write = |m: &mut karavel_core::state::Machine, ops: Vec<Op>| {
+        log.append(m.applied_index() + 1, &ops).unwrap();
+        m.apply(&ops);
+    };
+    for i in 0..300 {
+        write(&mut m, vec![put(&format!("s{i}"), "n1", Some(0))]);
+    }
+    for i in 0..50 {
+        write(
+            &mut m,
+            vec![
+                put(&format!("s{i}"), "n2", None),
+                Op::Delete {
+                    key: key(&format!("s{}", 299 - i)),
+                    expected_rv: None,
+                },
+            ],
+        );
+    }
+    snapshot(&handle, &r).unwrap();
+    // A large object, so the import takes more than one chunk.
+    for i in 0..40 {
+        write(
+            &mut m,
+            vec![Op::Put {
+                key: key(&format!("big{i}")),
+                expected_rv: Some(0),
+                bytes: pod(&format!("big{i}"), "n3", 200_000),
+            }],
+        );
+    }
+    write(&mut m, vec![put("s7", "n4", None)]);
+    dump(&r)
+}
+
+/// A directory holding a single-node store, started as the one replica
+/// of a new cluster, is taken over: every object at the version it had,
+/// the next write at the next version. It is done once (a restart finds
+/// a replica's directory and nothing else), a start that dies half way
+/// begins again and ends the same, and the cluster then grows like any
+/// other, the new replicas receiving what was taken over.
+#[test]
+fn a_single_node_store_becomes_a_replica() {
+    let mut c = Cluster::sized("import", 2000, 0);
+    c.peers.insert(1, free_addr());
+    let dir = c.dir.join("1");
+    let (index, before) = single_node_store(&dir);
+    assert_eq!(before.len(), 300 - 50 + 40);
+    assert!(karavel_core::state::log::is_single_node_store(&dir));
+
+    // It does not start as part of something bigger...
+    let mut o = ReplOpts::new(
+        1,
+        c.peers[&1].clone(),
+        [(1, c.peers[&1].clone()), (2, free_addr())].into(),
+        &dir,
+    );
+    let e = Node::start(o.clone(), machine_opts())
+        .err()
+        .expect("refused");
+    assert!(e.to_string().contains("single-node store"), "{e}");
+    // ...and a start that dies after the first chunk of two leaves it to
+    // begin again.
+    o.peers = [(1, c.peers[&1].clone())].into();
+    o.import_fail_after = Some(1);
+    let e = Node::start(o, machine_opts()).err().expect("stopped");
+    assert!(e.to_string().contains("stopped by the test"), "{e}");
+    assert!(karavel_core::state::log::is_single_node_store(&dir));
+
+    c.start(1);
+    assert_eq!(dump(c.reader(1)), (index, before.clone()));
+    assert!(!karavel_core::state::log::is_single_node_store(&dir));
+    let r = c.node(1).propose(&[put("after", "n1", Some(0))]).unwrap();
+    assert_eq!(r, vec![Ok(index + 1)]);
+    let r = c.node(1).propose(&[put("s7", "n5", Some(index))]).unwrap();
+    assert_eq!(r, vec![Ok(index + 2)]);
+
+    // Again from disk: a replica's directory, the same state.
+    let (_, with_two_more) = dump(c.reader(1));
+    c.stop(1);
+    c.start(1);
+    c.converged(index + 2);
+    assert_eq!(dump(c.reader(1)), (index + 2, with_two_more.clone()));
+
+    // And it grows.
+    c.add(2);
+    c.add(3);
+    c.voters(&[1, 2, 3]);
+    let state = c.converged(index + 2);
+    assert!(state == with_two_more);
+    c.checked();
+    c.stop(1);
+    let l = c.leader();
+    let r = c
+        .node(l)
+        .propose(&[put("without-1", "n1", Some(0))])
+        .unwrap();
+    c.converged(*r[0].as_ref().unwrap());
+}

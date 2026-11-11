@@ -58,6 +58,11 @@ replicas talk to each other over mutual TLS (`--raft-tls-ca`,
 `--raft-tls-cert`, `--raft-tls-key`; `karavel-bench certs --dir <d>
 --replica 1,2,3` mints a set).
 
+`hack/repl/import-test.sh` writes to a plain durable gateway (no
+`--raft-*`), kills it, starts its directory as the one replica of a new
+cluster and checks every object is there at the version it had; then
+grows it to three and kills the first.
+
 The full control plane on a replicated store: `REPLICAS=3
 hack/north/control-plane.sh start <run-dir> [kwok-procs]` (also
 `hack/north/smoke.sh`, `hack/sdk/bench.sh`). The gateway with the north

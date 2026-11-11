@@ -2139,23 +2139,51 @@ impl Store {
     /// What a replace keeps from the stored object: `status` (unless this
     /// is the status subresource, which replaces only that), uid and
     /// creation timestamp, as the apiserver's update strategies do.
-    fn merge_update(kind: &KindInfo, mut current: Value, body: &Value, status_only: bool) -> Value {
+    /// A replace: the body, with what a client cannot change kept from
+    /// the stored object (its identity, uid, creation time, and its
+    /// status unless this is the status subresource). The body may leave
+    /// the name and namespace out, as the URL has them; if it gives
+    /// them they must be the object's, as upstream requires.
+    fn merge_update(
+        kind: &KindInfo,
+        mut current: Value,
+        body: &Value,
+        status_only: bool,
+    ) -> Result<Value, ApiError> {
         if status_only {
             current["status"] = body["status"].clone();
-            return current;
+            return Ok(current);
+        }
+        for field in ["name", "namespace"] {
+            let has = current["metadata"][field].as_str().unwrap_or("");
+            let sent = body["metadata"][field].as_str().unwrap_or("");
+            if !sent.is_empty() && sent != has {
+                return Err(ApiError::bad_request(format!(
+                    "the {field} of the provided object ({sent}) does not match the {field} on the URL ({has})"
+                )));
+            }
         }
         let status = current["status"].take();
         let uid = current["metadata"]["uid"].take();
         let ts = current["metadata"]["creationTimestamp"].take();
+        let name = current["metadata"]["name"].take();
+        let namespace = current["metadata"]["namespace"].take();
         let mut next = body.clone();
         next["kind"] = Value::String(kind.kind.to_string());
         next["apiVersion"] = Value::String(kind.api_version.to_string());
         if !status.is_null() {
             next["status"] = status;
         }
+        if !next["metadata"].is_object() {
+            next["metadata"] = json!({});
+        }
         next["metadata"]["uid"] = uid;
         next["metadata"]["creationTimestamp"] = ts;
-        next
+        next["metadata"]["name"] = name;
+        if !namespace.is_null() {
+            next["metadata"]["namespace"] = namespace;
+        }
+        Ok(next)
     }
 
     /// Replace (PUT).
@@ -2174,7 +2202,7 @@ impl Store {
         let kind = &KINDS[k];
         let sent = Self::sent_rv(&body)?;
         self.modify(k, ns, name, sent, |cur| {
-            Ok(Self::merge_update(kind, cur, &body, status_only))
+            Self::merge_update(kind, cur, &body, status_only)
         })
         .await
     }
@@ -2897,7 +2925,7 @@ impl Store {
             ));
         }
         let current: Value = serde_json::from_slice(&old.json()).expect("stored json");
-        let next = Self::merge_update(kind, current, &body, status_only);
+        let next = Self::merge_update(kind, current, &body, status_only)?;
         Ok(
             self.lease_publish(&mut shard, &skey, EventType::Modified, |rv| {
                 Self::encode_obj(LEASE, next, rv, writer, None)
@@ -4316,6 +4344,64 @@ mod tests {
         }
         stop.store(true, Relaxed);
         writer.join().unwrap();
+    }
+
+    /// A replace whose body leaves out the name and namespace (the URL
+    /// has them) replaces that object: it is still in its namespace's
+    /// list, under its name. One that names another object is refused.
+    #[test]
+    fn a_replace_keeps_the_objects_identity() {
+        let s = Arc::new(Store::new());
+        let made = s
+            .create(
+                CONFIGMAP,
+                "default",
+                json!({"metadata": {"name": "c"}, "data": {"k": "1"}}),
+            )
+            .unwrap();
+        let put =
+            |body: Value| rt().block_on(s.update_as(CONFIGMAP, "default", "c", body, false, None));
+        let o = put(json!({"metadata": {}, "data": {"k": "2"}})).unwrap();
+        assert_eq!(
+            (o.meta.name.as_str(), o.meta.namespace.as_str()),
+            ("c", "default")
+        );
+        let o = put(json!({"data": {"k": "3"}})).unwrap();
+        assert!(o.rv > made.rv);
+        let v: Value = serde_json::from_slice(&o.json()).unwrap();
+        assert_eq!(v["metadata"]["namespace"], "default");
+        assert_eq!(
+            v["metadata"]["uid"],
+            serde_json::from_slice::<Value>(&made.json()).unwrap()["metadata"]["uid"]
+        );
+        let (_, items) = s.list(CONFIGMAP, Some("default"), &Filter::default());
+        assert_eq!(items.len(), 1, "the replaced object left its namespace");
+        assert_eq!(items[0].rv, o.rv);
+        for other in [
+            json!({"metadata": {"name": "d"}}),
+            json!({"metadata": {"name": "c", "namespace": "kube-system"}}),
+        ] {
+            assert_eq!(put(other).unwrap_err().code, 400);
+        }
+        // Leases go the same way.
+        s.create(
+            LEASE,
+            "kube-node-lease",
+            json!({"metadata": {"name": "n1"}, "spec": {"holderIdentity": "n1"}}),
+        )
+        .unwrap();
+        let l = s
+            .update(
+                LEASE,
+                "kube-node-lease",
+                "n1",
+                json!({"spec": {"holderIdentity": "n1"}}),
+                false,
+            )
+            .unwrap();
+        assert_eq!(l.meta.namespace, "kube-node-lease");
+        let (_, items) = s.list(LEASE, Some("kube-node-lease"), &Filter::default());
+        assert_eq!(items.len(), 1);
     }
 
     #[test]

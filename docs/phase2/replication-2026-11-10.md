@@ -498,6 +498,74 @@ CA but not against the id it claims (any replica's certificate admits
 the caller as a peer); the SDK door and the etcd seam are unix sockets
 guarded by file mode, as before.
 
+## From one node to a cluster
+
+Added 2026-11-11. A gateway with a data directory and no `--raft-*`
+flags keeps its store in the single-node format (`state/log.rs`: its
+own log frames and snapshots), which a replica could not read: a
+deployment that started on one node had no way to become three.
+
+A replica started on such a directory, as the one replica of a new
+cluster (`--raft-id 1 --raft-listen A --raft-peers 1=A`), takes the
+store over (`Node::start`):
+
+1. The single-node store is recovered as it would recover itself
+   (snapshot, then frames) and its live objects are written out as an
+   object set, keys with their versions.
+2. The replica forms its cluster of one and puts that set through its
+   own log as `Load` entries of about 4 MB: the first empties the
+   machine and moves it to the store's index, each loads its objects at
+   the versions they have and publishes. So every object keeps its
+   `resourceVersion`, the next write gets the next one, and clients
+   that watched the single node resume as after any restart.
+3. One synced write records that it is done, and the single-node log,
+   its snapshot and the exported set are dropped.
+
+Because the contents went through the log, a replica added afterwards
+receives them like anything else, and the checksum covers them. Until
+step 3 the old store is untouched: a start that dies on the way begins
+again from it (the first `Load` of the new attempt empties whatever the
+last one loaded). A directory in the old format refuses to start as
+part of a larger cluster or as a joiner, since two stores cannot both
+be the beginning.
+
+Also here: a cluster of one stands for election as soon as it starts,
+instead of sitting out an election timeout nobody else will answer.
+
+`tests/cluster.rs`, `a_single_node_store_becomes_a_replica`: a store
+written through the single-node log (creates, replaces, deletes, a
+snapshot in the middle, 8 MB of large objects after it) and its
+directory started as a replica: refused as one of two; stopped by the
+test after the first chunk and started again; then every key, version
+and byte the same, the next write at the next version, the same again
+after a restart with the old families gone, and the same on two
+replicas added to it, which carry on when the first is stopped.
+
+`hack/repl/import-test.sh`, on gateways: a plain durable gateway given
+400 ConfigMaps (58 replaced, 37 deleted), a node with its Lease and a
+pod the scheduler binds, then killed with SIGKILL; its directory
+started with `SIZE=1 hack/repl/cluster.sh start`. Run of 2026-11-11:
+"took over the single-node store ... at resourceVersion 504", the same
+365 objects at the same versions, the Lease and the bound pod there,
+the next write at 505; replicas 2 and 3 added and holding the same;
+replica 1 killed, another leading, nothing missing. With `TLS=1` too.
+
+Writing that test turned up a bug of the south door's that has nothing
+to do with replication: a `PUT` whose body leaves out
+`metadata.namespace` (the URL has it; `curl` does this, client-go does
+not) stored the object without one, and it vanished from its
+namespace's list while still answering by name. A replace now keeps the
+stored object's name and namespace, and refuses a body that names
+another (`a_replace_keeps_the_objects_identity`).
+
+Not done: the single-node path is still what a gateway without
+`--raft-*` runs, so "one node" is two things until it is retired; the
+import holds the store twice in memory while it runs (the recovered
+machine, then the replica's); the replica's address is what it was
+started with (`--raft-listen`), and changing it later is not supported,
+so the one node should be given the address its future peers will
+reach it at.
+
 ## Tests
 
 - **openraft's storage suite** on the RocksDB log store and the state
@@ -628,9 +696,10 @@ Loose ends:
   follower often enough to see 409s (the checker counts them as
   refused). The apiserver retries without limit.
 
-- The single-node durable path (`state/log.rs`) and the Raft path are two
-  formats in one directory layout; a store cannot move from one to the
-  other. The single node should become a cluster of one.
+- The single-node durable path (`state/log.rs`) is still there, for the
+  measurements built on it, and is a different format from a replica's.
+  A store in it is taken over by a replica started on its directory
+  ("From one node to a cluster"); nothing goes the other way.
 - A failover restarts the scheduler from the store. Bindings in flight
   at the kill are proposed again by the new one; nothing is lost, the
   pods wait an election longer.

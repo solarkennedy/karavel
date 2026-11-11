@@ -343,6 +343,7 @@ pub struct ArenaWriter {
     next_large_id: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
 pub struct ArenaOpts {
     pub chunk_size: usize,
     pub max_chunks: usize,

@@ -28,8 +28,13 @@ fixes behaviour gets a check that fails first.
       "TLS between replicas"; `TLS=1` with the `hack/repl` tests). Left:
       all replicas or none (no rolling switch); rotation is a restart;
       the caller's certificate is not tied to the id it claims.
-- [ ] 1.5 **Single node = cluster of one.** One on-disk format; the
-      `state/log.rs` path goes, or is importable.
+- [x] 1.5 **Single node = cluster of one.** Done 2026-11-11 as an
+      import (`phase2/replication`, "From one node to a cluster";
+      `hack/repl/import-test.sh`): a single-node directory started as a
+      replica is taken over, versions kept, and grows. Left: retire the
+      single-node path itself (a gateway without `--raft-*` still runs
+      it; the Phase 0 harnesses measure it); changing a replica's
+      address.
 - [ ] 1.6 **Loose ends:** object counts atomic with a snapshot install;
       unconditional PUT retried without the 8-attempt limit;
       `Retry-After` on 503.
