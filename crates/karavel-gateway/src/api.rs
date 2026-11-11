@@ -262,7 +262,7 @@ fn status_body(code: u16, reason: &str, message: &str) -> Bytes {
     Bytes::from(serde_json::to_vec(&v).unwrap())
 }
 
-fn error(e: ApiError) -> Response<Body> {
+pub(crate) fn error(e: ApiError) -> Response<Body> {
     json_response(
         StatusCode::from_u16(e.code).unwrap(),
         status_body(e.code, e.reason, &e.message),
@@ -557,17 +557,31 @@ async fn unknown(
 }
 
 #[allow(clippy::too_many_arguments)] // axum extractors, one per request part
+#[allow(clippy::too_many_arguments)]
 async fn collection(
     State(store): State<Arc<Store>>,
     Extension(KindIdx(k)): Extension<KindIdx>,
     cert: Option<Extension<CertPrincipal>>,
+    forwarded: Option<Extension<crate::forward::Forwarded>>,
     Path(params): Path<HashMap<String, String>>,
     Query(q): Query<ListQuery>,
+    uri: axum::http::Uri,
     method: Method,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response<Body> {
     store.stats.requests.fetch_add(1, Relaxed);
+    // Leases are the leader's: anywhere else the request goes to it. A
+    // watch is relayed further in, as a stream (`Store::lease_watch`).
+    if k == LEASE && !(method == Method::GET && is_true(&q.watch)) {
+        let fwd = forwarded.is_some();
+        let c = cert.as_deref();
+        if let Some(r) =
+            crate::forward::lease_http(&store, fwd, &method, &uri, &headers, &body, c).await
+        {
+            return r;
+        }
+    }
     let ns = params.get("ns").cloned();
     match method {
         Method::GET => {
@@ -605,7 +619,7 @@ async fn collection(
                     _ => Ok(()),
                 },
             };
-            if let Err(e) = barrier.and_then(|_| store.lease_read_gate(k)) {
+            if let Err(e) = barrier {
                 return error(e);
             }
             if is_true(&q.watch) {
@@ -961,6 +975,7 @@ async fn item(
     State(store): State<Arc<Store>>,
     Extension(KindIdx(k)): Extension<KindIdx>,
     cert: Option<Extension<CertPrincipal>>,
+    forwarded: Option<Extension<crate::forward::Forwarded>>,
     Path(params): Path<HashMap<String, String>>,
     uri: axum::http::Uri,
     method: Method,
@@ -977,6 +992,8 @@ async fn item(
         body,
         false,
         cert,
+        uri.clone(),
+        forwarded.is_some(),
     )
     .await
 }
@@ -986,6 +1003,7 @@ async fn status(
     State(store): State<Arc<Store>>,
     Extension(KindIdx(k)): Extension<KindIdx>,
     cert: Option<Extension<CertPrincipal>>,
+    forwarded: Option<Extension<crate::forward::Forwarded>>,
     Path(params): Path<HashMap<String, String>>,
     uri: axum::http::Uri,
     method: Method,
@@ -1002,6 +1020,8 @@ async fn status(
         body,
         true,
         cert,
+        uri.clone(),
+        forwarded.is_some(),
     )
     .await
 }
@@ -1033,8 +1053,18 @@ async fn item_or_status(
     body: Bytes,
     status_only: bool,
     cert: Option<Extension<CertPrincipal>>,
+    uri: axum::http::Uri,
+    forwarded: bool,
 ) -> Response<Body> {
     store.stats.requests.fetch_add(1, Relaxed);
+    if k == LEASE {
+        let c = cert.as_deref();
+        if let Some(r) =
+            crate::forward::lease_http(&store, forwarded, &method, &uri, &headers, &body, c).await
+        {
+            return r;
+        }
+    }
     static ONCE: std::sync::Once = std::sync::Once::new();
     if std::env::var_os("KARAVEL_GATEWAY_DEBUG_HEADERS").is_some() {
         ONCE.call_once(|| eprintln!("gateway: first item request {method} headers: {headers:?}"));
@@ -1079,7 +1109,7 @@ async fn item_or_status(
                     _ => Ok(()),
                 },
             };
-            if let Err(e) = barrier.and_then(|_| store.lease_read_gate(k)) {
+            if let Err(e) = barrier {
                 return error(e);
             }
             match store.get(k, ns, name) {

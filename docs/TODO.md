@@ -14,10 +14,12 @@ fixes behaviour gets a check that fails first.
       leader, so a wrong leader stops the cluster (a vote among the
       checksums would stop only it); a snapshot is checked after it is
       installed, not on arrival.
-- [ ] 1.2 **Lease forwarding.** A follower forwards Lease writes and
-      reads to the leader, so a kubelet or an apiserver can sit beside
-      any replica. Test: the north smoke with the apiserver on a
-      follower; lincheck with Leases.
+- [x] 1.2 **Lease forwarding.** Done 2026-11-11 (`phase2/replication`,
+      "Leases from a follower"; `hack/repl/lease-test.sh`; the north
+      smoke with `LEADER=2`). With it: Lease versions forward across
+      leaders, and a returning replica no longer deposes the leader.
+      Left: one unbatched round trip per call (Phase 2b's gateway
+      tier); Leases are outside the linearizability checker.
 - [ ] 1.3 **Membership changes.** Add, remove and replace a replica at
       run time (openraft has it; a door has to expose it). Test: grow
       1 → 3, replace a dead replica, under the kill-test writer.

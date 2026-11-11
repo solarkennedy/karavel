@@ -323,10 +323,24 @@ fn writes_failover_restart() {
     c.converged(last);
 
     // The old leader comes back with its directory: it rebuilds from its
-    // own log and catches up on what it missed.
+    // own log and catches up on what it missed. It comes back as a
+    // follower: the replica that leads goes on leading, in the same
+    // term, through the return and for a while after (several election
+    // timeouts).
+    let term = c.node(leader2).status().term;
     c.start(leader);
     let state = c.converged(last);
     assert_eq!(state.len(), 53);
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_millis(1500) {
+        let st = c.node(leader2).status();
+        assert!(
+            c.node(leader2).is_leader() && st.term == term,
+            "the returning replica disturbed the leader: {st:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(c.node(leader).status().term, term);
     assert_eq!(c.reader(leader).stats.live.get(KIND_POD), 53);
 
     // And the whole cluster restarts: every replica rebuilds from disk.
@@ -642,4 +656,79 @@ fn a_changed_object_is_found() {
     let d = c.wait_diverged(followers[1]);
     assert!(matches!(d, Divergence::FromLeader { .. }), "{d}");
     assert_eq!(c.node(leader).diverged(), None);
+}
+
+/// The application's own calls between replicas: a request answered by
+/// the callee's handler, many at once; a stream of frames that ends when
+/// the handler ends it; and one the caller hangs up on, which the
+/// handler's sender sees as closed.
+#[test]
+fn application_calls_and_streams() {
+    let c = Cluster::new("app", 2000);
+    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let closed2 = closed.clone();
+    c.node(1).serve_app(
+        Arc::new(|req| [b"echo:".as_slice(), &req].concat()),
+        Arc::new(move |req| {
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            let closed = closed2.clone();
+            tokio::runtime::Handle::current().spawn(async move {
+                let _ = tx.send(b"first".to_vec()).await;
+                if req == b"forever" {
+                    tx.closed().await;
+                    closed.store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    for i in 0..3u8 {
+                        let _ = tx.send(vec![i]).await;
+                    }
+                }
+            });
+            rx
+        }),
+    );
+    let ttl = Duration::from_secs(5);
+    assert_eq!(
+        c.node(2).app_call(1, b"a".to_vec(), ttl).unwrap(),
+        b"echo:a"
+    );
+    std::thread::scope(|s| {
+        for t in 0..8u8 {
+            let n = c.node(if t % 2 == 0 { 2 } else { 3 });
+            s.spawn(move || {
+                for i in 0..200u8 {
+                    assert_eq!(
+                        n.app_call(1, vec![t, i], ttl).unwrap(),
+                        [b"echo:".as_slice(), &[t, i]].concat()
+                    );
+                }
+            });
+        }
+    });
+    // A replica with no handler says so.
+    assert!(c.node(1).app_call(2, b"a".to_vec(), ttl).is_err());
+
+    let mut rx = c.node(3).app_stream(1, b"three".to_vec(), ttl);
+    let mut got = Vec::new();
+    while let Some(f) = rx.blocking_recv() {
+        got.push(f);
+    }
+    assert_eq!(got, vec![b"first".to_vec(), vec![0u8], vec![1], vec![2]]);
+    // No such replica, or nobody there: the stream just ends.
+    assert!(c
+        .node(3)
+        .app_stream(9, vec![], ttl)
+        .blocking_recv()
+        .is_none());
+
+    let mut rx = c.node(3).app_stream(1, b"forever".to_vec(), ttl);
+    assert_eq!(rx.blocking_recv().unwrap(), b"first");
+    drop(rx);
+    let t = Instant::now();
+    while !closed.load(std::sync::atomic::Ordering::Relaxed) {
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "the handler never saw the hang-up"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }

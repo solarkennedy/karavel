@@ -41,13 +41,19 @@ throughout. `--raft-check-ms` sets how often checksums are compared
 (5000; `/karavel/replica` shows `checks`, `checksCompared` and
 `lastCheck`).
 
+`hack/repl/lease-test.sh` is Leases through any replica: every Lease
+call made through followers and read back through the others, watches
+relayed from the leader, the leader killed and then paused.
+
 The full control plane on a replicated store: `REPLICAS=3
 hack/north/control-plane.sh start <run-dir> [kwok-procs]` (also
 `hack/north/smoke.sh`, `hack/sdk/bench.sh`). The gateway with the north
 door and the nodes is replica 1 and asks to lead; replicas 2 and 3 are
-bare gateways.
+bare gateways. `LEADER=2` has replica 2 ask instead, which leaves the
+north door and the nodes beside a follower.
 
 On real machines each replica is `karavel-bench gateway --data-dir <dir>
 --raft-id <i> --raft-listen <addr> --raft-peers 1=<addr>,2=<addr>,3=<addr>`
-with the same peer list everywhere. Nodes and the apiserver go to the
-leader (`--raft-campaign` on the replica that has them).
+with the same peer list everywhere. Nodes and the apiserver can go to any replica; beside the leader
+(`--raft-campaign` on the replica that has them) their Lease calls are
+local instead of a round trip.

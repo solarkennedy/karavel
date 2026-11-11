@@ -53,9 +53,11 @@ writer() { # <replica>: create ConfigMaps through it until told to stop
 }
 for i in 1 2 3; do writer "$i" & done
 
+disturbed=0
 fail_over() { # kill the leader, report the new one, bring the old one back
-  local old new t0
+  local old new now term t0
   old=$($C leader "$RUN"); t0=$EPOCHREALTIME
+  term=$(curl -s "$(api "$old")/karavel/replica" | jq -r .term)
   $C kill "$RUN" "$old"
   new=$($C leader "$RUN")
   pod "$new" "after-$1"
@@ -64,6 +66,11 @@ fail_over() { # kill the leader, report the new one, bring the old one back
   sleep "$PHASE"
   $C start-one "$RUN" "$old"
   sleep "$PHASE"
+  # The replica that came back follows; it did not take the lead back,
+  # nor cost the cluster an election.
+  now=$($C leader "$RUN")
+  [ "$now" = "$new" ] && [ "$(curl -s "$(api "$now")/karavel/replica" | jq -r .term)" = "$((term + 1))" ] \
+    || { echo "kill $1: replica $old's return disturbed the leader (replica $new led, replica $now leads, term $(curl -s "$(api "$now")/karavel/replica" | jq -r .term) after $term)"; disturbed=1; }
 }
 pod "$L" before; echo "scheduler on the first leader (replica $L) binds: $(bound "$L" before)"
 sleep "$PHASE"
@@ -92,4 +99,5 @@ echo "not acknowledged but applied (outcome was unknown to the client): $extra"
 echo "replicas identical (name@resourceVersion, $(wc -l < "$RUN/list-1") objects): $same"
 echo "longest stall in acknowledgements: $stall s"
 $C status "$RUN"
-[ "$lost" = 0 ] && [ "$same" = yes ] && echo PASS || { echo FAIL; exit 1; }
+echo "a returning replica left the leader alone: $([ "$disturbed" = 0 ] && echo yes || echo NO)"
+[ "$lost" = 0 ] && [ "$same" = yes ] && [ "$disturbed" = 0 ] && echo PASS || { echo FAIL; exit 1; }

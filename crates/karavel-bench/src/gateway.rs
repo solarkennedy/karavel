@@ -154,6 +154,7 @@ pub fn run(a: GatewayArgs) {
             .unwrap_or(sized.snapshot_log_bytes),
         ..sized
     }));
+    karavel_gateway::serve_replica_calls(&store);
     // For hack/repl/diverge-test.sh only: after this many seconds, put
     // an object in this replica's machine that no log entry created.
     if let (Some(node), Some(secs)) = (

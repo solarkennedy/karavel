@@ -9,6 +9,7 @@
 pub mod api;
 pub mod defaults;
 pub mod etcd;
+pub mod forward;
 pub mod leader;
 pub mod lifecycle;
 pub mod nodeauth;
@@ -23,6 +24,7 @@ pub mod tls;
 
 pub use api::{router, spawn_server, ServerHandle};
 pub use etcd::spawn_etcd;
+pub use forward::serve_replica_calls;
 pub use leader::Controllers;
 pub use lifecycle::{Lifecycle, LifecycleOpts, LifecycleStats};
 pub use proxy::{Proxy, ProxyConfig};

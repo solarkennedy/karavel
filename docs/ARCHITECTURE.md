@@ -1238,9 +1238,11 @@ linearizability checker under pauses, kills and loss of quorum. Replicas
 compare state while running (2026-11-11): the machine keeps a checksum
 of every object's key, version and bytes, the leader logs its own and
 each replica compares at the same log position; one that differs stops
-and stays stopped. Open: Lease forwarding, membership changes, transport
-security, and any measurement on separate machines (`docs/TODO.md` is
-the list).
+and stays stopped. A replica that is not leading passes Lease calls to
+the leader (2026-11-11), so nodes and an apiserver can sit beside any
+replica; a returning replica no longer unseats the leader (Pre-Vote, no
+campaign on restart). Open: membership changes, transport security, and
+any measurement on separate machines (`docs/TODO.md` is the list).
 
 **Phase 2b — the south door at scale.** `karavel-gateway` serving the full
 kubelet whitelist, stock kwok at 1M nodes against a replicated core. This is

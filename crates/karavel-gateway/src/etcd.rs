@@ -709,6 +709,100 @@ fn apply_status(e: ApplyError) -> Status {
     }
 }
 
+// ---- Lease keys on a replica that is not leading (`forward.rs`) -----------
+
+/// A unary request on a Lease key, as it goes to the leader: the etcd
+/// message, encoded.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum SeamReq {
+    Range(#[serde(with = "serde_bytes")] Vec<u8>),
+    Put(#[serde(with = "serde_bytes")] Vec<u8>),
+    DeleteRange(#[serde(with = "serde_bytes")] Vec<u8>),
+    Txn(#[serde(with = "serde_bytes")] Vec<u8>),
+}
+
+/// The seam without a socket: what the leader runs another replica's
+/// Lease requests through, whether or not an apiserver is connected to
+/// this replica.
+pub(crate) struct Headless(Shim);
+
+impl Headless {
+    pub(crate) fn new(store: Arc<Store>) -> Headless {
+        Headless(Shim::new(store))
+    }
+
+    /// Run one request here and return the response message, encoded.
+    pub(crate) async fn run(&self, req: SeamReq) -> Result<Vec<u8>, Status> {
+        use prost::Message;
+        let bad = |_| Status::invalid_argument("forwarded request does not decode");
+        let shim = &self.0;
+        Ok(match req {
+            SeamReq::Range(b) => {
+                let r = RangeRequest::decode(b.as_slice()).map_err(bad)?;
+                shim.range(&r).await?.encode_to_vec()
+            }
+            SeamReq::Put(b) => {
+                let p = PutRequest::decode(b.as_slice()).map_err(bad)?;
+                let rv = shim.put(&p, None).await.map_err(apply_status)?;
+                PutResponse {
+                    header: shim.header(rv),
+                    prev_kv: None,
+                }
+                .encode_to_vec()
+            }
+            SeamReq::DeleteRange(b) => {
+                let d = DeleteRangeRequest::decode(b.as_slice()).map_err(bad)?;
+                let (rv, n) = shim.delete(&d, None).await.map_err(apply_status)?;
+                DeleteRangeResponse {
+                    header: shim.header(rv),
+                    deleted: n,
+                    prev_kvs: Vec::new(),
+                }
+                .encode_to_vec()
+            }
+            SeamReq::Txn(b) => {
+                let t = TxnRequest::decode(b.as_slice()).map_err(bad)?;
+                shim.txn(&t).await?.encode_to_vec()
+            }
+        })
+    }
+}
+
+impl Shim {
+    fn new(store: Arc<Store>) -> Shim {
+        Shim {
+            keeper: Arc::new(Keeper::spawn(store.snapshot_reader())),
+            store,
+            leases: Arc::new(Mutex::new(Leases {
+                by_id: HashMap::new(),
+                next: 0x4b41_5241_5645_4c00, // "KARAVEL\0": ids a client cannot mistake for its own
+            })),
+            next_watch: Arc::new(AtomicI64::new(0)),
+            opaque_last: Arc::new(Mutex::new(OpaqueLast::default())),
+        }
+    }
+
+    /// A request on `key` that the leader has to answer (a Lease key, on
+    /// a replica that is not leading): its response. `None`: answer here.
+    async fn elsewhere<Rq: prost::Message, Rs: prost::Message + Default>(
+        &self,
+        key: &[u8],
+        req: &Rq,
+        wrap: fn(Vec<u8>) -> SeamReq,
+    ) -> Result<Option<Rs>, Status> {
+        if kind_hint(utf8(key)?) != LEASE {
+            return Ok(None);
+        }
+        match crate::forward::lease_seam(&self.store, wrap(req.encode_to_vec())).await {
+            None => Ok(None),
+            Some(Err(status)) => Err(status),
+            Some(Ok(msg)) => Rs::decode(msg.as_slice())
+                .map(Some)
+                .map_err(|e| Status::unavailable(format!("etcdserver: no leader ({e})"))),
+        }
+    }
+}
+
 // ---- gRPC services --------------------------------------------------------
 
 #[tonic::async_trait]
@@ -723,16 +817,24 @@ impl Kv for Shim {
         }
         // Leases are the leading replica's soft state (and not behind the
         // barrier: they are not in the log). Elsewhere there are none to
-        // range over, and saying so would be a wrong answer.
-        if kind_hint(utf8(&r.get_ref().key)?) == LEASE {
-            self.store.lease_read_gate(LEASE).map_err(|e| {
-                Status::unavailable(format!("etcdserver: no leader ({})", e.message))
-            })?;
+        // range over, and saying so would be a wrong answer: the leader
+        // is asked.
+        if let Some(resp) = self
+            .elsewhere(&r.get_ref().key, r.get_ref(), SeamReq::Range)
+            .await?
+        {
+            return Ok(Response::new(resp));
         }
         Ok(Response::new(Shim::range(self, r.get_ref()).await?))
     }
 
     async fn put(&self, r: Request<PutRequest>) -> Result<Response<PutResponse>, Status> {
+        if let Some(resp) = self
+            .elsewhere(&r.get_ref().key, r.get_ref(), SeamReq::Put)
+            .await?
+        {
+            return Ok(Response::new(resp));
+        }
         let rv = Shim::put(self, r.get_ref(), None)
             .await
             .map_err(apply_status)?;
@@ -746,6 +848,12 @@ impl Kv for Shim {
         &self,
         r: Request<DeleteRangeRequest>,
     ) -> Result<Response<DeleteRangeResponse>, Status> {
+        if let Some(resp) = self
+            .elsewhere(&r.get_ref().key, r.get_ref(), SeamReq::DeleteRange)
+            .await?
+        {
+            return Ok(Response::new(resp));
+        }
         let (rv, n) = Shim::delete(self, r.get_ref(), None)
             .await
             .map_err(apply_status)?;
@@ -757,6 +865,21 @@ impl Kv for Shim {
     }
 
     async fn txn(&self, r: Request<TxnRequest>) -> Result<Response<TxnResponse>, Status> {
+        // The apiserver's transactions are on one key: the compare's.
+        let t = r.get_ref();
+        let key = t.compare.first().map(|c| c.key.as_slice()).or_else(|| {
+            t.success.first().and_then(|op| match &op.request {
+                Some(request_op::Request::RequestPut(p)) => Some(p.key.as_slice()),
+                Some(request_op::Request::RequestDeleteRange(d)) => Some(d.key.as_slice()),
+                Some(request_op::Request::RequestRange(g)) => Some(g.key.as_slice()),
+                _ => None,
+            })
+        });
+        if let Some(key) = key {
+            if let Some(resp) = self.elsewhere(key, t, SeamReq::Txn).await? {
+                return Ok(Response::new(resp));
+            }
+        }
         Ok(Response::new(Shim::txn(self, r.get_ref()).await?))
     }
 
@@ -1350,16 +1473,7 @@ pub fn spawn_etcd(path: &Path, store: Arc<Store>, workers: usize) -> ServerHandl
     let std_listener = std::os::unix::net::UnixListener::bind(path)
         .unwrap_or_else(|e| panic!("bind {}: {e}", path.display()));
     std_listener.set_nonblocking(true).expect("nonblocking");
-    let shim = Shim {
-        keeper: Arc::new(Keeper::spawn(store.snapshot_reader())),
-        store,
-        leases: Arc::new(Mutex::new(Leases {
-            by_id: HashMap::new(),
-            next: 0x4b41_5241_5645_4c00, // "KARAVEL\0": ids a client cannot mistake for its own
-        })),
-        next_watch: Arc::new(AtomicI64::new(0)),
-        opaque_last: Arc::new(Mutex::new(OpaqueLast::default())),
-    };
+    let shim = Shim::new(store);
     ServerHandle::new("etcd", workers, async move {
         let listener = tokio::net::UnixListener::from_std(std_listener).expect("listener");
         let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);

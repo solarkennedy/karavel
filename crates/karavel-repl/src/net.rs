@@ -13,6 +13,13 @@
 //! a fresh family in the receiver's database, then an empty frame. The
 //! receiver hands the family to Raft, which installs it.
 //!
+//! Two more calls carry whatever the application above gives them, to
+//! a handler the callee's application registered ([`AppHandlers`]): one
+//! request for one response, and one request answered by frames until
+//! either side closes. That is how a store passes to the leader what
+//! only the leader holds (Leases), without this crate knowing what a
+//! Lease is.
+//!
 //! Nothing here is encrypted or authenticated beyond the node id: the
 //! replication network is the trusted one of §10.
 
@@ -35,9 +42,11 @@ use rocksdb::IteratorMode;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::io;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 
 const MAGIC: u64 = 0x4b52_564c_5241_4654; // "KRVLRAFT"
 const MAX_FRAME: usize = 1 << 30;
@@ -58,6 +67,31 @@ enum Req {
     /// A follower asking the leader for a read index: the log position a
     /// replica must have applied before a read is linearizable.
     ReadIndex,
+    /// The application's own call: bytes in, bytes out.
+    App(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// The application's own stream: answered by raw frames, not a
+    /// `Resp`, until the callee's handler ends it or the caller hangs up.
+    /// Nothing else follows on the connection.
+    AppStream(#[serde(with = "serde_bytes")] Vec<u8>),
+}
+
+pub type AppCall = Arc<dyn Fn(Vec<u8>) -> Vec<u8> + Send + Sync>;
+pub type AppStream = Arc<dyn Fn(Vec<u8>) -> mpsc::Receiver<Vec<u8>> + Send + Sync>;
+
+/// What answers the application's calls on this node. Both are called
+/// on a blocking thread of the node's runtime (`Handle::current()` is
+/// the node's), and may block.
+#[derive(Clone, Default)]
+pub struct AppHandlers(Arc<RwLock<Option<(AppCall, AppStream)>>>);
+
+impl AppHandlers {
+    pub fn set(&self, call: AppCall, stream: AppStream) {
+        *self.0.write().unwrap() = Some((call, stream));
+    }
+
+    fn get(&self) -> Option<(AppCall, AppStream)> {
+        self.0.read().unwrap().clone()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -67,6 +101,7 @@ enum Resp {
     Vote(VoteResponse<TypeConfig>),
     Snapshot(SnapshotResponse<TypeConfig>),
     Forward(Result<Applied, ForwardError>),
+    App(#[serde(with = "serde_bytes")] Vec<u8>),
     /// The callee's Raft has stopped, or the request made no sense.
     Failed(String),
 }
@@ -221,6 +256,26 @@ pub(crate) async fn read_index(raft: &Raft) -> Result<u64, ForwardError> {
 }
 
 impl Net {
+    /// The application's call, to this peer's handler.
+    pub async fn app(&mut self, req: Vec<u8>, ttl: Duration) -> io::Result<Vec<u8>> {
+        match self.call(&Req::App(req), ttl).await {
+            Ok(Resp::App(r)) => Ok(r),
+            Ok(Resp::Failed(e)) => Err(io::Error::other(e)),
+            Ok(_) => Err(io::Error::other("unexpected response")),
+            Err(e) => Err(e.into_io()),
+        }
+    }
+
+    /// Open the application's stream on this peer: the request is sent
+    /// and the connection, on which the answer's frames arrive
+    /// ([`read_stream_frame`]), is handed over.
+    pub async fn app_stream(mut self, req: Vec<u8>) -> io::Result<TcpStream> {
+        let body = encode(&Req::AppStream(req))?;
+        let s = self.connect().await?;
+        write_frame(s, &body).await?;
+        Ok(self.conn.take().expect("connected"))
+    }
+
     /// Ask this peer, as leader, for a read index.
     pub async fn read_index(&mut self, ttl: Duration) -> Result<u64, ForwardError> {
         match self.call(&Req::ReadIndex, ttl).await {
@@ -384,21 +439,32 @@ impl RaftNetworkFactory<TypeConfig> for NetFactory {
 }
 
 /// Accept peers until the listener fails.
-pub async fn serve(listener: TcpListener, me: u64, raft: Raft, sm: StateMachine) {
+pub async fn serve(listener: TcpListener, me: u64, raft: Raft, sm: StateMachine, app: AppHandlers) {
     loop {
         let Ok((conn, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
-        let (raft, sm) = (raft.clone(), sm.clone());
+        let (raft, sm, app) = (raft.clone(), sm.clone(), app.clone());
         tokio::spawn(async move {
             // A peer going away ends its connection; nothing to report.
-            let _ = serve_conn(conn, me, raft, sm).await;
+            let _ = serve_conn(conn, me, raft, sm, app).await;
         });
     }
 }
 
-async fn serve_conn(mut s: TcpStream, me: u64, raft: Raft, sm: StateMachine) -> io::Result<()> {
+/// The next frame of an application stream.
+pub async fn read_stream_frame(s: &mut TcpStream) -> io::Result<Vec<u8>> {
+    read_frame(s).await
+}
+
+async fn serve_conn(
+    mut s: TcpStream,
+    me: u64,
+    raft: Raft,
+    sm: StateMachine,
+    app: AppHandlers,
+) -> io::Result<()> {
     s.set_nodelay(true)?;
     let mut hello = [0u8; 24];
     s.read_exact(&mut hello).await?;
@@ -440,6 +506,37 @@ async fn serve_conn(mut s: TcpStream, me: u64, raft: Raft, sm: StateMachine) -> 
                 }
             }
             Req::ReadIndex => Resp::ReadIndex(read_index(&raft).await),
+            Req::App(b) => match app.get() {
+                Some((call, _)) => match tokio::task::spawn_blocking(move || call(b)).await {
+                    Ok(out) => Resp::App(out),
+                    Err(e) => Resp::Failed(e.to_string()),
+                },
+                None => Resp::Failed("no application handler".into()),
+            },
+            Req::AppStream(b) => {
+                let Some((_, stream)) = app.get() else {
+                    return Ok(());
+                };
+                let mut frames = tokio::task::spawn_blocking(move || stream(b))
+                    .await
+                    .map_err(io::Error::other)?;
+                let (mut rd, mut wr) = s.split();
+                let mut hung_up = [0u8; 1];
+                loop {
+                    tokio::select! {
+                        f = frames.recv() => match f {
+                            Some(f) => {
+                                wr.write_all(&(f.len() as u32).to_le_bytes()).await?;
+                                wr.write_all(&f).await?;
+                            }
+                            None => return Ok(()),
+                        },
+                        // The caller sends nothing more: anything read
+                        // here is its end of the connection closing.
+                        _ = rd.read(&mut hung_up) => return Ok(()),
+                    }
+                }
+            }
             Req::Forward(batch) => {
                 Resp::Forward(match raft.client_write(Cmd::Batch(batch)).await {
                     Ok(r) => Ok(r.data),

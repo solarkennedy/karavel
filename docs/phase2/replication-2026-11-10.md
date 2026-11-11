@@ -90,7 +90,8 @@ the leader has follows the leader:
   rebuilds the Lease map from the Leases in its machine with every one
   counted as renewed now (the code a restart runs, and §4's "a new leader
   starts a fresh grace period for every node"), and only then reports
-  itself leading. Lease writes anywhere else are refused with 503.
+  itself leading. Lease calls anywhere else go to it ("Leases from a
+  follower", 2026-11-11; until then they were refused with 503).
 - **The scheduler and the lifecycle controller** are started where the
   store leads and stopped where it stops (`leader::Controllers`). Each
   start builds its state from the store as it then is.
@@ -159,8 +160,9 @@ Two more things came out of the same audit:
   the scheduler) is the real leader's to do, so the leadership thread
   confirms against a quorum five times a second and gives up `leading`
   when it cannot (within 1 s).
-- **A follower refuses Lease reads** (503), as it refused writes: it has
+- **A follower refused Lease reads** (503), as it refused writes: it has
   no Leases, and "not found" would be a wrong answer, not an old one.
+  (Since 2026-11-11 it asks the leader instead: next section but one.)
 
 ### The checker
 
@@ -303,6 +305,93 @@ start beside the marker, and with the marker removed it rebuilt from
 disk, caught up and passed 32 comparisons; all three listed the same
 116 objects at the same versions, none acknowledged missing.
 
+## Leases from a follower
+
+Added 2026-11-11. Leases are the leader's soft state and stay that way
+(§4), which left a kubelet or an apiserver beside any other replica
+with 503 on every heartbeat. Now a replica that is not leading passes
+each Lease call to the one that is (`karavel-gateway/src/forward.rs`),
+over two calls the replication transport gained for whatever the
+application above it wants to say to another replica (`Node::
+app_call_start`: bytes in, bytes out; `Node::app_stream`: frames until
+either side closes; `karavel-repl` does not know what a Lease is).
+
+- **A request at the API** goes whole: method, path, headers, body, and
+  the caller's certificate identity as this replica verified it. The
+  leader runs it through its own router, so the node authorizer, the
+  version check, and the routing of a renewal to its holder's watches
+  are the leader's, unchanged, and the answer comes back as it was.
+- **A request at the etcd seam** on a `/registry/leases` key (range,
+  put, delete, txn) goes whole as well, to a seam the leader keeps for
+  the purpose whether or not an apiserver is connected to it.
+- **A watch**, from either door, is the leader's watch relayed as a
+  stream of events. It ends when the leader stops leading or is lost,
+  and the client opens it again, at whoever leads then.
+
+A call that reaches a replica that turns out not to lead is refused
+there (503), never passed on a second time. A forwarded call that gets
+no answer is a 503 whose outcome is unknown, like any write through a
+leader change.
+
+Three things this turned up, fixed with it:
+
+- **Lease versions went backwards over a failover.** They started from
+  each process's start time, so a replica that started earlier and came
+  to lead later handed out lower versions than its predecessor had,
+  which a watch cache takes for the past. They now start from the
+  leader's term (term × 2^44, a counter below): forward across leaders
+  with no clock read.
+- **A returning replica deposed the leader.** openraft restarts a former
+  leader with an immediate campaign in a higher term (and a follower
+  whose timer fires raises its term before asking). Either unseats a
+  healthy leader: writes stall for an election, the scheduler restarts,
+  and every Lease's renew time is reset. Every `start-one` in the kill
+  test had been costing that, unnoticed. A former leader now comes back
+  as a follower (`enable_leader_restore` off: it never resumes its old
+  term either way) and elections are preceded by Pre-Vote. The cost is a
+  slower failover: about 2 s without a leader after a kill (1.9 and
+  2.2 s measured), where it was 1.6–1.8 s.
+- **A replica that stopped leading kept its Lease watchers**, attached
+  to a map nothing would update again. They are let go when it stops
+  leading. A PATCH of a Lease on a follower answered 404; it is passed
+  on like the rest.
+
+`hack/repl/lease-test.sh` is the check, written first (30 of its checks
+failed on the build before): through followers, create, get, list,
+renew, a stale renewal's 409, patch, delete, each read back through the
+other replicas at the same version; a watch through one follower seeing
+renewals made through the other and through the leader, in order; a
+node identity's watch seeing its own Lease only; the leader killed (the
+relayed watches end, the Leases are on the new leader, versions go
+forward, the old version is refused and the new one taken, the old
+leader returns as a follower and does not reset anything); the leader
+paused until another leads (its own watchers end, and it answers with
+the new leader's Leases once awake). 41 checks, passing.
+`REPLICAS=3 LEADER=2 hack/north/smoke.sh` runs the whole control plane
+(stock apiserver on the seam, controller manager with its
+leader-election Leases, kwok's node heartbeats) beside a follower:
+passes, as it does beside the leader.
+
+What it costs and does not do:
+
+- **A round trip per call.** A renewal through the leader takes 0.9 ms
+  and through a follower 1.6 ms (loopback, `curl`'s own measure, 400
+  each). Nothing is batched: a million nodes heartbeating through
+  followers is a hundred thousand calls a second to one leader, which
+  is what Phase 2b's gateway tier is for.
+- **A list is one frame.** Every Lease in one message, through the
+  leader's memory and the follower's.
+- **A leader change still resets renew times** (§4: a fresh grace
+  period for every node) and ends every Lease watch.
+- **A deposed leader that does not know it yet** answers Lease calls
+  from its own map for up to about a second (the leadership re-proof);
+  a renewal it takes in that second is lost, which costs a node one
+  heartbeat.
+- **The identity a follower passes on is believed**, as everything on
+  the replication transport is (§10; TLS between replicas is not done).
+- Lease reads are not covered by the linearizability checker: they are
+  not in the log, and their versions restart with each leader.
+
 ## Tests
 
 - **openraft's storage suite** on the RocksDB log store and the state
@@ -320,6 +409,12 @@ disk, caught up and passed 32 comparisons; all three listed the same
     snapshot onto a machine that already held 20 objects, its indexes
     and counts are right, a watch cursor from before gets `Gone`, and
     the next write goes through it.
+  - The old leader's return leaves the replica that leads leading, in
+    the same term.
+  - The application's calls between replicas: a request answered by
+    the callee's handler, eight callers at once; a stream that ends
+    when the handler ends it; one the caller hangs up on, which the
+    handler sees.
   - Checksums compared every 40 ms through all of the above, so a
     replica stopping itself without cause (after an election, a restart
     from disk, a snapshot install) fails the test it happens in.
@@ -352,7 +447,7 @@ killed and brought back. Run of 2026-11-10 (8 cores, one SSD):
 | Replicas identical at the end (name and resourceVersion, 6,645 objects) | **yes**, all three, two of them restarted from disk |
 | Not acknowledged but applied | 2 (in flight at a kill: the client got no answer and the write was committed, which is what "outcome unknown" means) |
 | Refused or unanswered | 284: 280 connections to the dead replica, 4 × 503 |
-| New leader after a kill | 1.6–1.7 s (election timeout 0.5–1 s, then the barrier and the Lease rebuild) |
+| New leader after a kill | 1.6–1.7 s (election timeout 0.5–1 s, then the barrier and the Lease rebuild); about 2 s since 2026-11-11, with Pre-Vote before the election |
 | Longest stall in acknowledgements, any writer | 1.61 s |
 | A pod created right after each failover | bound, by the new leader's scheduler |
 
@@ -392,13 +487,9 @@ Correctness of what is there:
 - **The divergence check compares against the leader** ("A replica that
   differs"): a leader that is wrong takes the cluster down rather than
   itself. A vote among the replicas' checksums would not.
-- **Leases are leader-only and not forwarded.** A kubelet connected to a
-  follower gets 503 on its heartbeat, and on reading its Lease. Nodes
-  must reach the leader; so must the apiserver, whose own Leases (leader
-  election of the stock controllers, its identity) are Leases like any
-  other. With reads linearizable this is now the only reason an
-  apiserver cannot sit beside a follower. A gateway
-  tier that forwards heartbeats is Phase 2b's.
+- **Lease calls from a follower are one round trip each**, unbatched
+  ("Leases from a follower"). A gateway tier that forwards heartbeats
+  in bulk is Phase 2b's.
 - **Membership is fixed at first start.** The peer list forms the
   cluster; there is no way to add, remove or replace a replica. openraft
   supports it; no door exposes it.

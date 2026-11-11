@@ -31,7 +31,9 @@
 # REPLICAS (N > 0: the store is a Raft cluster of N (docs/phase2); the
 # gateway here is replica 1 and prefers to lead, replicas 2..N are bare
 # gateways on 127.0.0.1:646<i>, peers on 746<i>, data in $DATA-<i>;
-# DATA defaults to <run-dir>/data).
+# DATA defaults to <run-dir>/data), LEADER (which replica asks to lead,
+# default 1; another puts the gateway with the north door and the nodes
+# beside a follower, its Lease calls passed to the leader).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 unset GOMAXPROCS
@@ -42,6 +44,7 @@ BACKEND=${BACKEND:-karavel}
 SDK=${SDK:-0}
 KCM_QPS=${KCM_QPS:-1000}
 REPLICAS=${REPLICAS:-0}
+LEADER=${LEADER:-1}
 # Everything upstream runs by default except what Karavel does itself
 # (node lifecycle) or what needs a cloud or a CNI.
 if [ "$BACKEND" = stock ]; then
@@ -108,11 +111,12 @@ start)
   if [ "$REPLICAS" -gt 0 ]; then
     DATA=${DATA:-$RUN/data}
     PEERS=$(for i in $(seq 1 "$REPLICAS"); do printf '%s=127.0.0.1:746%s,' "$i" "$i"; done); PEERS=${PEERS%,}
-    RAFT_ARGS="--raft-id 1 --raft-listen 127.0.0.1:7461 --raft-peers $PEERS --raft-campaign"
+    campaign() { [ "$LEADER" != "$1" ] || echo --raft-campaign; }
+    RAFT_ARGS="--raft-id 1 --raft-listen 127.0.0.1:7461 --raft-peers $PEERS $(campaign 1)"
     for i in $(seq 2 "$REPLICAS"); do
       nohup "$KB" gateway --scheduler --tls false --listen "127.0.0.1:646$i" --workers 2 \
         --run-dir "$RUN/replica-$i" --data-dir "$DATA-$i" --stats-secs 30 \
-        --raft-id "$i" --raft-listen "127.0.0.1:746$i" --raft-peers "$PEERS" ${GATEWAY_ARGS:-} \
+        --raft-id "$i" --raft-listen "127.0.0.1:746$i" --raft-peers "$PEERS" $(campaign "$i") ${GATEWAY_ARGS:-} \
         > "$RUN/logs/replica-$i.log" 2>&1 &
       echo $! > "$RUN/replica-$i.pid"
     done
@@ -131,8 +135,10 @@ start)
   for _ in $(seq 1 60); do grep -q '^gateway serving' "$RUN/logs/gateway.log" 2>/dev/null && break; sleep 0.5; done
   grep -q '^gateway serving' "$RUN/logs/gateway.log" || { echo "gateway did not start; see $RUN/logs/gateway.log" >&2; exit 1; }
   if [ "$REPLICAS" -gt 0 ]; then
-    for _ in $(seq 1 120); do [ "$(grep -E '^replica 1: (leading|no longer leading)' "$RUN/logs/gateway.log" | tail -1)" = "replica 1: leading" ] && break; sleep 0.25; done
-    [ "$(grep -E '^replica 1: (leading|no longer leading)' "$RUN/logs/gateway.log" | tail -1)" = "replica 1: leading" ] || { echo "replica 1 did not come to lead; see $RUN/logs/gateway.log" >&2; exit 1; }
+    LLOG=$RUN/logs/gateway.log; [ "$LEADER" = 1 ] || LLOG=$RUN/logs/replica-$LEADER.log
+    leads() { [ "$(grep -E "^replica $LEADER: (leading|no longer leading)" "$LLOG" | tail -1)" = "replica $LEADER: leading" ]; }
+    for _ in $(seq 1 120); do leads && break; sleep 0.25; done
+    leads || { echo "replica $LEADER did not come to lead; see $LLOG" >&2; exit 1; }
   fi
   [ -S "$RUN/etcd.sock" ] || { echo "no etcd socket at $RUN/etcd.sock" >&2; exit 1; }
   fi

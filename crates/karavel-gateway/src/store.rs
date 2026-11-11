@@ -585,6 +585,10 @@ struct Leases {
     shards: Vec<Mutex<HashMap<String, Arc<Obj>>>>,
     publish: Mutex<LeasePub>,
     rv: AtomicU64,
+    /// On a replica that is not leading: the highest Lease version it
+    /// has seen come back from the leader, which is what it knows of
+    /// the Lease version space.
+    seen: AtomicU64,
 }
 
 impl Leases {
@@ -607,7 +611,31 @@ impl Leases {
                 compacted_rv: 0,
             }),
             rv: AtomicU64::new(rv),
+            seen: AtomicU64::new(0),
         }
+    }
+
+    /// Move the version space above every version a leader of an
+    /// earlier term handed out: term in the high bits, a counter below.
+    /// No clock is read, so a replica that started earlier, or whose
+    /// clock is behind, cannot take Lease versions backwards when it
+    /// comes to lead (2^44 versions a term: years of renewals from a
+    /// million nodes).
+    fn enter_term(&self, term: u64) {
+        self.rv.fetch_max(term << 44, Relaxed);
+    }
+
+    /// Let go of every Lease watcher: their streams end and they come
+    /// back, to whoever leads now. For a replica that stops leading,
+    /// whose map nothing will update again.
+    fn disconnect(&self) {
+        let mut p = self.publish.lock().unwrap();
+        for pp in p.principals.values_mut() {
+            pp.subs.clear();
+        }
+        p.firehose = broadcast::channel(1 << 16).0;
+        p.history.clear();
+        p.anon = false;
     }
 }
 
@@ -987,12 +1015,15 @@ fn leadership(
                     Ok(()) => confirmed = Instant::now(),
                     Err(e) => {
                         leading.store(false, Relaxed);
+                        leases.disconnect();
                         eprintln!("replica {}: no longer leading ({e})", node.id());
                     }
                 }
             }
         } else if is && !leading.load(Relaxed) {
+            let term = node.status().term;
             if node.propose(&[]).is_ok() && node.is_leader() {
+                leases.enter_term(term);
                 Store::reload_leases(&reader, &leases);
                 confirmed = Instant::now();
                 leading.store(true, Relaxed);
@@ -1000,6 +1031,7 @@ fn leadership(
             }
         } else if !is && leading.load(Relaxed) {
             leading.store(false, Relaxed);
+            leases.disconnect();
             eprintln!("replica {}: no longer leading", node.id());
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -1262,18 +1294,44 @@ impl Store {
         self.node.as_ref()
     }
 
-    /// Leases exist as soft state on the leading replica only; anywhere
-    /// else a read would find none, which is a wrong answer rather than
-    /// an old one. Reads of the kind are refused there, like writes.
-    pub fn lease_read_gate(&self, k: usize) -> Result<(), ApiError> {
-        if k == LEASE {
-            self.lease_gate()
-        } else {
-            Ok(())
+    /// Where Lease calls go. Leases exist as soft state on the leading
+    /// replica only (§4), so a replica that is not leading passes each
+    /// one to the leader (`forward.rs`): `Some` is this replica's node
+    /// and the leader to ask, `None` means this store answers itself (it
+    /// leads, or is not a replica), and an error is a replica that knows
+    /// of no leader to ask.
+    pub(crate) fn lease_leader(&self) -> Result<Option<(&Arc<karavel_repl::Node>, u64)>, ApiError> {
+        let Some(node) = &self.node else {
+            return Ok(None);
+        };
+        if self.leading() {
+            return Ok(None);
+        }
+        match node.leader() {
+            Some(l) if l != node.id() => Ok(Some((node, l))),
+            _ => Err(ApiError::unavailable(
+                "Leases are served by the leader replica, and this one knows of none".into(),
+            )),
         }
     }
 
-    fn lease_gate(&self) -> Result<(), ApiError> {
+    /// A Lease version seen in an answer from the leader.
+    pub(crate) fn note_lease_rv(&self, rv: u64) {
+        self.leases.seen.fetch_max(rv, Relaxed);
+    }
+
+    /// A Lease as the leader sent it.
+    pub(crate) fn lease_obj(rv: u64, json: Bytes, writer: Writer) -> Arc<Obj> {
+        let meta = serde_json::from_slice::<Value>(&json)
+            .map(|v| Self::extract_meta(&KINDS[LEASE], &v))
+            .unwrap_or_default();
+        Obj::new_json(LEASE, rv, meta, json, writer)
+    }
+
+    /// The last resort behind the forwarding at the doors: a Lease call
+    /// that reaches a store that is not leading is refused, not answered
+    /// from a map nobody keeps.
+    pub(crate) fn lease_gate(&self) -> Result<(), ApiError> {
         if self.leading() {
             Ok(())
         } else {
@@ -2839,6 +2897,7 @@ impl Store {
         status_only: bool,
         sent: Option<u64>,
     ) -> Result<Arc<Obj>, ApiError> {
+        self.lease_gate()?;
         let kind = &KINDS[LEASE];
         let skey = Self::lease_key(ns, name);
         let mut shard = self.leases.shard(&skey).lock().unwrap();
@@ -2978,6 +3037,39 @@ impl Store {
         from_rv: u64,
         principal: Writer,
     ) -> Result<(Vec<Arc<Event>>, WatchRx), ApiError> {
+        self.lease_watch_from(ns, f, Some(from_rv), principal)
+    }
+
+    /// `from_rv`: `None` is from now with no replay (the seam's watch
+    /// without a revision), which only the replica that holds the
+    /// Leases can turn into a version.
+    pub(crate) fn lease_watch_from(
+        &self,
+        ns: Option<&str>,
+        f: &Filter,
+        from_rv: Option<u64>,
+        principal: Writer,
+    ) -> Result<(Vec<Arc<Event>>, WatchRx), ApiError> {
+        if let Some((node, leader)) = self.lease_leader()? {
+            // The leader's watch, relayed: its replay arrives as the
+            // stream's first frame, and a stream that ends (the leader
+            // changed, or went away) ends the watch, which the client
+            // opens again.
+            let rx = crate::forward::open_lease_watch(node, leader, ns, from_rv, &principal);
+            return Ok((
+                Vec::new(),
+                WatchRx::Remote(Box::new(RemoteWatch {
+                    leases: self.leases.clone(),
+                    rx,
+                    ns: ns.map(str::to_string),
+                    filter: f.clone(),
+                    pending: VecDeque::new(),
+                    routed: principal.is_some(),
+                })),
+            ));
+        }
+        self.lease_gate()?;
+        let from_rv = from_rv.unwrap_or_else(|| self.lease_rv());
         let matches = |o: &Obj| ns.is_none_or(|n| o.meta.namespace == n) && f.matches(&o.meta);
         let event = |o: &Arc<Obj>| {
             Arc::new(Event {
@@ -3150,6 +3242,38 @@ pub enum WatchRx {
     /// nodes, routed at publish time.
     Queue(tokio::sync::mpsc::Receiver<Arc<Event>>),
     Ring(Cursor),
+    /// A Lease watch on a replica that is not leading: the leader's,
+    /// relayed.
+    Remote(Box<RemoteWatch>),
+}
+
+pub struct RemoteWatch {
+    leases: Arc<Leases>,
+    rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ns: Option<String>,
+    filter: Filter,
+    pending: VecDeque<Arc<Event>>,
+    /// The leader's side is a node identity's queue.
+    routed: bool,
+}
+
+impl RemoteWatch {
+    async fn recv(&mut self) -> Result<Arc<Event>, WatchErr> {
+        loop {
+            if let Some(ev) = self.pending.pop_front() {
+                return Ok(ev);
+            }
+            let frame = self.rx.recv().await.ok_or(WatchErr::Closed)?;
+            let events = crate::forward::lease_watch_frame(&frame)?;
+            if let Some(rv) = events.iter().map(|e| e.rv).max() {
+                self.leases.seen.fetch_max(rv, Relaxed);
+            }
+            let (ns, f) = (&self.ns, &self.filter);
+            self.pending.extend(events.into_iter().filter(|e| {
+                ns.as_deref().is_none_or(|n| e.obj.meta.namespace == n) && f.matches(&e.obj.meta)
+            }));
+        }
+    }
 }
 
 impl WatchRx {
@@ -3161,6 +3285,7 @@ impl WatchRx {
             }),
             WatchRx::Queue(rx) => rx.recv().await.ok_or(WatchErr::Closed),
             WatchRx::Ring(c) => c.recv().await,
+            WatchRx::Remote(r) => r.recv().await,
         }
     }
 
@@ -3169,7 +3294,11 @@ impl WatchRx {
     /// routed queue's replay is read after the queue is registered and
     /// may overlap it, so its events are delivered as they come.
     pub fn ordered(&self) -> bool {
-        !matches!(self, WatchRx::Queue(_))
+        match self {
+            WatchRx::Queue(_) => false,
+            WatchRx::Remote(r) => !r.routed,
+            _ => true,
+        }
     }
 
     /// Every event up to the published index, without waiting, and that
@@ -3211,6 +3340,9 @@ impl Store {
     /// The soft version space Leases live in (`leases.rv`), which is not
     /// the log's.
     pub(crate) fn lease_rv(&self) -> u64 {
+        if self.node.is_some() && !self.leading() {
+            return self.leases.seen.load(Relaxed);
+        }
         self.leases.rv.load(Relaxed)
     }
 
@@ -3494,18 +3626,11 @@ impl Store {
         ns: Option<&str>,
         after: u64,
     ) -> Result<(Vec<Arc<Event>>, WatchRx), ApiError> {
-        let after = if after == 0 {
-            if k == LEASE {
-                self.lease_rv()
-            } else {
-                self.current_rv()
-            }
-        } else {
-            after
-        };
         if k == LEASE {
-            return self.lease_watch(ns, &Filter::default(), after, None);
+            let from = (after != 0).then_some(after);
+            return self.lease_watch_from(ns, &Filter::default(), from, None);
         }
+        let after = if after == 0 { self.current_rv() } else { after };
         self.watch(k, ns, &Filter::default(), after)
     }
 }

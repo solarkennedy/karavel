@@ -3,7 +3,10 @@
 //! batch and read the machine.
 
 use crate::logstore::{open_db, LogStats, LogStore};
-use crate::net::{read_index, serve, ForwardError, Net, NetFactory};
+use crate::net::{
+    read_index, read_stream_frame, serve, AppCall, AppHandlers, AppStream, ForwardError, Net,
+    NetFactory,
+};
 use crate::sm::{diverged_marker, Divergence, SmStats, StateMachine};
 use crate::types::{Applied, Batch, Check, Cmd, Raft, TypeConfig};
 use karavel_core::state::{ApplyError, Machine, MachineOpts, Op, Reader};
@@ -157,6 +160,11 @@ pub struct Node {
     pub sm_stats: Arc<SmStats>,
     pub forwarded: AtomicU64,
     sm: StateMachine,
+    app: AppHandlers,
+    /// Idle connections for the application's calls, per peer: a call
+    /// takes one (or opens one) and puts it back, so calls in flight do
+    /// not wait for each other.
+    app_conns: Arc<std::sync::Mutex<HashMap<u64, Vec<Net>>>>,
     db: Arc<karavel_core::state::log::Db>,
     diverged: watch::Receiver<Option<Divergence>>,
 }
@@ -192,6 +200,18 @@ impl Node {
             // Snapshots are taken by size (below), not by entry count.
             snapshot_policy: SnapshotPolicy::Never,
             max_in_snapshot_log_to_keep: opts.keep_entries,
+            // A replica that returns must not unseat the one that leads:
+            // an election stalls writes and resets everything the leader
+            // keeps in memory (Lease renew times, the scheduler). Two of
+            // openraft's defaults do exactly that. A restarted former
+            // leader campaigns at once in a higher term; here it comes
+            // back as a follower instead (it never resumes its old term
+            // either way, which is what the campaign is for). And a
+            // follower whose timer fires raises its term before asking;
+            // with Pre-Vote it asks first, and peers that hear a leader
+            // say no.
+            enable_leader_restore: Some(false),
+            enable_pre_vote: Some(true),
             ..Default::default()
         }
         .validate()
@@ -208,11 +228,12 @@ impl Node {
                 sm.clone(),
             ))
             .map_err(io::Error::other)?;
+        let app = AppHandlers::default();
         {
-            let (raft, sm) = (raft.clone(), sm.clone());
+            let (raft, sm, app) = (raft.clone(), sm.clone(), app.clone());
             rt.spawn(async move {
                 let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
-                serve(listener, id, raft, sm).await
+                serve(listener, id, raft, sm, app).await
             });
         }
         // Form the cluster. Every node offers the same membership; Raft
@@ -337,6 +358,8 @@ impl Node {
                 forwarded: AtomicU64::new(0),
                 diverged: sm.diverged(),
                 sm,
+                app,
+                app_conns: Default::default(),
                 db,
             },
             reader,
@@ -373,6 +396,107 @@ impl Node {
             last_check: self.sm.last_check().0,
             diverged: self.diverged.borrow().clone(),
         }
+    }
+
+    /// The replica this one believes leads, itself included.
+    pub fn leader(&self) -> Option<u64> {
+        self.raft.metrics().borrow_watched().current_leader
+    }
+
+    /// Answer the application's calls from other replicas
+    /// ([`app_call`](Self::app_call), [`app_stream`](Self::app_stream))
+    /// with these. Both run on a blocking thread of this node's runtime.
+    pub fn serve_app(&self, call: AppCall, stream: AppStream) {
+        self.app.set(call, stream);
+    }
+
+    fn app_net(&self, target: u64) -> io::Result<Net> {
+        if let Some(n) = self
+            .app_conns
+            .lock()
+            .unwrap()
+            .get_mut(&target)
+            .and_then(Vec::pop)
+        {
+            return Ok(n);
+        }
+        let addr = self
+            .peers
+            .get(&target)
+            .ok_or_else(|| io::Error::other(format!("no replica {target}")))?;
+        Ok(Net::new(self.id, target, addr.clone()))
+    }
+
+    /// Call replica `target`'s application handler: bytes in, bytes out.
+    /// The answer arrives on the receiver, which can be awaited on any
+    /// runtime. An error says nothing about whether the handler ran.
+    pub fn app_call_start(
+        &self,
+        target: u64,
+        req: Vec<u8>,
+        ttl: Duration,
+    ) -> oneshot::Receiver<io::Result<Vec<u8>>> {
+        let (tx, rx) = oneshot::channel();
+        let mut net = match self.app_net(target) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = tx.send(Err(e));
+                return rx;
+            }
+        };
+        let pool = self.app_conns.clone();
+        self.rt.spawn(async move {
+            let r = net.app(req, ttl).await;
+            if r.is_ok() {
+                let mut pool = pool.lock().unwrap();
+                let idle = pool.entry(target).or_default();
+                if idle.len() < 64 {
+                    idle.push(net);
+                }
+            }
+            let _ = tx.send(r);
+        });
+        rx
+    }
+
+    /// [`app_call_start`](Self::app_call_start), waited for. Blocking;
+    /// for a thread outside any runtime.
+    pub fn app_call(&self, target: u64, req: Vec<u8>, ttl: Duration) -> io::Result<Vec<u8>> {
+        self.app_call_start(target, req, ttl)
+            .blocking_recv()
+            .unwrap_or_else(|_| Err(io::Error::other("node is shut down")))
+    }
+
+    /// Open a stream on replica `target`'s application handler and
+    /// return its frames as they come. The stream ends (the receiver
+    /// yields `None`) when the handler ends it, the connection is lost,
+    /// or it could not be opened within `ttl`; dropping the receiver
+    /// hangs up, which the handler's sender sees as closed.
+    pub fn app_stream(&self, target: u64, req: Vec<u8>, ttl: Duration) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel(1024);
+        let Some(addr) = self.peers.get(&target) else {
+            return rx;
+        };
+        let net = Net::new(self.id, target, addr.clone());
+        self.rt.spawn(async move {
+            let Ok(Ok(mut s)) = tokio::time::timeout(ttl, net.app_stream(req)).await else {
+                return;
+            };
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    f = read_stream_frame(&mut s) => match f {
+                        Ok(f) => {
+                            if tx.send(f).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(_) => return,
+                    },
+                }
+            }
+        });
+        rx
     }
 
     /// Why this replica stopped itself, if it did: its state was found
