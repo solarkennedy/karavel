@@ -57,7 +57,11 @@ fixes behaviour gets a check that fails first.
       kube-scheduler by an admission policy (`hack/north/volumes.sh`)
       and refused by Karavel's own. Left: volume binding in Karavel's
       scheduler itself, if the hand-off ever costs too much.
-- [ ] 2.4 **Preemption.**
+- [x] 2.4 **Preemption.** Done 2026-11-11 (priority order, victims
+      lowest first, `Preempted` events, `nominatedNodeName`;
+      `hack/north/constraints.sh`). Left: PodDisruptionBudgets; pods
+      with inter-pod constraints do not preempt; nominated room is not
+      reserved.
 - [x] 2.5 **`Binding` subresource; not-ready via the taint.** Done
       2026-11-11: `pods/binding` on the bare gateway (the apiserver's
       with a north door); cordoned and not-ready nodes closed by taint,

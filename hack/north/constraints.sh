@@ -14,7 +14,8 @@
 # Then a node's worth of `solo` is deleted and a waiting replica takes
 # the place; a node is cordoned (a plain pod waits, one tolerating
 # `unschedulable` is placed); and a pod naming another scheduler is left
-# alone until that scheduler binds it through pods/binding.
+# alone until that scheduler binds it through pods/binding; and with the
+# nodes full a pod of a PriorityClass preempts one pod of none.
 # Usage: hack/north/constraints.sh
 # Env: RUN (target/north-run), REPLICAS, LEADER, SDK as hack/north/control-plane.sh.
 set -euo pipefail
@@ -172,4 +173,37 @@ echo '{"apiVersion":"v1","kind":"Binding","metadata":{"name":"theirs"},"target":
 for _ in $(seq 1 80); do [ "$($K get pod theirs -o jsonpath='{.status.phase}')" = Running ] && break; sleep 0.25; done
 [ "$($K get pod theirs -o jsonpath='{.spec.nodeName} {.status.phase}')" = "kwok-node-3 Running" ] || fail "theirs: $($K get pod theirs -o jsonpath='{.spec.nodeName} {.status.phase}')"
 echo "another scheduler's pod: left alone, then bound through pods/binding and Running on kwok-node-3"
+
+# Preemption: the nodes are filled with pods of no priority, and a pod
+# of a PriorityClass that fits nowhere makes room for itself.
+$K delete deployment spread solo near --wait=false > /dev/null
+$K delete pod anchor waits tolerates theirs --wait=false > /dev/null
+for _ in $(seq 1 120); do [ "$($K get pods --no-headers 2> /dev/null | wc -l)" = 0 ] && break; sleep 0.25; done
+cat <<YAML | $K apply -f - > /dev/null
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata: {name: important}
+value: 1000
+YAML
+deploy filler 12 '' > /dev/null
+$K set resources deployment filler --requests=cpu=16,memory=16Mi > /dev/null
+for _ in $(seq 1 160); do [ "$($K get pods -l app=filler --field-selector=status.phase=Running --no-headers 2> /dev/null | wc -l)" = 12 ] && [ "$($K get pods -l app=filler --no-headers | wc -l)" = 12 ] && break; sleep 0.25; done
+[ "$($K get pods -l app=filler --field-selector=status.phase=Running --no-headers | wc -l)" = 12 ] || fail "filler: not 12 Running (two 16-CPU pods to a 32-CPU node)"
+cat <<YAML | $K apply -f - > /dev/null
+apiVersion: v1
+kind: Pod
+metadata: {name: vip, namespace: default}
+spec:
+  priorityClassName: important
+  tolerations: [{key: kwok.x-k8s.io/node, operator: Exists, effect: NoSchedule}]
+  containers: [{name: c, image: registry.k8s.io/pause:3.10, resources: {requests: {cpu: "16", memory: 16Mi}}}]
+YAML
+for _ in $(seq 1 160); do [ "$($K get pod vip -o jsonpath='{.status.phase}')" = Running ] && break; sleep 0.25; done
+[ "$($K get pod vip -o jsonpath='{.status.phase}')" = Running ] || fail "vip did not get a node"
+pre=$($K get events --field-selector reason=Preempted -o json | jq -r '.items | length')
+[ "$pre" = 1 ] || fail "$pre pods were preempted for vip, one was enough"
+sleep 1
+[ "$($K get pods -l app=filler --field-selector=status.phase=Running --no-headers | wc -l)" = 11 ] || fail "filler: $($K get pods -l app=filler --field-selector=status.phase=Running --no-headers | wc -l) Running after the preemption, wanted 11"
+[ "$($K get pods -l app=filler --field-selector=status.phase=Pending --no-headers | wc -l)" = 1 ] || fail "filler: the replacement of the preempted pod should be Pending"
+echo "preemption: vip (priority 1000) Running on $($K get pod vip -o jsonpath='{.spec.nodeName}'); one filler pod preempted, its replacement Pending"
 echo PASS

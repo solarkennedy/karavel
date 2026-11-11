@@ -20,14 +20,15 @@
 //! group the first time a pod names one, counts into it the bound pods
 //! that match (those already there, then each as it is bound or goes),
 //! and re-checks the hard ones under the binder's lock before a write.
-//! Priorities and preemption are not implemented (COMPATIBILITY.md).
+//! Pods are placed highest priority first, and one that fits nowhere
+//! makes room for itself among pods of lower priority (`Live::preempt`).
 //! Pods naming another scheduler are left alone.
 
 use crate::store::{EventType, Filter, Store, WatchErr, WatchRx, EVENT, NAMESPACE, NODE, POD};
 use karavel_core::sched::{
-    quantity, AffinityTerm, Binder, Binding, Effect, NodeSpec, NodeTable, PodRequest, PodTable,
-    Resources, Scheduler, SchedulerConfig, SpreadConstraint, SpreadIndex, SymTerm, Taint,
-    Toleration, Verdict, NO_DOMAIN,
+    quantity, tolerates_all, AffinityTerm, Binder, Binding, Effect, NodeSpec, NodeTable,
+    PodRequest, PodTable, Resources, Scheduler, SchedulerConfig, SpreadConstraint, SpreadIndex,
+    SymTerm, Taint, Toleration, Verdict, NO_DOMAIN,
 };
 use karavel_k8s_proto::k8s::io::api::core::v1 as core;
 use karavel_k8s_proto::k8s::io::apimachinery::pkg::apis::meta::v1 as metav1;
@@ -89,6 +90,9 @@ pub struct LiveStats {
     pub attempt_ns_total: AtomicU64,
     pub bind_ns_total: AtomicU64,
     pub binds: AtomicU64,
+    /// Pods that made room for themselves, and the pods removed for them.
+    pub preemptions: AtomicU64,
+    pub victims: AtomicU64,
 }
 
 pub struct LiveScheduler {
@@ -141,6 +145,14 @@ struct Pending {
     attempts: u32,
     next_try: Instant,
     between: Arc<Between>,
+    /// `spec.priority`, which admission resolves from the pod's
+    /// PriorityClass: higher is placed first, and may make room for
+    /// itself among lower (`preempt`, unless `preemptionPolicy: Never`).
+    priority: i32,
+    preempt: bool,
+    /// When this pod last had pods removed for it: they take a moment
+    /// to go, and it does not ask again meanwhile.
+    preempted_at: Option<Instant>,
 }
 
 /// One expression of a node selector term, on a label or (`matchFields`)
@@ -507,7 +519,14 @@ struct Bound {
     gen: u32,
     req: Resources,
     counted: Vec<(u32, u32)>,
+    priority: i32,
 }
+
+/// How long a pod that had pods removed for it waits before asking for
+/// more: time for them to go (their grace periods are the kubelet's).
+const PREEMPT_AGAIN: Duration = Duration::from_secs(5);
+/// Nodes looked at for a place to preempt on, per pod and attempt.
+const PREEMPT_CANDIDATES: usize = 100;
 
 struct Live {
     store: Arc<Store>,
@@ -529,6 +548,8 @@ struct Live {
     pending: FxHashMap<PodKey, Pending>,
     /// Bound pods whose requests are reserved.
     bound: FxHashMap<PodKey, Bound>,
+    /// The bound pods of each node, for finding who could make room.
+    on_slot: FxHashMap<u32, Vec<PodKey>>,
     node_rx: Option<WatchRx>,
     pod_rx: Option<WatchRx>,
     nodes_changed: bool,
@@ -688,6 +709,7 @@ impl Live {
             port_groups: FxHashMap::default(),
             pending: FxHashMap::default(),
             bound: FxHashMap::default(),
+            on_slot: FxHashMap::default(),
             node_rx: None,
             pod_rx: None,
             nodes_changed: false,
@@ -705,6 +727,7 @@ impl Live {
         self.port_groups.clear();
         self.pending.clear();
         self.bound.clear();
+        self.on_slot.clear();
         let (nodes, node_rx) = self
             .store
             .watch(NODE, None, &Filter::default(), 0)
@@ -765,6 +788,12 @@ impl Live {
                 for (g, d) in b.counted {
                     self.spread.on_unbind(g, d);
                 }
+                if let Some(pods) = self.on_slot.get_mut(&b.slot) {
+                    pods.retain(|k| *k != key);
+                }
+                // Room was made: whoever is waiting for some looks again
+                // now, not at the end of its back-off.
+                self.nodes_changed = true;
             }
             return;
         }
@@ -809,6 +838,7 @@ impl Live {
                         self.spread.on_bind(g, d);
                     }
                     let gen = self.slot_gen[slot as usize];
+                    self.on_slot.entry(slot).or_default().push(key.clone());
                     self.bound.insert(
                         key,
                         Bound {
@@ -816,6 +846,7 @@ impl Live {
                             gen,
                             req,
                             counted,
+                            priority: spec.priority.unwrap_or(0),
                         },
                     );
                 }
@@ -893,7 +924,11 @@ impl Live {
             })
             .collect();
         let toleration_set = self.pods.intern_tolerations(tolerations);
-        let attempts = self.pending.get(&key).map(|p| p.attempts).unwrap_or(0);
+        let (attempts, preempted_at) = self
+            .pending
+            .get(&key)
+            .map(|p| (p.attempts, p.preempted_at))
+            .unwrap_or((0, None));
         let between = Arc::new(Between::of(&key.0, &obj.meta.labels, &spec));
         self.pending.insert(
             key,
@@ -908,6 +943,9 @@ impl Live {
                 toleration_set,
                 attempts,
                 next_try: Instant::now(),
+                priority: spec.priority.unwrap_or(0),
+                preempt: spec.preemption_policy.as_deref() != Some("Never"),
+                preempted_at,
             },
         );
     }
@@ -1168,7 +1206,14 @@ impl Live {
         if keys.is_empty() {
             return;
         }
-        keys.sort();
+        // Higher priority first, as upstream's queue: the scheduler is
+        // run on one rank at a time below, so a pod is not beaten to the
+        // last place by one of lower rank that another thread happened
+        // to reach first.
+        keys.sort_by(|a, b| {
+            let rank = |k: &PodKey| std::cmp::Reverse(self.pending[k].priority);
+            rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+        });
         // What the pods ask of each other, first: every group and term a
         // pod of this cycle names is registered before any membership is
         // worked out, so a pod counts toward a group another pod of the
@@ -1315,12 +1360,30 @@ impl Live {
             stats: &self.stats,
         };
         let sched = Scheduler::new(&self.nodes, &self.pods, &self.spread, self.opts.cfg.clone());
-        let rs = sched.run(&reqs, &binder);
+        let mut rs = karavel_core::sched::RunStats::default();
+        let mut from = 0;
+        while from < reqs.len() {
+            let rank = self.pending[&keys[from]].priority;
+            let to = from
+                + keys[from..]
+                    .iter()
+                    .take_while(|k| self.pending[*k].priority == rank)
+                    .count();
+            let tier = sched.run(&reqs[from..to], &binder);
+            rs.scheduled += tier.scheduled;
+            rs.rejected += tier.rejected;
+            rs.unschedulable += tier.unschedulable;
+            rs.dropped += tier.dropped;
+            rs.attempt_ns.extend(tier.attempt_ns);
+            from = to;
+        }
         let outcome = binder.outcome.into_inner().unwrap();
         let mut unschedulable = 0u64;
         // Pods found unschedulable on their first attempt get the
         // PodScheduled=False condition upstream's scheduler sets, once.
         let mut marks: Vec<(PodKey, u64, Option<String>)> = Vec::new();
+        // Pods of this cycle that fit nowhere and may preempt.
+        let mut wanting: Vec<usize> = Vec::new();
         let mut scheduled: Vec<(PodKey, String, String)> = Vec::new();
         for (i, k) in keys.iter().enumerate() {
             match outcome[i] {
@@ -1336,6 +1399,7 @@ impl Live {
                     // The binder counted it into its groups as it bound it.
                     let counted = self.domains(slot, reqs[i].member_of.clone());
                     let gen = self.slot_gen[slot as usize];
+                    self.on_slot.entry(slot).or_default().push(k.clone());
                     self.bound.insert(
                         k.clone(),
                         Bound {
@@ -1343,6 +1407,7 @@ impl Live {
                             gen,
                             req: p.req,
                             counted,
+                            priority: p.priority,
                         },
                     );
                 }
@@ -1366,6 +1431,19 @@ impl Live {
                     p.attempts += 1;
                     p.next_try = Instant::now() + self.opts.retry_after;
                     unschedulable += 1;
+                    // It may make room for itself, if what it lacks is
+                    // room: not where it asks something of other pods,
+                    // which removing pods by size does not answer.
+                    let r = &reqs[i];
+                    if asked[i].is_ok()
+                        && p.preempt
+                        && p.preempted_at.is_none_or(|t| t.elapsed() >= PREEMPT_AGAIN)
+                        && r.spread.iter().all(|c| !c.hard)
+                        && r.affinity.iter().all(|t| t.weight.is_some())
+                        && r.sym.iter().all(|t| !t.anti || t.weight.is_some())
+                    {
+                        wanting.push(i);
+                    }
                     if p.attempts == 1 {
                         marks.push((k.clone(), p.rv, asked[i].as_ref().err().cloned()));
                     }
@@ -1407,6 +1485,12 @@ impl Live {
             let message = format!("Successfully assigned {}/{} to {node}", k.0, k.1);
             self.event(k, uid, "Normal", "Scheduled", &message);
         }
+        // Preemption, highest rank first (the order of `keys`). Pods
+        // chosen for one pod are gone from the books for the next.
+        let mut taken: Vec<PodKey> = Vec::new();
+        for i in wanting {
+            self.preempt(&keys[i], &reqs[i], &mut taken);
+        }
         let s = &self.stats;
         s.cycles.fetch_add(1, Relaxed);
         s.scheduled.fetch_add(rs.scheduled, Relaxed);
@@ -1418,6 +1502,126 @@ impl Live {
             rs.attempt_ns.iter().map(|&n| n as u64).sum::<u64>(),
             Relaxed,
         );
+    }
+}
+
+impl Live {
+    /// Make room for pending pod `k` (which fit nowhere) among bound
+    /// pods of lower priority: upstream's DefaultPreemption, reduced to
+    /// what it decides on. On each node the pod could go to but for
+    /// room (its taints tolerated, its node affinity met), the pods of
+    /// lower priority are taken lowest first until the pod fits; the
+    /// node chosen is the one whose highest victim ranks lowest, then
+    /// the one with the fewest. The victims are deleted with their
+    /// grace period and told why (a `Preempted` event), the pod is given
+    /// `status.nominatedNodeName`, and it is tried again when they have
+    /// gone. PodDisruptionBudgets are not consulted.
+    fn preempt(&mut self, k: &PodKey, r: &PodRequest, taken: &mut Vec<PodKey>) {
+        let Some(p) = self.pending.get(k) else { return };
+        let (rank, need, uid) = (p.priority, p.req, p.uid.clone());
+        let tolerations = self.pods.toleration_sets.get(p.toleration_set).clone();
+        // The nodes its selector and affinity leave.
+        let mut nodes = match &r.eligible {
+            Some(e) => (**e).clone(),
+            None => self.nodes.live_slots(),
+        };
+        for term in &r.required {
+            let mut any = roaring::RoaringBitmap::new();
+            for kv in term {
+                if let Some(bm) = self.nodes.nodes_with_label(*kv) {
+                    any |= bm;
+                }
+            }
+            nodes &= any;
+        }
+        // (highest victim rank, how many), the node, the victims.
+        let mut best: Option<((i32, usize), u32, Vec<PodKey>)> = None;
+        let mut looked = 0;
+        for slot in nodes.iter() {
+            let Some(there) = self.on_slot.get(&slot) else {
+                continue;
+            };
+            if self.nodes.flags(slot) != 0
+                || !tolerates_all(
+                    &tolerations,
+                    self.nodes.taint_sets.get(self.nodes.taint_set_id(slot)),
+                )
+            {
+                continue;
+            }
+            let mut lower: Vec<(i32, &PodKey, Resources)> = there
+                .iter()
+                .filter(|v| !taken.contains(v))
+                .filter_map(|v| {
+                    let b = self.bound.get(v)?;
+                    (b.priority < rank).then_some((b.priority, v, b.req))
+                })
+                .collect();
+            if lower.is_empty() {
+                continue;
+            }
+            looked += 1;
+            // Lowest rank first; among equals the largest, so fewer go.
+            lower.sort_by_key(|(prio, key, req)| {
+                (*prio, std::cmp::Reverse(req.cpu_milli), (*key).clone())
+            });
+            let mut free = self.nodes.free(slot);
+            let mut victims = Vec::new();
+            let mut highest = i32::MIN;
+            for (prio, key, req) in lower {
+                if need.fits(&free) {
+                    break;
+                }
+                free = free.add(&req);
+                highest = highest.max(prio);
+                victims.push(key.clone());
+            }
+            if need.fits(&free) && !victims.is_empty() {
+                let score = (highest, victims.len());
+                if best.as_ref().is_none_or(|(s, _, _)| score < *s) {
+                    best = Some((score, slot, victims));
+                }
+            }
+            if looked >= PREEMPT_CANDIDATES {
+                break;
+            }
+        }
+        let Some((_, slot, victims)) = best else {
+            return;
+        };
+        let node = self.nodes.name(slot).to_string();
+        self.stats.preemptions.fetch_add(1, Relaxed);
+        self.stats.victims.fetch_add(victims.len() as u64, Relaxed);
+        for v in &victims {
+            if self.opts.events {
+                let message = format!("Preempted by pod {uid} on node {node}");
+                // The victim's uid, read now: it is not kept for every
+                // bound pod for the sake of the few that are preempted.
+                let vuid = self
+                    .store
+                    .get(POD, &v.0, &v.1)
+                    .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.json()).ok())
+                    .and_then(|o| o["metadata"]["uid"].as_str().map(str::to_string))
+                    .unwrap_or_default();
+                self.event(v, &vuid, "Normal", "Preempted", &message);
+            }
+            let store = self.store.clone();
+            let _ = self.rt.block_on(store.delete(POD, &v.0, &v.1, None));
+        }
+        taken.extend(victims);
+        let body = json!({"status": {"nominatedNodeName": node}}).to_string();
+        let store = self.store.clone();
+        let _ = self.rt.block_on(store.patch(
+            POD,
+            &k.0,
+            &k.1,
+            "application/merge-patch+json",
+            body.as_bytes(),
+            true,
+        ));
+        if let Some(p) = self.pending.get_mut(k) {
+            p.preempted_at = Some(Instant::now());
+        }
     }
 }
 
@@ -2410,6 +2614,140 @@ mod tests {
             msg.contains("PersistentVolumeClaim") && msg.contains("not supported"),
             "{msg}"
         );
+        sched.stop();
+    }
+
+    // ---- Priority and preemption ------------------------------------------
+
+    fn ppod(name: &str, cpu: &str, priority: i32) -> Value {
+        json!({
+            "metadata": {"name": name, "labels": {"app": name}},
+            "spec": {"priority": priority, "containers": [{"name": "c", "image": "x",
+                "resources": {"requests": {"cpu": cpu, "memory": "10Mi"}}}]},
+        })
+    }
+
+    /// What a kubelet does with a pod told to go: sees the deletion
+    /// timestamp and confirms. Without one a preempted pod would hold
+    /// its node for ever.
+    fn reaper(store: Arc<Store>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            while !stop.load(Relaxed) {
+                let (_, pods) = store.list(POD, Some("default"), &Filter::default());
+                for p in pods {
+                    let v: Value = serde_json::from_slice(&p.json()).unwrap();
+                    if !v["metadata"]["deletionTimestamp"].is_null() {
+                        let _ = rt.block_on(store.delete(POD, "default", &p.meta.name, Some(0)));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+    }
+
+    fn gone(store: &Store, name: &str) -> bool {
+        store.get(POD, "default", name).is_none()
+    }
+
+    /// A pod that fits nowhere makes room for itself among pods of lower
+    /// priority: as few as it takes, the lowest first, and none of its
+    /// own rank or above. The pods it removes are told why.
+    #[test]
+    fn preempts_the_lowest_priority_that_makes_room() {
+        let store = Arc::new(Store::new());
+        store.create(NODE, "", znode("n1", "a", "4")).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let kubelet = reaper(store.clone(), stop.clone());
+        let o = LiveOpts {
+            retry_after: Duration::from_millis(50),
+            ..Default::default()
+        };
+        let sched = LiveScheduler::spawn(store.clone(), o);
+        for (name, prio) in [("l0", 0), ("l1", 0), ("m0", 10), ("m1", 10)] {
+            store.create(POD, "default", ppod(name, "1", prio)).unwrap();
+        }
+        wait(&store, || {
+            ["l0", "l1", "m0", "m1"]
+                .iter()
+                .all(|p| node_of(&store, p) == "n1")
+        });
+        // Two CPUs wanted, none free: the two lowest go, the others stay.
+        store
+            .create(POD, "default", ppod("high", "2", 1000))
+            .unwrap();
+        wait(&store, || node_of(&store, "high") == "n1");
+        assert!(gone(&store, "l0") && gone(&store, "l1"));
+        assert_eq!(node_of(&store, "m0"), "n1");
+        assert_eq!(node_of(&store, "m1"), "n1");
+        let (_, events) = store.list(EVENT, Some("default"), &Filter::default());
+        let preempted: Vec<String> = events
+            .iter()
+            .map(|e| serde_json::from_slice::<Value>(&e.json()).unwrap())
+            .filter(|e| e["reason"] == "Preempted")
+            .map(|e| e["involvedObject"]["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(preempted.len(), 2, "{preempted:?}");
+        // One more CPU, from a pod of rank 10: one of those, not both.
+        store
+            .create(POD, "default", ppod("next", "1", 500))
+            .unwrap();
+        wait(&store, || node_of(&store, "next") == "n1");
+        assert_eq!(
+            ["m0", "m1"].iter().filter(|p| gone(&store, p)).count(),
+            1,
+            "one victim is enough"
+        );
+        stop.store(true, Relaxed);
+        kubelet.join().unwrap();
+        sched.stop();
+    }
+
+    /// Preemption is for pods of lower priority only, and a pod whose
+    /// `preemptionPolicy` is `Never` waits its turn.
+    #[test]
+    fn preemption_respects_rank_and_policy() {
+        let store = Arc::new(Store::new());
+        store.create(NODE, "", znode("n1", "a", "2")).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let kubelet = reaper(store.clone(), stop.clone());
+        let o = LiveOpts {
+            retry_after: Duration::from_millis(50),
+            ..Default::default()
+        };
+        let sched = LiveScheduler::spawn(store.clone(), o);
+        store
+            .create(POD, "default", ppod("holder", "2", 100))
+            .unwrap();
+        wait(&store, || node_of(&store, "holder") == "n1");
+        // Its equal, and a higher pod that may not preempt: both wait.
+        store
+            .create(POD, "default", ppod("equal", "1", 100))
+            .unwrap();
+        let mut polite = ppod("polite", "1", 500);
+        polite["spec"]["preemptionPolicy"] = json!("Never");
+        store.create(POD, "default", polite).unwrap();
+        wait(&store, || {
+            unschedulable(&store, "equal") && unschedulable(&store, "polite")
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(node_of(&store, "holder"), "n1");
+        // A higher pod that may: the holder goes, and of the three now
+        // waiting the highest are placed first.
+        store
+            .create(POD, "default", ppod("boss", "1", 500))
+            .unwrap();
+        wait(&store, || {
+            node_of(&store, "boss") == "n1" && node_of(&store, "polite") == "n1"
+        });
+        assert!(gone(&store, "holder"));
+        assert_eq!(
+            node_of(&store, "equal"),
+            "",
+            "two CPUs, two pods of rank 500"
+        );
+        stop.store(true, Relaxed);
+        kubelet.join().unwrap();
         sched.stop();
     }
 }
