@@ -12,7 +12,9 @@
 #   near    four replicas, required podAffinity by zone to a pod pinned
 #           in zone b: all four in zone b.
 # Then a node's worth of `solo` is deleted and a waiting replica takes
-# the place.
+# the place; a node is cordoned (a plain pod waits, one tolerating
+# `unschedulable` is placed); and a pod naming another scheduler is left
+# alone until that scheduler binds it through pods/binding.
 # Usage: hack/north/constraints.sh
 # Env: RUN (target/north-run), REPLICAS, LEADER, SDK as hack/north/control-plane.sh.
 set -euo pipefail
@@ -124,4 +126,50 @@ done
 [ "$($K get pods -l app=solo -o json | jq -r --arg n "$node" --arg v "$victim" '[.items[] | select(.spec.nodeName == $n and .metadata.name != $v)] | length')" = 1 ] || fail "solo: nobody took $node after $victim was deleted"
 [ "$(placed solo | awk '{print $1}' | sort | uniq -d | wc -l)" = 0 ] || fail "solo: two on one node after the delete"
 echo "solo: $victim deleted from $node, a waiting replica took its place"
+
+# A cordoned node is closed by the taint upstream's scheduler reads it
+# as: a pod waits, a pod that tolerates it (as a DaemonSet's do) goes on.
+$K cordon kwok-node-5 > /dev/null
+onnode() { # <name> <extra toleration yaml or empty>
+cat <<YAML | $K apply -f - > /dev/null
+apiVersion: v1
+kind: Pod
+metadata: {name: $1, namespace: default}
+spec:
+  nodeSelector: {kubernetes.io/hostname: kwok-node-5}
+  tolerations:
+  - {key: kwok.x-k8s.io/node, operator: Exists, effect: NoSchedule}
+$2
+  containers: [{name: c, image: registry.k8s.io/pause:3.10}]
+YAML
+}
+onnode waits ''
+onnode tolerates '  - {key: node.kubernetes.io/unschedulable, operator: Exists, effect: NoSchedule}'
+for _ in $(seq 1 80); do [ "$($K get pod tolerates -o jsonpath='{.spec.nodeName}')" = kwok-node-5 ] && break; sleep 0.25; done
+[ "$($K get pod tolerates -o jsonpath='{.spec.nodeName}')" = kwok-node-5 ] || fail "the pod tolerating unschedulable was not placed on the cordoned node"
+sleep 1
+[ -z "$($K get pod waits -o jsonpath='{.spec.nodeName}')" ] || fail "a plain pod was placed on the cordoned node"
+$K uncordon kwok-node-5 > /dev/null
+for _ in $(seq 1 80); do [ "$($K get pod waits -o jsonpath='{.spec.nodeName}')" = kwok-node-5 ] && break; sleep 0.25; done
+[ "$($K get pod waits -o jsonpath='{.spec.nodeName}')" = kwok-node-5 ] || fail "the waiting pod was not placed after uncordon"
+echo "cordon: the tolerating pod placed on the cordoned node, the plain one after uncordon"
+
+# A pod that names another scheduler is not ours to place; that
+# scheduler binds it through the Binding subresource.
+cat <<YAML | $K apply -f - > /dev/null
+apiVersion: v1
+kind: Pod
+metadata: {name: theirs, namespace: default}
+spec:
+  schedulerName: somebody-else
+  tolerations: [{key: kwok.x-k8s.io/node, operator: Exists, effect: NoSchedule}]
+  containers: [{name: c, image: registry.k8s.io/pause:3.10}]
+YAML
+sleep 1.5
+[ -z "$($K get pod theirs -o jsonpath='{.spec.nodeName}')" ] || fail "a pod naming another scheduler was placed"
+echo '{"apiVersion":"v1","kind":"Binding","metadata":{"name":"theirs"},"target":{"apiVersion":"v1","kind":"Node","name":"kwok-node-3"}}' \
+  | $K create --raw /api/v1/namespaces/default/pods/theirs/binding -f - > /dev/null
+for _ in $(seq 1 80); do [ "$($K get pod theirs -o jsonpath='{.status.phase}')" = Running ] && break; sleep 0.25; done
+[ "$($K get pod theirs -o jsonpath='{.spec.nodeName} {.status.phase}')" = "kwok-node-3 Running" ] || fail "theirs: $($K get pod theirs -o jsonpath='{.spec.nodeName} {.status.phase}')"
+echo "another scheduler's pod: left alone, then bound through pods/binding and Running on kwok-node-3"
 echo PASS

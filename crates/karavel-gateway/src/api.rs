@@ -181,6 +181,87 @@ async fn remove_replica(
     member_result(r, &store)
 }
 
+/// `POST /api/v1/namespaces/<ns>/pods/<name>/binding`: how a scheduler
+/// other than the gateway's own assigns a pod to a node (a pod naming
+/// another `schedulerName` is left to it). The body is a `Binding`
+/// whose `target.name` is the node. As upstream: 201 with a Success
+/// status, 409 if the pod already has a node, 404 if there is no such
+/// pod; the node is not checked to exist. Served here only when the
+/// gateway stands alone; with a north door the apiserver has it.
+async fn binding(
+    State(store): State<Arc<Store>>,
+    cert: Option<Extension<CertPrincipal>>,
+    Path(params): Path<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response<Body> {
+    store.stats.requests.fetch_add(1, Relaxed);
+    if cert.as_deref().is_some_and(|c| c.node) {
+        return error(ApiError {
+            code: 403,
+            reason: "Forbidden",
+            message: "a node may not bind pods".into(),
+        });
+    }
+    let ns = params.get("ns").cloned().unwrap_or_default();
+    let name = params.get("name").cloned().unwrap_or_default();
+    let target = if is_protobuf(&headers) {
+        use prost::Message;
+        crate::proto::open_envelope(&body)
+            .ok()
+            .and_then(|(_, _, raw)| {
+                karavel_k8s_proto::k8s::io::api::core::v1::Binding::decode(raw.as_slice()).ok()
+            })
+            .and_then(|b| b.target.and_then(|t| t.name))
+    } else {
+        serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["target"]["name"].as_str().map(str::to_string))
+    };
+    let Some(node) = target.filter(|n| !n.is_empty()) else {
+        return error(ApiError::bad_request(
+            "a Binding names its node in target.name".into(),
+        ));
+    };
+    let Some(pod) = store.get(POD, &ns, &name) else {
+        return error(ApiError::not_found(&format!("pods \"{name}\"")));
+    };
+    if !pod.meta.node_name.is_empty() {
+        return error(ApiError::conflict(format!(
+            "pod {name} is already assigned to node \"{}\"",
+            pod.meta.node_name
+        )));
+    }
+    let bind = crate::store::Bind {
+        ns,
+        name: name.clone(),
+        node,
+        expected_rv: pod.rv,
+    };
+    let s = store.clone();
+    let done = tokio::task::spawn_blocking(move || s.bind_pods(&[bind]).pop()).await;
+    match done {
+        Ok(Some(Ok(_))) => json_response(
+            StatusCode::CREATED,
+            Bytes::from(
+                serde_json::json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Success", "code": 201})
+                    .to_string(),
+            ),
+        ),
+        // The pod changed under the binding: another scheduler, or a
+        // delete. The scheduler looks again.
+        Ok(Some(Err(karavel_core::state::ApplyError::NotFound))) => {
+            error(ApiError::not_found(&format!("pods \"{name}\"")))
+        }
+        Ok(Some(Err(karavel_core::state::ApplyError::Unavailable(why)))) => {
+            error(ApiError::unavailable(why.into()))
+        }
+        _ => error(ApiError::conflict(format!(
+            "Operation cannot be fulfilled on pods/binding \"{name}\": the pod changed; try again"
+        ))),
+    }
+}
+
 pub fn router(store: Arc<Store>, proxy: Option<Arc<crate::proxy::Proxy>>) -> Router {
     let mut r = Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -204,6 +285,10 @@ pub fn router(store: Arc<Store>, proxy: Option<Arc<crate::proxy::Proxy>>) -> Rou
             .route(
                 "/api/v1/namespaces/{ns}/serviceaccounts/{name}/token",
                 axum::routing::post(sa_token),
+            )
+            .route(
+                "/api/v1/namespaces/{ns}/pods/{name}/binding",
+                axum::routing::post(binding),
             );
     }
     // The opaque kind (the north door's catch-all) has no prefix and no
@@ -1301,6 +1386,57 @@ mod tests {
 
     /// "Not now" says when: client-go waits and retries a 503 only if it
     /// carries `Retry-After`. Other errors do not.
+    /// The Binding subresource, for a scheduler that is not the
+    /// gateway's: the pod gets its node and `PodScheduled=True`, once.
+    #[test]
+    fn binding_assigns_a_pod_once() {
+        use tower::ServiceExt;
+        let store = Arc::new(Store::new());
+        store
+            .create(
+                POD,
+                "default",
+                serde_json::json!({
+                    "metadata": {"name": "p"},
+                    "spec": {"schedulerName": "mine", "containers": [{"name": "c", "image": "x"}]},
+                }),
+            )
+            .unwrap();
+        let app = router(store.clone(), None);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let post = |pod: &str, node: &str| {
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/namespaces/default/pods/{pod}/binding"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"apiVersion": "v1", "kind": "Binding", "metadata": {"name": pod},
+                        "target": {"apiVersion": "v1", "kind": "Node", "name": node}})
+                    .to_string(),
+                ))
+                .unwrap();
+            rt.block_on(app.clone().oneshot(req))
+                .unwrap()
+                .status()
+                .as_u16()
+        };
+        assert_eq!(post("p", "n7"), 201);
+        let p = store.get(POD, "default", "p").unwrap();
+        assert_eq!(p.meta.node_name, "n7");
+        let v: serde_json::Value = serde_json::from_slice(&p.json()).unwrap();
+        assert!(v["status"]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["type"] == "PodScheduled" && c["status"] == "True"));
+        assert_eq!(post("p", "n8"), 409, "already assigned");
+        assert_eq!(store.get(POD, "default", "p").unwrap().meta.node_name, "n7");
+        assert_eq!(post("nobody", "n7"), 404);
+    }
+
     #[test]
     fn unavailable_says_when_to_come_back() {
         let r = error(ApiError::unavailable("no leader".into()));

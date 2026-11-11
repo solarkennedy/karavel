@@ -528,23 +528,51 @@ fn node_spec(n: &core::Node, ready: bool) -> NodeSpec {
         .into_iter()
         .chain(std::iter::once(("metadata.name".to_string(), name.clone())))
         .collect();
+    let mut taints: Vec<Taint> = spec
+        .taints
+        .iter()
+        .filter_map(|t| {
+            Some(Taint {
+                key: t.key.clone()?,
+                value: t.value.clone().unwrap_or_default(),
+                effect: effect(t.effect.as_deref()?)?,
+            })
+        })
+        .collect();
+    // A cordoned node, and a node that is not ready, are closed to pods
+    // the way upstream closes them: by a taint a pod may tolerate. The
+    // scheduler's NodeUnschedulable plugin reads `spec.unschedulable` as
+    // the taint `node.kubernetes.io/unschedulable:NoSchedule`; the node
+    // lifecycle controller puts `node.kubernetes.io/not-ready` on a node
+    // whose Ready condition is not True, and where that controller has
+    // not (yet) done so the same taint stands in for it here.
+    let mut closed_by = |key: &str| {
+        if !taints
+            .iter()
+            .any(|t| t.key == key && t.effect == Effect::NoSchedule)
+        {
+            taints.push(Taint {
+                key: key.to_string(),
+                value: String::new(),
+                effect: Effect::NoSchedule,
+            });
+        }
+    };
+    if spec.unschedulable.unwrap_or(false) {
+        closed_by("node.kubernetes.io/unschedulable");
+    }
+    if !ready {
+        closed_by("node.kubernetes.io/not-ready");
+    }
     NodeSpec {
         name,
         allocatable,
         labels,
-        taints: spec
-            .taints
-            .iter()
-            .filter_map(|t| {
-                Some(Taint {
-                    key: t.key.clone()?,
-                    value: t.value.clone().unwrap_or_default(),
-                    effect: effect(t.effect.as_deref()?)?,
-                })
-            })
-            .collect(),
-        unschedulable: spec.unschedulable.unwrap_or(false),
-        not_ready: !ready,
+        taints,
+        // Neither closes the node by itself: the taints above do, for
+        // the pods that do not tolerate them.
+        unschedulable: false,
+        not_ready: false,
     }
 }
 
@@ -2117,6 +2145,63 @@ mod tests {
         for i in 0..6 {
             assert_eq!(node_of(&store, &format!("f{i}")), "b1", "f{i}");
         }
+        sched.stop();
+    }
+
+    /// A cordoned node and a node that is not ready are closed by a
+    /// taint, as upstream closes them, not by a flag: a pod that
+    /// tolerates the taint is placed there (a DaemonSet's pods tolerate
+    /// `unschedulable`; an add-on that tolerates everything goes to a
+    /// node before it is ready), and a pod that does not waits.
+    #[test]
+    fn cordoned_and_not_ready_are_taints() {
+        let store = Arc::new(Store::new());
+        let mut cordoned = znode("cordoned", "a", "8");
+        cordoned["spec"] = json!({"unschedulable": true});
+        store.create(NODE, "", cordoned).unwrap();
+        let mut unready = znode("unready", "b", "8");
+        unready["status"]["conditions"] = json!([{"type": "Ready", "status": "False"}]);
+        store.create(NODE, "", unready).unwrap();
+        let sched = LiveScheduler::spawn(store.clone(), LiveOpts::default());
+        let on = |name: &str, node: &str, tolerations: Value| {
+            let mut p = lpod(name, name);
+            p["spec"]["nodeSelector"] = json!({"host": node});
+            p["spec"]["tolerations"] = tolerations;
+            store.create(POD, "default", p).unwrap();
+        };
+        on("plain-c", "cordoned", json!([]));
+        on("plain-u", "unready", json!([]));
+        on(
+            "daemon",
+            "cordoned",
+            json!([{"key": "node.kubernetes.io/unschedulable", "operator": "Exists", "effect": "NoSchedule"}]),
+        );
+        on("addon", "unready", json!([{"operator": "Exists"}]));
+        // Tolerating the wrong one does not help.
+        on(
+            "wrong",
+            "cordoned",
+            json!([{"key": "node.kubernetes.io/not-ready", "operator": "Exists", "effect": "NoSchedule"}]),
+        );
+        wait(&store, || {
+            node_of(&store, "daemon") == "cordoned"
+                && node_of(&store, "addon") == "unready"
+                && ["plain-c", "plain-u", "wrong"]
+                    .iter()
+                    .all(|p| unschedulable(&store, p))
+        });
+        // Uncordoned, the plain pod follows.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(store.patch(
+            NODE,
+            "",
+            "cordoned",
+            "application/merge-patch+json",
+            br#"{"spec": {"unschedulable": false}}"#,
+            false,
+        ))
+        .unwrap();
+        wait(&store, || node_of(&store, "plain-c") == "cordoned");
         sched.stop();
     }
 }

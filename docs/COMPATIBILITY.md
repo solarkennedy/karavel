@@ -98,9 +98,15 @@ stock kubelet v1.37.1 with the following known holes (`phase0/kubelet`,
   `Unschedulable`, on its first attempt (2026-11-09), with the Events
   upstream's scheduler records (`Scheduled` on a bind, `FailedScheduling`
   on that first attempt; `karavel-bench gateway --sched-events=false`
-  for a measurement that does not want one Event per bind). No `Binding`
-  subresource. A node without `Ready=True` is skipped outright rather
-  than via the not-ready taint.
+  for a measurement that does not want one Event per bind). The
+  `Binding` subresource, for a scheduler other than this one, is the
+  apiserver's with a north door, and the gateway's own
+  (`POST .../pods/<name>/binding`) without one. A cordoned node and a
+  node that is not ready are closed by the taints upstream closes them
+  with (`node.kubernetes.io/unschedulable`, `.../not-ready`,
+  NoSchedule), so a pod that tolerates one is placed there, as a
+  DaemonSet's pods are on a cordoned node (2026-11-11; until then such
+  nodes were skipped for every pod).
 - The node lifecycle controller runs in the gateway's process
   (`karavel-gateway::lifecycle`, 2026-10-25): liveness is read from Lease
   renewals (never the log), a node silent for the grace period (50 s)

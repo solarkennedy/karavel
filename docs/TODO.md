@@ -56,8 +56,10 @@ fixes behaviour gets a check that fails first.
       limits), or a clean hand-off to the stock scheduler for pods that
       need them.
 - [ ] 2.4 **Preemption.**
-- [ ] 2.5 **`Binding` subresource; not-ready via the taint**, not a
-      skip.
+- [x] 2.5 **`Binding` subresource; not-ready via the taint.** Done
+      2026-11-11: `pods/binding` on the bare gateway (the apiserver's
+      with a north door); cordoned and not-ready nodes closed by taint,
+      so tolerations apply (`hack/north/constraints.sh`).
 
 ## 3. Watch and list details (south door)
 
