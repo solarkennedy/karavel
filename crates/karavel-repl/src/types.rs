@@ -1,0 +1,119 @@
+//! What goes through the Raft log, and what comes back.
+
+use karavel_core::state::log::{decode_ops, encode_ops};
+use karavel_core::state::{ApplyError, Op};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::io;
+
+/// A batch of operations as the proposer submitted it, encoded as the
+/// durable log's frames encode them (`karavel_core::state::encode_ops`).
+/// One batch is one log entry, so every replica applies the same batches
+/// with the same boundaries (the index snapshot is published per batch).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Batch(#[serde(with = "serde_bytes")] pub Vec<u8>);
+
+impl Batch {
+    pub fn encode(ops: &[Op]) -> Batch {
+        let mut buf = Vec::with_capacity(64 + ops.len() * 128);
+        encode_ops(&mut buf, ops);
+        Batch(buf)
+    }
+
+    pub fn decode(&self) -> io::Result<Vec<Op>> {
+        decode_ops(&self.0)
+    }
+}
+
+impl fmt::Debug for Batch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Batch({} bytes)", self.0.len())
+    }
+}
+
+impl fmt::Display for Batch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Batch({} bytes)", self.0.len())
+    }
+}
+
+/// The result of each operation of an applied batch, in order: a status
+/// and the new version, or the current one on a conflict.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Applied {
+    pub results: Vec<(u8, u64)>,
+}
+
+const OK: u8 = 0;
+const CONFLICT: u8 = 1;
+const NOT_FOUND: u8 = 2;
+const EXISTS: u8 = 3;
+const DECODE: u8 = 4;
+const CAPACITY: u8 = 5;
+
+impl Applied {
+    pub fn from_results(results: &[Result<u64, ApplyError>]) -> Applied {
+        Applied {
+            results: results
+                .iter()
+                .map(|r| match r {
+                    Ok(rv) => (OK, *rv),
+                    Err(ApplyError::Conflict { current }) => (CONFLICT, *current),
+                    Err(ApplyError::NotFound) => (NOT_FOUND, 0),
+                    Err(ApplyError::AlreadyExists { current }) => (EXISTS, *current),
+                    Err(ApplyError::CapacityExceeded) => (CAPACITY, 0),
+                    Err(_) => (DECODE, 0),
+                })
+                .collect(),
+        }
+    }
+
+    pub fn into_results(self) -> Vec<Result<u64, ApplyError>> {
+        self.results
+            .into_iter()
+            .map(|(st, v)| match st {
+                OK => Ok(v),
+                CONFLICT => Err(ApplyError::Conflict { current: v }),
+                NOT_FOUND => Err(ApplyError::NotFound),
+                EXISTS => Err(ApplyError::AlreadyExists { current: v }),
+                CAPACITY => Err(ApplyError::CapacityExceeded),
+                _ => Err(ApplyError::Decode("rejected by the applier")),
+            })
+            .collect()
+    }
+
+    /// The highest version this batch produced, 0 if none.
+    pub fn last_version(&self) -> u64 {
+        self.results
+            .iter()
+            .filter(|(st, _)| *st == OK)
+            .map(|(_, v)| *v)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+openraft::declare_raft_types!(
+    /// Karavel's Raft: batches in, per-operation results out, nodes named
+    /// by a number and reached at an address.
+    pub TypeConfig:
+        D = Batch,
+        R = Applied,
+        Node = openraft::BasicNode,
+);
+
+pub type Raft = openraft::Raft<TypeConfig, crate::sm::StateMachine>;
+pub type Entry = openraft::alias::EntryOf<TypeConfig>;
+pub type LogId = openraft::alias::LogIdOf<TypeConfig>;
+pub type Vote = openraft::alias::VoteOf<TypeConfig>;
+pub type SnapshotMeta = openraft::alias::SnapshotMetaOf<TypeConfig>;
+pub type StoredMembership = openraft::alias::StoredMembershipOf<TypeConfig>;
+pub type Snapshot<SD> = openraft::alias::SnapshotOf<TypeConfig, SD>;
+
+pub(crate) fn encode<T: Serialize>(v: &T) -> io::Result<Vec<u8>> {
+    bincode::serialize(v).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+}
+
+pub(crate) fn decode<T: for<'a> Deserialize<'a>>(b: &[u8]) -> io::Result<T> {
+    bincode::deserialize(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+}

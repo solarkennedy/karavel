@@ -5,6 +5,7 @@ members = [
     "crates/karavel-core",
     "crates/karavel-gateway",
     "crates/karavel-rdma",
+    "crates/karavel-repl",
     "crates/karavel-bench",
 ]
 
@@ -18,6 +19,7 @@ repository = "https://github.com/cascade-family/karavel"
 karavel-k8s-proto = { path = "crates/karavel-k8s-proto" }
 karavel-core = { path = "crates/karavel-core" }
 karavel-rdma = { path = "crates/karavel-rdma" }
+karavel-repl = { path = "crates/karavel-repl" }
 prost = "0.13"
 prost-build = "0.13"
 prost-types = "0.13"
