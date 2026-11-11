@@ -338,6 +338,9 @@ struct Between {
     labels: BTreeMap<String, String>,
     spread: Vec<SpreadSpec>,
     terms: Vec<TermSpec>,
+    /// `hostPort`s: protocol, port, and the address it is asked on
+    /// (empty: every address of the node).
+    ports: Vec<(String, i32, String)>,
     /// A constraint this scheduler does not implement: the pod is left
     /// pending and says so, rather than placed as if it had not asked.
     unsupported: Option<String>,
@@ -349,6 +352,38 @@ impl Between {
             labels: labels.clone(),
             ..Default::default()
         };
+        // A claim has to be bound to a volume the node can reach, in a
+        // zone the node is in, within the node's attach limits: none of
+        // which this scheduler knows. Placing the pod as if it had no
+        // volume strands it, so it is not placed; the stock scheduler
+        // takes such pods (hack/north/volume-handoff.yaml).
+        if spec.volumes.iter().any(|v| {
+            v.volume_source
+                .as_ref()
+                .is_some_and(|s| s.persistent_volume_claim.is_some() || s.ephemeral.is_some())
+        }) {
+            b.unsupported = Some(
+                "a PersistentVolumeClaim (volume binding; hand such pods to a stock \
+                 kube-scheduler, hack/north/volume-handoff.yaml)"
+                    .into(),
+            );
+        }
+        for c in spec.containers.iter().chain(&spec.init_containers) {
+            for p in &c.ports {
+                if let Some(port) = p.host_port.filter(|p| *p > 0) {
+                    let ip = p.host_ip.clone().unwrap_or_default();
+                    b.ports.push((
+                        p.protocol.clone().unwrap_or_else(|| "TCP".into()),
+                        port,
+                        if ip == "0.0.0.0" || ip == "::" {
+                            String::new()
+                        } else {
+                            ip
+                        },
+                    ));
+                }
+            }
+        }
         let unsupported = |b: &mut Between, what: String| {
             b.unsupported.get_or_insert(what);
         };
@@ -487,6 +522,10 @@ struct Live {
     spread: SpreadIndex,
     groups: Vec<MatchGroup>,
     terms: Vec<TermRec>,
+    /// Groups counting, per node, the bound pods that hold a host port:
+    /// (protocol, port, which) with which `*` for any address, empty for
+    /// every address, or the one address.
+    port_groups: FxHashMap<(String, i32, String), u32>,
     pending: FxHashMap<PodKey, Pending>,
     /// Bound pods whose requests are reserved.
     bound: FxHashMap<PodKey, Bound>,
@@ -646,6 +685,7 @@ impl Live {
             spread: SpreadIndex::new(),
             groups: Vec::new(),
             terms: Vec::new(),
+            port_groups: FxHashMap::default(),
             pending: FxHashMap::default(),
             bound: FxHashMap::default(),
             node_rx: None,
@@ -662,6 +702,7 @@ impl Live {
         self.spread = SpreadIndex::new();
         self.groups.clear();
         self.terms.clear();
+        self.port_groups.clear();
         self.pending.clear();
         self.bound.clear();
         let (nodes, node_rx) = self
@@ -756,11 +797,12 @@ impl Live {
                     // toward the terms it carries, which are registered
                     // here if this is the first pod seen with them.
                     let between = Between::of(&key.0, &obj.meta.labels, &spec);
-                    let carried: Vec<u32> = between
+                    let mut carried: Vec<u32> = between
                         .terms
                         .iter()
                         .filter_map(|t| self.term_for(&self.resolve(t)))
                         .collect();
+                    carried.extend(self.ports(&between).0);
                     let counted =
                         self.domains(slot, self.member_of(&key.0, &between.labels, &carried));
                     for &(g, d) in &counted {
@@ -945,6 +987,40 @@ impl Live {
             carrier,
         });
         Some(carrier)
+    }
+
+    /// A pod's host ports as groups: those it is counted into when it is
+    /// bound, and those that must be empty on a node for it to go there
+    /// (upstream's NodePorts: same protocol and port, and the same
+    /// address or either on every address). A node is its own domain,
+    /// by the name every node carries as a label.
+    fn ports(&mut self, b: &Between) -> (Vec<u32>, Vec<u32>) {
+        let (mut member, mut anti) = (Vec::new(), Vec::new());
+        let Some(kid) = self.nodes.topology_key("metadata.name") else {
+            return (member, anti);
+        };
+        for (proto, port, ip) in &b.ports {
+            let mut group = |which: &str| -> u32 {
+                let key = (proto.clone(), *port, which.to_string());
+                if let Some(g) = self.port_groups.get(&key) {
+                    return *g;
+                }
+                let g = self.spread.register(&self.nodes, kid);
+                self.port_groups.insert(key, g);
+                g
+            };
+            let any = group("*");
+            let every = group("");
+            if ip.is_empty() {
+                member.extend([any, every]);
+                anti.push(any);
+            } else {
+                let one = group(ip);
+                member.extend([any, one]);
+                anti.extend([every, one]);
+            }
+        }
+        (member, anti)
     }
 
     /// The groups a pod of `ns` with `labels` counts toward: those that
@@ -1150,6 +1226,14 @@ impl Live {
                     None => {}
                 }
             }
+            let (holds, needs_free) = self.ports(b);
+            carried.extend(holds);
+            affinity.extend(needs_free.into_iter().map(|group| AffinityTerm {
+                group,
+                anti: true,
+                weight: None,
+                self_match: false,
+            }));
             asked.push(match cannot {
                 Some(why) => Err(why),
                 None => Ok((spread, affinity, carried)),
@@ -2202,6 +2286,130 @@ mod tests {
         ))
         .unwrap();
         wait(&store, || node_of(&store, "plain-c") == "cordoned");
+        sched.stop();
+    }
+
+    /// `hostPort`: a node gives a port on an address once. Two pods
+    /// asking for the same port and protocol do not share a node unless
+    /// they ask for it on different addresses; a pod bound by someone
+    /// else holds its ports too; a deleted pod gives them back.
+    #[test]
+    fn host_ports_are_given_once_per_node() {
+        let store = Arc::new(Store::new());
+        store.create(NODE, "", znode("n1", "z", "8")).unwrap();
+        store.create(NODE, "", znode("n2", "z", "8")).unwrap();
+        let port = |name: &str, ports: Value| {
+            let mut p = lpod(name, name);
+            p["spec"]["containers"][0]["ports"] = ports;
+            p
+        };
+        // Already there, placed by hand: 8080/TCP on every address of n1.
+        let mut pre = port("pre", json!([{"containerPort": 80, "hostPort": 8080}]));
+        pre["spec"]["nodeName"] = json!("n1");
+        store.create(POD, "default", pre).unwrap();
+        let sched = LiveScheduler::spawn(store.clone(), LiveOpts::default());
+        // The same port: n2 is the only place. Then nowhere.
+        store
+            .create(
+                POD,
+                "default",
+                port("second", json!([{"containerPort": 80, "hostPort": 8080}])),
+            )
+            .unwrap();
+        wait(&store, || node_of(&store, "second") == "n2");
+        store
+            .create(
+                POD,
+                "default",
+                port(
+                    "third",
+                    json!([{"containerPort": 80, "hostPort": 8080, "protocol": "TCP"}]),
+                ),
+            )
+            .unwrap();
+        wait(&store, || unschedulable(&store, "third"));
+        // Another protocol, or another port, is another thing.
+        store
+            .create(
+                POD,
+                "default",
+                port(
+                    "udp",
+                    json!([{"containerPort": 80, "hostPort": 8080, "protocol": "UDP"}]),
+                ),
+            )
+            .unwrap();
+        store
+            .create(
+                POD,
+                "default",
+                port("other", json!([{"containerPort": 80, "hostPort": 8081}])),
+            )
+            .unwrap();
+        wait(&store, || {
+            !node_of(&store, "udp").is_empty() && !node_of(&store, "other").is_empty()
+        });
+        // One address: free where nobody has 9090 on it or on all.
+        let on = |ip: &str| json!([{"containerPort": 90, "hostPort": 9090, "hostIP": ip}]);
+        store
+            .create(POD, "default", port("ip-a1", on("10.0.0.1")))
+            .unwrap();
+        store
+            .create(POD, "default", port("ip-a2", on("10.0.0.1")))
+            .unwrap();
+        wait(&store, || {
+            !node_of(&store, "ip-a1").is_empty() && !node_of(&store, "ip-a2").is_empty()
+        });
+        assert_ne!(node_of(&store, "ip-a1"), node_of(&store, "ip-a2"));
+        // Another address shares the node; every address does not.
+        store
+            .create(POD, "default", port("ip-b", on("10.0.0.2")))
+            .unwrap();
+        wait(&store, || !node_of(&store, "ip-b").is_empty());
+        store
+            .create(
+                POD,
+                "default",
+                port("ip-all", json!([{"containerPort": 90, "hostPort": 9090}])),
+            )
+            .unwrap();
+        wait(&store, || unschedulable(&store, "ip-all"));
+        // The first one goes: the pod that was waiting for 8080 takes n1.
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(store.delete(POD, "default", "pre", Some(0)))
+            .unwrap();
+        wait(&store, || node_of(&store, "third") == "n1");
+        sched.stop();
+    }
+
+    /// A pod with a PersistentVolumeClaim is not placed as if it had
+    /// none: it waits, and says who should place it.
+    #[test]
+    fn a_pod_with_a_claim_is_not_placed_blindly() {
+        let store = Arc::new(Store::new());
+        store.create(NODE, "", znode("n1", "a", "8")).unwrap();
+        let sched = LiveScheduler::spawn(store.clone(), LiveOpts::default());
+        let mut p = lpod("db", "db");
+        p["spec"]["volumes"] =
+            json!([{"name": "d", "persistentVolumeClaim": {"claimName": "data"}}]);
+        store.create(POD, "default", p).unwrap();
+        let mut q = lpod("scratch", "s");
+        q["spec"]["volumes"] = json!([{"name": "d", "emptyDir": {}}]);
+        store.create(POD, "default", q).unwrap();
+        wait(&store, || {
+            unschedulable(&store, "db") && node_of(&store, "scratch") == "n1"
+        });
+        let v: Value =
+            serde_json::from_slice(&store.get(POD, "default", "db").unwrap().json()).unwrap();
+        let msg = v["status"]["conditions"][0]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            msg.contains("PersistentVolumeClaim") && msg.contains("not supported"),
+            "{msg}"
+        );
         sched.stop();
     }
 }

@@ -36,7 +36,8 @@ Sources: `ARCHITECTURE.md` (section numbers below), `docs/phase0/`,
 | Feature | Status |
 |---|---|
 | `nodeAffinityPolicy` and `nodeTaintsPolicy` on spread constraints; preferred node affinity terms of more than one expression | The two policies are ignored: every node's domain counts toward the skew, whatever the pod's node affinity or the node's taints (upstream's default honours node affinity). A preferred node affinity term is scored when it is one `In` expression, and not otherwise. |
-| Scheduling of pods with volumes, `hostPort`, node allocatable strategies | Filters not implemented; `scheduler_perf` workloads needing them are reported unsupported. |
+| Scheduling of pods with volumes | Karavel's scheduler does not implement volume binding, volume zones or attach limits, and does not place a pod that has a PersistentVolumeClaim (or a generic ephemeral volume): the pod stays Pending and says so. Such pods are handed to a stock kube-scheduler instead: `hack/north/volume-handoff.yaml` is an admission policy (CEL, §1) that gives them the schedulerName `karavel-volume-scheduler` as they are created, and a kube-scheduler with a profile of that name binds their claims and places them (`VOLUME_SCHEDULER=1 hack/north/control-plane.sh`, `hack/north/volumes.sh`). Until 2026-11-11 such a pod was placed as if it had no volume. |
+| Node allocatable scoring strategies, `NodeResourcesBalancedAllocation` and the other score plugins' weights as configured | One scoring function; `scheduler_perf` workloads needing a configured strategy are reported unsupported. |
 | `resourceVersionMatch=Exact` and list-at-RV | Immutable versions make it possible until truncation; whether to serve it or answer `410 Gone` is open (§12). |
 | Streaming lists (`sendInitialEvents`) | Either implemented or rejected the way client-go falls back from; not decided (§6b). |
 | Owner-reference garbage collection in core | Tier A (`kube-controller-manager`) does it first; in-core only if the graph traversal proves to need pointer access (§6a). |
@@ -91,8 +92,10 @@ stock kubelet v1.37.1 with the following known holes (`phase0/kubelet`,
   (`hack/north/constraints.sh`). The counts follow binds and deletes
   only: a bound pod whose labels are changed afterwards, a node moved to
   another zone by relabelling, and the pods of a node that was deleted
-  go on being counted as they were until those pods go. A pod naming
-  another `schedulerName` is left alone. A binding writes `spec.nodeName` and the
+  go on being counted as they were until those pods go. `hostPort`: a
+  node gives a port, protocol and address once (upstream's NodePorts),
+  counted the same way. A pod naming another `schedulerName` is left
+  alone. A binding writes `spec.nodeName` and the
   `PodScheduled=True` condition (what the Binding subresource sets
   upstream); a pod no node fits gets `PodScheduled=False`, reason
   `Unschedulable`, on its first attempt (2026-11-09), with the Events

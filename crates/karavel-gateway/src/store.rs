@@ -2651,8 +2651,14 @@ impl Store {
     /// ended so the clients resume from their last version.
     fn spawn_pod_router(self: &Arc<Self>) {
         let store = self.clone();
+        // Where it starts is where the store is now, as the first routed
+        // watch registers, not where it is when this task first gets to
+        // run: a pod bound in between is in neither that watch's replay
+        // (read after this) nor, read from a later position, the
+        // router's stream, and its node would never hear of it.
+        let from = self.reader.index();
         tokio::spawn(async move {
-            let mut c = store.cursor(POD, None, &Filter::default(), store.reader.index());
+            let mut c = store.cursor(POD, None, &Filter::default(), from);
             loop {
                 match c.recv().await {
                     Ok(ev) => store.route_pod_event(ev),

@@ -31,7 +31,12 @@
 # REPLICAS (N > 0: the store is a Raft cluster of N (docs/phase2); the
 # gateway here is replica 1 and prefers to lead, replicas 2..N are bare
 # gateways on 127.0.0.1:646<i>, peers on 746<i>, data in $DATA-<i>;
-# DATA defaults to <run-dir>/data), LEADER (which replica asks to lead,
+# DATA defaults to <run-dir>/data), VOLUME_SCHEDULER (1: pods that use
+# PersistentVolumeClaims are handed to a stock kube-scheduler, which
+# knows volume binding and volume zones and Karavel's scheduler does
+# not: an admission policy gives such a pod the schedulerName
+# karavel-volume-scheduler as it is created, and a kube-scheduler runs
+# under that name), LEADER (which replica asks to lead,
 # default 1; another puts the gateway with the north door and the nodes
 # beside a follower, its Lease calls passed to the leader).
 set -euo pipefail
@@ -45,6 +50,7 @@ SDK=${SDK:-0}
 KCM_QPS=${KCM_QPS:-1000}
 REPLICAS=${REPLICAS:-0}
 LEADER=${LEADER:-1}
+VOLUME_SCHEDULER=${VOLUME_SCHEDULER:-0}
 # Everything upstream runs by default except what Karavel does itself
 # (node lifecycle) or what needs a cloud or a CNI.
 if [ "$BACKEND" = stock ]; then
@@ -83,7 +89,7 @@ start)
   # identities; and the front-proxy CA with the gateway's client identity,
   # which the apiserver trusts to assert X-Remote-User/-Group.
   "$KB" certs --dir "$RUN/apiserver" --advertise "127.0.0.1:6444" \
-    --client "admin@system:masters,system:kube-controller-manager@system:kube-controller-manager" > /dev/null
+    --client "admin@system:masters,system:kube-controller-manager@system:kube-controller-manager,system:kube-scheduler@system:kube-scheduler" > /dev/null
   "$KB" certs --dir "$RUN/front-proxy" --advertise "127.0.0.1:6444" \
     --client "front-proxy-client@karavel" > /dev/null
   [ -f "$RUN/apiserver/sa.key" ] || openssl genrsa -out "$RUN/apiserver/sa.key" 2048 2>/dev/null
@@ -205,6 +211,29 @@ YAML
     [ "$PROCS" -gt 0 ] && hack/stock/kwok-local.sh start "$RUN/apiserver" "$PROCS" > /dev/null
     echo "north door (stock baseline) up: kubectl --kubeconfig $RUN/apiserver/kubeconfig-admin (apiserver https://127.0.0.1:6444 over etcd); kwok procs: $PROCS"
     exit 0
+  fi
+  # 4a. The hand-off for pods with volumes: the policy that renames
+  # their scheduler at admission, and the stock scheduler under that
+  # name. It schedules nothing else: no other pod carries the name.
+  if [ "$VOLUME_SCHEDULER" = 1 ]; then
+    K="$TOOLS/kubectl --kubeconfig $RUN/apiserver/kubeconfig-admin"
+    for _ in $(seq 1 60); do $K get --raw /readyz > /dev/null 2>&1 && break; sleep 0.5; done
+    $K apply -f hack/north/volume-handoff.yaml > /dev/null
+    cat > "$RUN/apiserver/volume-scheduler-config.yaml" <<YAML
+apiVersion: kubescheduler.config.k8s.io/v1
+kind: KubeSchedulerConfiguration
+clientConnection:
+  kubeconfig: $RUN/apiserver/kubeconfig-system_kube-scheduler
+leaderElection:
+  leaderElect: false
+profiles:
+- schedulerName: karavel-volume-scheduler
+YAML
+    nohup "$TOOLS/kube-scheduler" --config="$RUN/apiserver/volume-scheduler-config.yaml" \
+      --authentication-kubeconfig="$RUN/apiserver/kubeconfig-system_kube-scheduler" \
+      --authorization-kubeconfig="$RUN/apiserver/kubeconfig-system_kube-scheduler" \
+      --secure-port=0 --v=1 > "$RUN/logs/kube-scheduler.log" 2>&1 &
+    echo $! > "$RUN/kube-scheduler.pid"
   fi
   # 4b. The Tier B controllers on the SDK door.
   if [ "$SDK" = 1 ]; then

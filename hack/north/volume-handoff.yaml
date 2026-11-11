@@ -1,0 +1,43 @@
+# Pods that use PersistentVolumeClaims go to a stock kube-scheduler.
+#
+# Karavel's scheduler does not implement volume binding, volume zones or
+# attach limits (COMPATIBILITY.md §2) and will not place a pod that
+# needs them: it leaves it Pending and says so. This policy gives such a
+# pod, as it is created, the schedulerName of a stock kube-scheduler run
+# beside the control plane for the purpose
+# (`VOLUME_SCHEDULER=1 hack/north/control-plane.sh`, or any kube-scheduler
+# with a profile named karavel-volume-scheduler). Karavel's scheduler
+# leaves a pod that names another scheduler alone; the stock one binds
+# it through pods/binding. A pod that names a scheduler itself is not
+# touched.
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: karavel-volume-pods
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["pods"]
+  matchConditions:
+  - name: uses-a-claim-and-the-default-scheduler
+    expression: >-
+      object.spec.schedulerName == "default-scheduler" &&
+      has(object.spec.volumes) &&
+      object.spec.volumes.exists(v, has(v.persistentVolumeClaim) || has(v.ephemeral))
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      expression: >-
+        Object{spec: Object.spec{schedulerName: "karavel-volume-scheduler"}}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: karavel-volume-pods
+spec:
+  policyName: karavel-volume-pods

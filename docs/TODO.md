@@ -52,9 +52,11 @@ fixes behaviour gets a check that fails first.
       preferred node affinity of one `In` expression. Left:
       `nodeAffinityPolicy` / `nodeTaintsPolicy`; preferred terms of
       several expressions.
-- [ ] 2.3 **`hostPort` and volume filters** (volume binding, zone,
-      limits), or a clean hand-off to the stock scheduler for pods that
-      need them.
+- [x] 2.3 **`hostPort` and volume filters.** Done 2026-11-11:
+      `hostPort` in the scheduler; pods with claims handed to a stock
+      kube-scheduler by an admission policy (`hack/north/volumes.sh`)
+      and refused by Karavel's own. Left: volume binding in Karavel's
+      scheduler itself, if the hand-off ever costs too much.
 - [ ] 2.4 **Preemption.**
 - [x] 2.5 **`Binding` subresource; not-ready via the taint.** Done
       2026-11-11: `pods/binding` on the bare gateway (the apiserver's
