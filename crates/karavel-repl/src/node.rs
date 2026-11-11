@@ -242,6 +242,13 @@ impl Node {
         }
     }
 
+    /// Stand for election now. For a deployment that wants the leader on
+    /// a particular machine (beside the north door, say): Raft elects
+    /// whoever asks first with an up-to-date log, and this asks.
+    pub fn campaign(&self) {
+        let _ = self.rt.block_on(self.raft.trigger().elect(false));
+    }
+
     /// Take a snapshot now (and purge the log behind it).
     pub fn snapshot(&self) -> io::Result<()> {
         self.rt

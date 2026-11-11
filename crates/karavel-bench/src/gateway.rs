@@ -76,6 +76,11 @@ pub struct GatewayArgs {
     /// The same list on every replica.
     #[arg(long, value_delimiter = ',')]
     pub raft_peers: Vec<String>,
+    /// Prefer to lead: stand for election whenever this replica is up
+    /// and is not the leader (for a replica that has the north door and
+    /// the nodes beside it).
+    #[arg(long, default_value_t = false)]
+    pub raft_campaign: bool,
     /// Serve the SDK door on this unix socket (ARCHITECTURE.md §8): the
     /// arena and the watch ring live in memfds a co-located controller
     /// maps read-only, and it writes in batches through a staging region.
@@ -122,6 +127,19 @@ pub fn run(a: GatewayArgs) {
         }),
         ..a.store.opts(0)
     }));
+    if a.raft_campaign {
+        if let Some(node) = store.replica_node().cloned() {
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(2));
+                // Only once a leader exists that is not this replica:
+                // an election in progress is left to finish.
+                let st = node.status();
+                if st.leader.is_some_and(|l| l != st.id) {
+                    node.campaign();
+                }
+            });
+        }
+    }
     // The namespaces every cluster has. On a replica, whoever leads
     // first creates them and the rest receive them.
     {

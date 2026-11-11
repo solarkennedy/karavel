@@ -12,7 +12,8 @@
 # each control plane process spent until the pods existed.
 #
 # Usage: hack/sdk/bench.sh <a|b> [replicas] [nodes]      (20000, 200)
-# Env: KCM_QPS (Tier A's client rate limit; upstream's default is 20, the
+# Env: REPLICAS (the store as a Raft cluster of N, docs/phase2; needs no
+# DATA), KCM_QPS (Tier A's client rate limit; upstream's default is 20, the
 # north scripts use 1000), DATA (a directory: durable log with fsync;
 # unset: in memory), PROCS (2 kwok processes), SDK_ARGS, WAIT_READY (1).
 set -euo pipefail
@@ -23,7 +24,7 @@ RUN=${RUN:-target/sdk-bench}
 K="target/tools/kubectl --kubeconfig $PWD/$RUN/apiserver/kubeconfig-admin"
 hack/north/control-plane.sh stop "$RUN" > /dev/null 2>&1 || true
 rm -rf "$RUN"; mkdir -p "$RUN"
-[ -n "${DATA:-}" ] && { rm -rf "$DATA"; mkdir -p "$DATA"; }
+[ -n "${DATA:-}" ] && { rm -rf "$DATA" "$DATA"-[2-9]; mkdir -p "$DATA"; }
 trap '[ "${KEEP:-0}" = 1 ] || hack/north/control-plane.sh stop "$RUN" > /dev/null 2>&1' EXIT
 SDK=$([ "$TIER" = b ] && echo 1 || echo 0) hack/north/control-plane.sh start "$RUN" "$PROCS" > /dev/null
 for _ in $(seq 1 60); do $K get --raw /readyz >/dev/null 2>&1 && break; sleep 0.5; done
@@ -79,11 +80,13 @@ if [ "${WAIT_READY:-1}" = 1 ]; then
     sleep 0.2
   done
 fi
+[ "${REPLICAS:-0}" -gt 0 ] && TIER="$TIER, $REPLICAS replica(s)"
 printf 'tier %s%s: %d pods created in %.2f s (%.0f pods/s; half at %.2f s); all Ready at %s s\n' \
   "$TIER" "${DATA:+ (durable)}" "$R" "$created" "$(echo "$R / $created" | bc -l)" "$half" "$ready"
 printf '  cpu until created:'
 total=0
 for p in $PROCS_CP; do d=$(echo "${c1[$p]} - ${c0[$p]}" | bc); total=$(echo "$total + $d" | bc); printf ' %s=%ss' "$p" "$d"; done
 printf ' total=%ss (%.2f ms/pod)\n' "$total" "$(echo "$total * 1000 / $R" | bc -l)"
-[ "$TIER" = b ] && tail -1 "$RUN/logs/karavel-controllers.log" | sed 's/^/  /' || true
+[ -f "$RUN/karavel-controllers.pid" ] && tail -1 "$RUN/logs/karavel-controllers.log" | sed 's/^/  /' || true
 grep -E '^  sdk:' "$RUN/logs/gateway.log" | tail -1 || true
+grep -E '^  (log|replica)' "$RUN/logs/gateway.log" | tail -1 | cut -c1-400 || true

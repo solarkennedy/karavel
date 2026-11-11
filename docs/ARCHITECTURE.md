@@ -940,6 +940,14 @@ trait Transport {
 }
 ```
 
+2026-11-10, as built (`phase2/replication`, `crates/karavel-repl`): the
+trait above predates the choice of openraft, whose own network trait
+(append, vote, snapshot, per peer) is the seam now; `net.rs` implements
+it over TCP and a UCX backend would implement the same. The log is
+replicated by Raft's append-entries, not by one-sided writes into a
+follower's ring; that mechanism stays the description of what an RDMA
+backend would do under the same trait.
+
 **TCP first.** Phase 0 and Phase 1 need no RDMA code at all. UCX arrives as a
 second, swappable backend. This ordering means FFI work cannot block the
 premise-validation experiment, and if UCX's fault-tolerance story proves
@@ -1213,7 +1221,19 @@ or not. What a Tier B write goes around (quota, limit ranges, policy
 admission) is COMPATIBILITY §4.
 
 **Phase 2 — replication.** openraft over the `Transport` trait, TCP backend;
-UCX only if a measurement asks for it (§1, 2026-11-08). Followers serve reads.
+UCX only if a measurement asks for it (§1, 2026-11-08). Followers serve reads. 2026-11-10: a first increment (`phase2/replication`).
+`karavel-repl` is openraft 0.10 with a RocksDB log (group-committed, and
+passing openraft's storage suite), the state machine applying proposed
+batches, snapshots as the object set at a log id installed by resetting
+the machine in place, and a TCP transport that also forwards a
+follower's batches to the leader, so every replica takes writes and
+serves reads from its own copy. Leases, the scheduler and the lifecycle
+controller follow the leader. Three gateways with the leader killed
+twice under writes: 6,643 acknowledged, none missing, replicas
+identical, 1.6 s without a leader. 20,000 pods through the SDK door
+take the same 2 s on one replica or three. Open: quorum reads for
+followers, a running determinism check, Lease forwarding, membership
+changes, transport security, and any measurement on separate machines.
 
 **Phase 2b — the south door at scale.** `karavel-gateway` serving the full
 kubelet whitelist, stock kwok at 1M nodes against a replicated core. This is

@@ -164,6 +164,17 @@ tenth of the CPU ([`docs/phase1b/`](docs/phase1b/), `hack/sdk/bench.sh`).
 A write through the door goes around what the apiserver enforces (quota,
 limit ranges, policy admission): `docs/COMPATIBILITY.md` §4.
 
+**Phase 2, 2026-11-10: replication, a first increment.** The store runs as
+a Raft cluster (`karavel-bench gateway --raft-id ...`,
+[`crates/karavel-repl`](crates/karavel-repl/): openraft over TCP, the log
+in RocksDB). A write is acknowledged once a quorum has it on disk; every
+replica takes writes and serves reads; Leases and the scheduler follow
+the leader. With three gateways and the leader killed twice under load,
+no acknowledged write was lost and the replicas ended identical, 1.6 s
+without a leader each time (`hack/repl/kill-test.sh`,
+[`docs/phase2/`](docs/phase2/)). Not yet: quorum reads on followers,
+membership changes, anything measured on more than one machine.
+
 - [`docs/RESULTS.md`](docs/RESULTS.md) — the closing write-up: the pass
   table scored at 100k nodes, the stock comparison, what the 1M run
   still needs
@@ -177,5 +188,5 @@ limit ranges, policy admission): `docs/COMPATIBILITY.md` §4.
 Benchmarks, at three layers: upstream `scheduler_perf` workloads verbatim for
 the scheduler, SIG Scalability's ClusterLoader2 and its SLOs for the control
 plane, and the k8s-1M run itself. Next steps are the 1M stage itself, when
-the quota allows (`docs/RESULTS.md` lists what it still needs), and Phase 2,
-replication (`docs/ARCHITECTURE.md` §11).
+the quota allows (`docs/RESULTS.md` lists what it still needs), and what
+Phase 2 left open (`docs/phase2/`, "Still open").

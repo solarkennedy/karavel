@@ -27,7 +27,11 @@
 # ReplicaSet controller runs on it, Tier B, target/sdk/karavel-controllers
 # built from sdk/, with kube-controller-manager's own turned off),
 # SDK_ARGS (more flags for karavel-controllers), KCM_QPS (1000),
-# GATEWAY_ARGS (more flags for the gateway).
+# GATEWAY_ARGS (more flags for the gateway),
+# REPLICAS (N > 0: the store is a Raft cluster of N (docs/phase2); the
+# gateway here is replica 1 and prefers to lead, replicas 2..N are bare
+# gateways on 127.0.0.1:646<i>, peers on 746<i>, data in $DATA-<i>;
+# DATA defaults to <run-dir>/data).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 unset GOMAXPROCS
@@ -37,6 +41,7 @@ WORKERS=${WORKERS:-4}
 BACKEND=${BACKEND:-karavel}
 SDK=${SDK:-0}
 KCM_QPS=${KCM_QPS:-1000}
+REPLICAS=${REPLICAS:-0}
 # Everything upstream runs by default except what Karavel does itself
 # (node lifecycle) or what needs a cloud or a CNI.
 if [ "$BACKEND" = stock ]; then
@@ -50,7 +55,7 @@ fi
 # killed shell): ours are the only processes with these arguments.
 kill_stale() {
   local p
-  for p in $(pgrep -f 'kube-apiserver --etcd-servers=unix://etcd.sock' ; pgrep -f 'karavel-bench gateway .*--etcd-socket' ; pgrep -f 'kube-controller-manager --kubeconfig=.*/apiserver/kubeconfig-system_kube-controller-manager' ; pgrep -f 'etcd --name north' ; pgrep -f 'karavel-controllers --sdk-socket' ; pgrep -f 'kube-scheduler --config=.*/apiserver/scheduler-config.yaml'); do
+  for p in $(pgrep -f 'kube-apiserver --etcd-servers=unix://etcd.sock' ; pgrep -f 'karavel-bench gateway .*--etcd-socket' ; pgrep -f 'kube-controller-manager --kubeconfig=.*/apiserver/kubeconfig-system_kube-controller-manager' ; pgrep -f 'etcd --name north' ; pgrep -f 'karavel-controllers --sdk-socket' ; pgrep -f 'karavel-bench gateway .*--raft-id' ; pgrep -f 'kube-scheduler --config=.*/apiserver/scheduler-config.yaml'); do
     kill -9 "$p" 2>/dev/null || true
   done
   pkill -x kwok 2>/dev/null || true
@@ -98,12 +103,26 @@ start)
     for _ in $(seq 1 60); do [ -S "$RUN/etcd.sock" ] && break; sleep 0.5; done
     [ -S "$RUN/etcd.sock" ] || { echo "etcd did not start; see $RUN/logs/etcd.log" >&2; exit 1; }
   else
+  # 2-. The other replicas, if the store is replicated.
+  RAFT_ARGS=""
+  if [ "$REPLICAS" -gt 0 ]; then
+    DATA=${DATA:-$RUN/data}
+    PEERS=$(for i in $(seq 1 "$REPLICAS"); do printf '%s=127.0.0.1:746%s,' "$i" "$i"; done); PEERS=${PEERS%,}
+    RAFT_ARGS="--raft-id 1 --raft-listen 127.0.0.1:7461 --raft-peers $PEERS --raft-campaign"
+    for i in $(seq 2 "$REPLICAS"); do
+      nohup "$KB" gateway --scheduler --tls false --listen "127.0.0.1:646$i" --workers 2 \
+        --run-dir "$RUN/replica-$i" --data-dir "$DATA-$i" --stats-secs 30 \
+        --raft-id "$i" --raft-listen "127.0.0.1:746$i" --raft-peers "$PEERS" ${GATEWAY_ARGS:-} \
+        > "$RUN/logs/replica-$i.log" 2>&1 &
+      echo $! > "$RUN/replica-$i.pid"
+    done
+  fi
   # 2. The gateway, with the etcd seam on $RUN/etcd.sock and everything it
   # does not serve forwarded to the apiserver as the caller.
   nohup "$KB" gateway --scheduler --tls true --listen 0.0.0.0:6443 --advertise 127.0.0.1:6443 \
     --workers "$WORKERS" --client "$CLIENTS" --run-dir "$RUN/gateway" \
-    --etcd-socket "$RUN/etcd.sock" ${DATA:+--data-dir "$DATA"} --stats-secs 30 \
-    $([ "$SDK" = 1 ] && echo "--sdk-socket $RUN/sdk.sock") ${GATEWAY_ARGS:-} \
+    --etcd-socket "$RUN/etcd.sock" ${DATA:+--data-dir "$DATA"} --stats-secs "${STATS_SECS:-30}" \
+    $([ "$SDK" = 1 ] && echo "--sdk-socket $RUN/sdk.sock") $RAFT_ARGS ${GATEWAY_ARGS:-} \
     --apiserver https://127.0.0.1:6444 --apiserver-ca "$RUN/apiserver/ca.pem" \
     --apiserver-cert "$RUN/front-proxy/client-front-proxy-client.pem" \
     --apiserver-key "$RUN/front-proxy/client-front-proxy-client-key.pem" \
@@ -111,6 +130,10 @@ start)
   echo $! > "$RUN/gateway.pid"
   for _ in $(seq 1 60); do grep -q '^gateway serving' "$RUN/logs/gateway.log" 2>/dev/null && break; sleep 0.5; done
   grep -q '^gateway serving' "$RUN/logs/gateway.log" || { echo "gateway did not start; see $RUN/logs/gateway.log" >&2; exit 1; }
+  if [ "$REPLICAS" -gt 0 ]; then
+    for _ in $(seq 1 120); do [ "$(grep -E '^replica 1: (leading|no longer leading)' "$RUN/logs/gateway.log" | tail -1)" = "replica 1: leading" ] && break; sleep 0.25; done
+    [ "$(grep -E '^replica 1: (leading|no longer leading)' "$RUN/logs/gateway.log" | tail -1)" = "replica 1: leading" ] || { echo "replica 1 did not come to lead; see $RUN/logs/gateway.log" >&2; exit 1; }
+  fi
   [ -S "$RUN/etcd.sock" ] || { echo "no etcd socket at $RUN/etcd.sock" >&2; exit 1; }
   fi
 
@@ -195,7 +218,7 @@ stop)
   hack/stock/kwok-local.sh stop "$RUN/gateway" > /dev/null 2>&1 || true
   hack/stock/kwok-local.sh stop "$RUN/apiserver" > /dev/null 2>&1 || true
   kill_stale
-  for p in karavel-controllers kube-controller-manager kube-scheduler kube-apiserver gateway etcd; do
+  for p in karavel-controllers kube-controller-manager kube-scheduler kube-apiserver gateway replica-2 replica-3 replica-4 replica-5 etcd; do
     [ -f "$RUN/$p.pid" ] || continue
     pid=$(cat "$RUN/$p.pid")
     kill "$pid" 2>/dev/null || true

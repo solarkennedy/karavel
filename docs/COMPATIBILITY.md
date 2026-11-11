@@ -1,14 +1,15 @@
 # What Karavel does not do, and why
 
 A running list of Kubernetes behaviour Karavel leaves out, limits, or
-changes. Four sections, by reason: things left out **on purpose for
+changes. Five sections, by reason: things left out **on purpose for
 performance** (a stance, revisited only with a measurement that says
 otherwise), things **deferred** (wanted, not yet justified), the
 **current gaps** of the Phase 0 code, which are just unfinished work,
-and what a **Tier B controller on the SDK door** goes around by not
-writing through the apiserver.
+what a **Tier B controller on the SDK door** goes around by not
+writing through the apiserver, and what a **replicated store** does
+differently from etcd behind an apiserver.
 Sources: `ARCHITECTURE.md` (section numbers below), `docs/phase0/`,
-`docs/phase1/`, `docs/phase1b/`.
+`docs/phase1/`, `docs/phase1b/`, `docs/phase2/`.
 
 ## 1. Left out for performance
 
@@ -202,3 +203,21 @@ Also:
   guard against bugs; the security boundary is the user (§9, §10).
 - Objects over 64 KB are read by copy over the socket, not in place.
 - ReplicationController is still Tier A.
+
+## 5. Replication
+
+Off unless asked for (`karavel-bench gateway --raft-id ...`,
+`REPLICAS=N` in `hack/north/control-plane.sh`); without it the store is
+one node with a durable log, as before. With it (`phase2/replication`)
+a write is acknowledged once a quorum of replicas has it on disk, which
+is etcd's guarantee (§4), and these are the differences a client can
+see.
+
+| With etcd behind an apiserver | Karavel, replicated |
+|---|---|
+| A read is linearizable by default (a quorum read) | A read is served by the replica asked, from its own applied state: current on the leader, behind by the replication lag on a follower. A client reads its own writes on the replica it wrote through. **A read on another replica right after a write can miss it.** Run the apiserver beside the leader until quorum reads are wired to the seam. |
+| A Lease is an object like any other, on every member | Lease renewals are the leader's soft state (§4). Lease writes on a follower are refused with 503: kubelets, and an apiserver (its own Leases), must reach the leader. After a failover every node's grace period starts afresh, so a node that died just before one is noticed a grace period after it, not before. |
+| A write during a leader change times out or fails with "leader changed"; the apiserver retries | The same, as `503 ServiceUnavailable` at the gateway and `etcdserver: no leader` / `leader changed` at the seam. The write may have been applied: the store does not retry it. Writes stall for an election (1.6 s measured with the defaults: 100 ms heartbeat, 0.5–1 s election timeout). |
+| Members are added and removed at run time | The replicas are the list given at first start. |
+| Peer traffic can be TLS with client certificates | Plain TCP, a node id in the handshake. Trusted network only (§10). |
+| The scheduler is a separate process with its own leader election | The scheduler and the node lifecycle controller run in the leading replica and move with leadership; a failover restarts them from the store. |
