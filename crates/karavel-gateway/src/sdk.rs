@@ -62,6 +62,9 @@ pub const ST_NOT_FOUND: u64 = 2;
 pub const ST_EXISTS: u64 = 3;
 pub const ST_INVALID: u64 = 4;
 pub const ST_CAPACITY: u64 = 5;
+/// A replicated store with no leader, or one that changed mid-write:
+/// the write may or may not have happened.
+pub const ST_UNAVAILABLE: u64 = 6;
 
 /// `expected` in a staged entry: no version check.
 pub const ANY: u64 = u64::MAX;
@@ -309,6 +312,7 @@ fn serve(mut conn: UnixStream, store: &Arc<Store>) -> std::io::Result<()> {
                         Err(ApplyError::AlreadyExists { current }) => (ST_EXISTS, *current),
                         Err(ApplyError::Decode(_)) => (ST_INVALID, 0),
                         Err(ApplyError::CapacityExceeded) => (ST_CAPACITY, 0),
+                        Err(ApplyError::Unavailable(_)) => (ST_UNAVAILABLE, 0),
                     };
                     out.extend_from_slice(&st.to_le_bytes());
                     out.extend_from_slice(&v.to_le_bytes());

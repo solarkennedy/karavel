@@ -62,7 +62,7 @@ impl Applied {
                     Err(ApplyError::NotFound) => (NOT_FOUND, 0),
                     Err(ApplyError::AlreadyExists { current }) => (EXISTS, *current),
                     Err(ApplyError::CapacityExceeded) => (CAPACITY, 0),
-                    Err(_) => (DECODE, 0),
+                    Err(ApplyError::Decode(_) | ApplyError::Unavailable(_)) => (DECODE, 0),
                 })
                 .collect(),
         }

@@ -9,6 +9,7 @@ karavel-k8s-proto = { workspace = true }
 tonic = { version = "0.13", default-features = false, features = ["codegen", "prost", "transport", "server", "router"] }
 futures-util = { version = "0.3", default-features = false }
 karavel-core = { workspace = true }
+karavel-repl = { workspace = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "query"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
 tokio-stream = { version = "0.1", features = ["net"] }

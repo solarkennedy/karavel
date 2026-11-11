@@ -390,6 +390,13 @@ impl ApiError {
             message: msg,
         }
     }
+    pub fn unavailable(msg: String) -> Self {
+        Self {
+            code: 503,
+            reason: "ServiceUnavailable",
+            message: msg,
+        }
+    }
 }
 
 /// One binding for `Store::bind_pods`.
@@ -584,6 +591,38 @@ impl Leases {
     fn shard(&self, skey: &str) -> &Mutex<HashMap<String, Arc<Obj>>> {
         &self.shards[lease_shard_index(skey)]
     }
+
+    fn empty(rv: u64) -> Leases {
+        Leases {
+            shards: (0..LEASE_SHARDS)
+                .map(|_| Mutex::new(HashMap::new()))
+                .collect(),
+            publish: Mutex::new(LeasePub {
+                principals: HashMap::new(),
+                holders: HashMap::new(),
+                pod_router: false,
+                firehose: broadcast::channel(1 << 16).0,
+                anon: false,
+                history: VecDeque::new(),
+                compacted_rv: 0,
+            }),
+            rv: AtomicU64::new(rv),
+        }
+    }
+}
+
+/// What the constructors hand to `Store::assemble`.
+struct Parts {
+    reader: Reader,
+    tx: mpsc::Sender<Pending>,
+    applier: std::thread::JoinHandle<()>,
+    applied: watch::Receiver<u64>,
+    leases: Arc<Leases>,
+    node: Option<Arc<karavel_repl::Node>>,
+    stats: Arc<Stats>,
+    log_stats: Option<Arc<LogStats>>,
+    recovery: Option<RecoveryReport>,
+    log_handle: Option<LogHandle>,
 }
 
 pub struct StoreOpts {
@@ -608,6 +647,24 @@ pub struct StoreOpts {
     /// Arena and watch ring in memfds the SDK door hands to co-located
     /// clients (`sdk`, ARCHITECTURE.md §8). Off: anonymous memory.
     pub shared: bool,
+    /// Replicate: this store is one replica of a Raft cluster
+    /// (`karavel-repl`, ARCHITECTURE.md §7). Needs `data_dir`. A write is
+    /// acknowledged once a quorum has it on disk; any replica takes
+    /// writes (a follower forwards them to the leader) and serves reads
+    /// from its own copy; Leases, the scheduler and the lifecycle
+    /// controller follow the leader ([`Store::leading`]).
+    pub repl: Option<Replica>,
+}
+
+/// This replica's place in the cluster.
+#[derive(Clone, Debug)]
+pub struct Replica {
+    pub id: u64,
+    /// Where this replica listens for its peers.
+    pub listen: String,
+    /// Every replica's id and address, this one's included; the same
+    /// list on every replica.
+    pub peers: BTreeMap<u64, String>,
 }
 
 impl Default for StoreOpts {
@@ -623,6 +680,7 @@ impl Default for StoreOpts {
             snapshot_log_bytes: 1 << 30,
             fsync: true,
             shared: false,
+            repl: None,
         }
     }
 }
@@ -692,7 +750,12 @@ pub struct Store {
     tx: Option<mpsc::Sender<Pending>>,
     applier: Mutex<Option<std::thread::JoinHandle<()>>>,
     applied: watch::Receiver<u64>,
-    leases: Leases,
+    leases: Arc<Leases>,
+    /// Replicated mode: this replica, and whether it currently leads and
+    /// has rebuilt the leader's soft state.
+    node: Option<Arc<karavel_repl::Node>>,
+    leading: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
     uid: AtomicU64,
     uid_prefix: String,
     /// Nodes and pods created here and not yet Ready / Running, for the
@@ -720,8 +783,25 @@ impl Drop for Store {
     /// its lock released) before the store is gone.
     fn drop(&mut self) {
         self.tx = None;
+        self.stopping.store(true, Relaxed);
         if let Some(h) = self.applier.lock().unwrap().take() {
             let _ = h.join();
+        }
+        // The leadership thread holds the other reference for at most
+        // one of its sleeps.
+        if let Some(mut node) = self.node.take() {
+            for _ in 0..100 {
+                match Arc::try_unwrap(node) {
+                    Ok(n) => {
+                        n.shutdown();
+                        break;
+                    }
+                    Err(n) => {
+                        node = n;
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
         }
     }
 }
@@ -805,6 +885,79 @@ fn applier(
     }
 }
 
+/// The applier thread of a replica: the same batching, but a batch is
+/// proposed to the cluster (`karavel_repl::Node::propose`) and it is the
+/// replicated state machine that logs and applies it, here and on every
+/// other replica. A batch that found no leader, or whose leader changed
+/// under it, answers every waiter `Unavailable`.
+fn applier_repl(node: Arc<karavel_repl::Node>, rx: mpsc::Receiver<Pending>, batch: usize) {
+    use karavel_repl::ProposeError;
+    let mut ops = Vec::with_capacity(batch);
+    let mut replies = Vec::with_capacity(batch);
+    while let Ok(p) = rx.recv() {
+        ops.push(p.op);
+        replies.push(p.reply);
+        while ops.len() < batch {
+            match rx.try_recv() {
+                Ok(p) => {
+                    ops.push(p.op);
+                    replies.push(p.reply);
+                }
+                Err(_) => break,
+            }
+        }
+        match node.propose(&ops) {
+            Ok(results) => {
+                for (r, reply) in results.into_iter().zip(replies.drain(..)) {
+                    let _ = reply.send(r);
+                }
+            }
+            Err(e) => {
+                let why = match e {
+                    ProposeError::NoLeader => "no leader",
+                    ProposeError::Unknown(_) => "leader changed",
+                    ProposeError::Fatal(m) => {
+                        eprintln!("replication stopped: {m}");
+                        "replication stopped"
+                    }
+                };
+                for reply in replies.drain(..) {
+                    let _ = reply.send(Err(ApplyError::Unavailable(why)));
+                }
+            }
+        }
+        ops.clear();
+    }
+}
+
+/// A replica's leadership thread. On becoming leader it first proposes
+/// an empty batch, which returns once everything committed before it is
+/// applied here, then rebuilds the Lease map from the machine (§4: the
+/// leader keeps liveness, a new leader starts every node's grace period
+/// afresh), and only then reports `leading`.
+fn leadership(
+    node: Arc<karavel_repl::Node>,
+    reader: Reader,
+    leases: Arc<Leases>,
+    leading: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
+) {
+    while !stopping.load(Relaxed) {
+        let is = node.is_leader();
+        if is && !leading.load(Relaxed) {
+            if node.propose(&[]).is_ok() && node.is_leader() {
+                Store::reload_leases(&reader, &leases);
+                leading.store(true, Relaxed);
+                eprintln!("replica {}: leading", node.id());
+            }
+        } else if !is && leading.load(Relaxed) {
+            leading.store(false, Relaxed);
+            eprintln!("replica {}: no longer leading", node.id());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 impl Store {
     pub fn new() -> Self {
         Self::with_opts(StoreOpts::default())
@@ -831,9 +984,36 @@ impl Store {
         };
         let stats = Arc::new(Stats::default());
         let mut log_handle = None;
-        // Leases recovered from the log, with fresh soft-space versions.
-        let mut lease_objs: HashMap<String, Arc<Obj>> = HashMap::new();
-        let mut lease_rv = epoch_ms;
+        // Lease versions live in a soft space of their own.
+        let leases = Arc::new(Leases::empty(epoch_ms));
+        let node = o.repl.as_ref().map(|r| {
+            let dir = o
+                .data_dir
+                .as_ref()
+                .expect("a replicated store needs a data directory");
+            let mut ro = karavel_repl::ReplOpts::new(r.id, r.listen.clone(), r.peers.clone(), dir);
+            ro.fsync = o.fsync;
+            ro.snapshot_log_bytes = o.snapshot_log_bytes.max(1);
+            let (node, reader) = karavel_repl::Node::start(
+                ro,
+                MachineOpts {
+                    arena: ArenaOpts {
+                        chunk_size: o.arena_chunk_bytes,
+                        max_chunks: o.arena_chunks,
+                        hugepages: o.hugepages,
+                        shared: o.shared,
+                    },
+                    ring_capacity: o.ring_capacity,
+                    capacity: o.capacity,
+                    first_index: 1,
+                },
+            )
+            .unwrap_or_else(|e| panic!("start replica {} in {}: {e}", r.id, dir.display()));
+            (Arc::new(node), reader)
+        });
+        if let Some((node, reader)) = node {
+            return Self::replica(o, node, reader, stats, epoch_ms);
+        }
         let (machine, reader, durable, log_stats, recovery) = match &o.data_dir {
             None => {
                 let (m, r) = Machine::new(mopts);
@@ -854,24 +1034,8 @@ impl Store {
                     report.applied_index,
                     report.elapsed.as_secs_f64()
                 );
-                let lease_kind = &KINDS[LEASE];
-                r.scan_entries(|ik, e| {
-                    if ik.kind == kind_code(LEASE) {
-                        if let Some(b) = r.copy(&e) {
-                            match proto::decode_object(lease_kind.api_version, lease_kind.kind, &b)
-                            {
-                                Ok(v) => {
-                                    lease_rv += 1;
-                                    let writer = lease_writer(&b);
-                                    let obj = Self::encode_obj(LEASE, v, lease_rv, writer, None);
-                                    let skey = Self::lease_key(&obj.meta.namespace, &obj.meta.name);
-                                    lease_objs.insert(skey, obj);
-                                }
-                                Err(e) => eprintln!("recovered lease undecodable, dropped: {e}"),
-                            }
-                        }
-                    }
-                });
+                // Leases recovered from the log, with fresh soft versions.
+                Self::reload_leases(&r, &leases);
                 let log_stats = log.stats.clone();
                 let handle = log.handle();
                 log_handle = Some(handle.clone());
@@ -887,13 +1051,58 @@ impl Store {
                 (m, r, Some(d), Some(log_stats), Some(report))
             }
         };
-        let machine_stats = reader.stats.clone();
         let (tx, rx) = mpsc::channel();
         let (applied_tx, applied) = watch::channel(reader.index());
         let applier_thread = std::thread::Builder::new()
             .name("applier".into())
             .spawn(move || applier(machine, rx, applied_tx, o.batch.max(1), durable))
             .expect("applier thread");
+        Self::assemble(Parts {
+            reader,
+            tx,
+            applier: applier_thread,
+            applied,
+            leases,
+            node: None,
+            stats,
+            log_stats,
+            recovery,
+            log_handle,
+        })
+    }
+
+    /// A store that is one replica of a cluster: the machine belongs to
+    /// the node, the applier proposes to it, and a thread follows
+    /// leadership.
+    fn replica(
+        o: StoreOpts,
+        node: Arc<karavel_repl::Node>,
+        reader: Reader,
+        stats: Arc<Stats>,
+        epoch_ms: u64,
+    ) -> Store {
+        let (tx, rx) = mpsc::channel();
+        let batch = o.batch.max(1);
+        let n = node.clone();
+        let applier = std::thread::Builder::new()
+            .name("applier".into())
+            .spawn(move || applier_repl(n, rx, batch))
+            .expect("applier thread");
+        Self::assemble(Parts {
+            reader,
+            tx,
+            applier,
+            applied: node.applied(),
+            leases: Arc::new(Leases::empty(epoch_ms)),
+            node: Some(node),
+            stats,
+            log_stats: None,
+            recovery: None,
+            log_handle: None,
+        })
+    }
+
+    fn assemble(p: Parts) -> Store {
         // uids are unique across restarts by a random prefix per process.
         let rand = {
             use std::hash::{BuildHasher, Hasher};
@@ -901,56 +1110,108 @@ impl Store {
                 .build_hasher()
                 .finish()
         };
+        let leading = Arc::new(AtomicBool::new(p.node.is_none()));
+        let stopping = Arc::new(AtomicBool::new(false));
+        if let Some(node) = &p.node {
+            let (node, reader, leases) = (node.clone(), p.reader.clone(), p.leases.clone());
+            let (leading, stopping) = (leading.clone(), stopping.clone());
+            std::thread::Builder::new()
+                .name("leadership".into())
+                .spawn(move || leadership(node, reader, leases, leading, stopping))
+                .expect("leadership thread");
+        }
         Store {
-            reader,
-            tx: Some(tx),
-            applier: Mutex::new(Some(applier_thread)),
-            applied,
-            leases: {
-                let mut shards: Vec<HashMap<String, Arc<Obj>>> =
-                    (0..LEASE_SHARDS).map(|_| HashMap::new()).collect();
-                let mut principals: HashMap<Arc<str>, LeasePrincipal> = HashMap::new();
-                for (k, o) in lease_objs {
-                    if let Some(w) = &o.writer {
-                        principals
-                            .entry(w.clone())
-                            .or_default()
-                            .keys
-                            .insert(k.clone());
-                    }
-                    shards[lease_shard_index(&k)].insert(k, o);
-                }
-                Leases {
-                    shards: shards.into_iter().map(Mutex::new).collect(),
-                    publish: Mutex::new(LeasePub {
-                        holders: principals
-                            .iter()
-                            .flat_map(|(w, p)| {
-                                p.keys.iter().filter_map(|k| {
-                                    k.strip_prefix("kube-node-lease/")
-                                        .map(|n| (n.to_string(), w.clone()))
-                                })
-                            })
-                            .collect(),
-                        pod_router: false,
-                        principals,
-                        firehose: broadcast::channel(1 << 16).0,
-                        anon: false,
-                        history: VecDeque::new(),
-                        compacted_rv: 0,
-                    }),
-                    rv: AtomicU64::new(lease_rv),
-                }
-            },
+            machine_stats: p.reader.stats.clone(),
+            reader: p.reader,
+            tx: Some(p.tx),
+            applier: Mutex::new(Some(p.applier)),
+            applied: p.applied,
+            leases: p.leases,
+            node: p.node,
+            leading,
+            stopping,
             uid: AtomicU64::new(1),
             uid_prefix: format!("{:08x}-{:04x}", rand as u32, (rand >> 32) as u16),
             pending_ready: Mutex::new(HashMap::new()),
             decoded: Mutex::new(HashMap::new()),
-            stats,
-            machine_stats,
-            log_stats,
-            recovery,
-            log_handle,
+            stats: p.stats,
+            log_stats: p.log_stats,
+            recovery: p.recovery,
+            log_handle: p.log_handle,
+        }
+    }
+
+    /// Rebuild the Lease map from the Leases in the machine, each with a
+    /// fresh soft version and counted as renewed now: what a restart
+    /// does, and what a replica does on becoming leader (§4). Holders
+    /// come from the writer recorded with each Lease's creation.
+    fn reload_leases(r: &Reader, leases: &Leases) {
+        let lease_kind = &KINDS[LEASE];
+        let mut found: Vec<Bytes> = Vec::new();
+        {
+            let _g = r.pin();
+            r.scan_entries(|ik, e| {
+                if ik.kind == kind_code(LEASE) {
+                    if let Some(b) = r.copy(&e) {
+                        found.push(b);
+                    }
+                }
+            });
+        }
+        let mut shards: Vec<HashMap<String, Arc<Obj>>> =
+            (0..LEASE_SHARDS).map(|_| HashMap::new()).collect();
+        let mut held: Vec<(Arc<str>, String)> = Vec::new();
+        for b in found {
+            match proto::decode_object(lease_kind.api_version, lease_kind.kind, &b) {
+                Ok(v) => {
+                    let rv = leases.rv.fetch_add(1, Relaxed) + 1;
+                    let writer = lease_writer(&b);
+                    let obj = Self::encode_obj(LEASE, v, rv, writer, None);
+                    let skey = Self::lease_key(&obj.meta.namespace, &obj.meta.name);
+                    if let Some(w) = &obj.writer {
+                        held.push((w.clone(), skey.clone()));
+                    }
+                    shards[lease_shard_index(&skey)].insert(skey, obj);
+                }
+                Err(e) => eprintln!("recovered lease undecodable, dropped: {e}"),
+            }
+        }
+        for (shard, new) in leases.shards.iter().zip(shards) {
+            *shard.lock().unwrap() = new;
+        }
+        let mut p = leases.publish.lock().unwrap();
+        for pp in p.principals.values_mut() {
+            pp.keys.clear();
+        }
+        p.holders.clear();
+        for (w, skey) in held {
+            if let Some(node) = skey.strip_prefix("kube-node-lease/") {
+                p.holders.insert(node.to_string(), w.clone());
+            }
+            p.principals.entry(w).or_default().keys.insert(skey);
+        }
+    }
+
+    /// Whether this store may act as the leader does: always, unless it
+    /// is a replica, and then only while it leads and has rebuilt the
+    /// leader's soft state. Lease writes are refused elsewhere; the
+    /// scheduler and the lifecycle controller run only where this holds.
+    pub fn leading(&self) -> bool {
+        self.leading.load(Relaxed)
+    }
+
+    /// The replica behind this store, if it is one.
+    pub fn replica_node(&self) -> Option<&Arc<karavel_repl::Node>> {
+        self.node.as_ref()
+    }
+
+    fn lease_gate(&self) -> Result<(), ApiError> {
+        if self.leading() {
+            Ok(())
+        } else {
+            Err(ApiError::unavailable(
+                "Leases are served by the leader replica; this one is not leading".into(),
+            ))
         }
     }
 
@@ -961,6 +1222,17 @@ impl Store {
 
     /// Take a snapshot now (durable mode), on the calling thread.
     pub fn snapshot(&self) -> std::io::Result<SnapshotReport> {
+        if let Some(node) = &self.node {
+            node.snapshot()?;
+            self.stats.snapshots.fetch_add(1, Relaxed);
+            return Ok(SnapshotReport {
+                index: self.reader.index(),
+                objects: self.reader.len() as u64,
+                object_bytes: 0,
+                frames_removed: 0,
+                elapsed: Duration::ZERO,
+            });
+        }
         let h = self.log_handle.as_ref().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::Unsupported, "in-memory store")
         })?;
@@ -1124,6 +1396,7 @@ impl Store {
             }
             ApplyError::Decode(e) => ApiError::bad_request(format!("{}: {e}", kind.kind)),
             ApplyError::CapacityExceeded => ApiError::internal("store capacity exceeded".into()),
+            ApplyError::Unavailable(why) => ApiError::unavailable(why.to_string()),
         }
     }
 
@@ -2334,6 +2607,7 @@ impl Store {
         v: Value,
         writer: &Writer,
     ) -> Result<(Key, Value, Bytes), ApiError> {
+        self.lease_gate()?;
         let kind = &KINDS[LEASE];
         let (key, v) = self.prepare_create(LEASE, ns, v)?;
         let skey = Self::lease_key(&key.ns, &key.name);
@@ -2434,6 +2708,7 @@ impl Store {
         status_only: bool,
         writer: Writer,
     ) -> Result<Arc<Obj>, ApiError> {
+        self.lease_gate()?;
         let kind = &KINDS[LEASE];
         let sent = Self::sent_rv(&body)?;
         let skey = Self::lease_key(ns, name);
@@ -2495,6 +2770,7 @@ impl Store {
     }
 
     async fn lease_delete(&self, ns: &str, name: &str) -> Result<Arc<Obj>, ApiError> {
+        self.lease_gate()?;
         let kind = &KINDS[LEASE];
         let skey = Self::lease_key(ns, name);
         // Out of the map first, so renewals in flight get 404 rather than
@@ -2563,6 +2839,9 @@ impl Store {
         body: &[u8],
         writer: Writer,
     ) -> Option<Result<Arc<Obj>, ApiError>> {
+        if let Err(e) = self.lease_gate() {
+            return Some(Err(e));
+        }
         const KEY: &[u8] = b"\"resourceVersion\":\"";
         let p = body.windows(KEY.len()).position(|w| w == KEY)? + KEY.len();
         let end = body[p..].iter().position(|&c| c == b'"')? + p;

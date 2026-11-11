@@ -696,6 +696,8 @@ fn apply_status(e: ApplyError) -> Status {
         ApplyError::NotFound => Status::not_found("key not found"),
         ApplyError::Decode(what) => Status::invalid_argument(format!("decode {what}")),
         ApplyError::CapacityExceeded => Status::resource_exhausted("store capacity"),
+        // What etcd says in the same situations; the apiserver retries.
+        ApplyError::Unavailable(why) => Status::unavailable(format!("etcdserver: {why}")),
     }
 }
 

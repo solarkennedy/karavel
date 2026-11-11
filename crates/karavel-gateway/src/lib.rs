@@ -9,6 +9,7 @@
 pub mod api;
 pub mod defaults;
 pub mod etcd;
+pub mod leader;
 pub mod lifecycle;
 pub mod nodeauth;
 pub mod proto;
@@ -22,9 +23,10 @@ pub mod tls;
 
 pub use api::{router, spawn_server, ServerHandle};
 pub use etcd::spawn_etcd;
+pub use leader::Controllers;
 pub use lifecycle::{Lifecycle, LifecycleOpts, LifecycleStats};
 pub use proxy::{Proxy, ProxyConfig};
 pub use sched::{LiveOpts, LiveScheduler, LiveStats};
 pub use sdk::{spawn_sdk, SdkHandle};
-pub use store::{Store, StoreOpts, EVENT, KINDS, LEASE, NAMESPACE, NODE, POD};
+pub use store::{Replica, Store, StoreOpts, EVENT, KINDS, LEASE, NAMESPACE, NODE, POD};
 pub use tls::{spawn_tls_server, spawn_tls_server_with, DevCa, TlsConfig};

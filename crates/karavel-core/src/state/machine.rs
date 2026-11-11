@@ -82,6 +82,11 @@ pub enum ApplyError {
     Decode(&'static str),
     /// The declared capacity (`MachineOpts::capacity`) is exhausted.
     CapacityExceeded,
+    /// Not the applier's verdict: the operation never reached it, or may
+    /// have and nobody can say (a replicated store without a leader, or
+    /// whose leader changed mid-write). The caller reads before it
+    /// retries anything not conditional on a version.
+    Unavailable(&'static str),
 }
 
 #[derive(Default)]

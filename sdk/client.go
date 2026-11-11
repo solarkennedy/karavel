@@ -53,6 +53,10 @@ const (
 	Invalid
 	// Capacity: the store's declared capacity is exhausted.
 	Capacity
+	// Unavailable: the store is replicated and had no leader, or its
+	// leader changed while the write was in flight. The write may or may
+	// not have happened: read before retrying.
+	Unavailable
 )
 
 func (s Status) String() string {
@@ -69,6 +73,8 @@ func (s Status) String() string {
 		return "invalid"
 	case Capacity:
 		return "capacity exceeded"
+	case Unavailable:
+		return "unavailable"
 	}
 	return fmt.Sprintf("status %d", uint64(s))
 }

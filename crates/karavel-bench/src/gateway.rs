@@ -4,8 +4,8 @@
 //! prints request statistics until interrupted.
 
 use karavel_gateway::{
-    spawn_etcd, spawn_server, spawn_tls_server_with, DevCa, Lifecycle, LifecycleOpts, LiveOpts,
-    LiveScheduler, Proxy, ProxyConfig, Store, StoreOpts, TlsConfig, NAMESPACE,
+    spawn_etcd, spawn_server, spawn_tls_server_with, Controllers, DevCa, LifecycleOpts, LiveOpts,
+    Proxy, ProxyConfig, Replica, Store, StoreOpts, TlsConfig, NAMESPACE,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -62,6 +62,20 @@ pub struct GatewayArgs {
     /// CA (--apiserver-ca) to verify it.
     #[arg(long)]
     pub apiserver: Option<String>,
+    /// Replicate (ARCHITECTURE.md §7): this gateway is replica <id> of a
+    /// Raft cluster. Needs --data-dir, --raft-listen and --raft-peers.
+    /// A write is acknowledged once a quorum has it on disk; every
+    /// replica takes writes and serves reads; nodes (Leases) and the
+    /// scheduler follow the leader.
+    #[arg(long)]
+    pub raft_id: Option<u64>,
+    /// Where this replica listens for its peers.
+    #[arg(long)]
+    pub raft_listen: Option<String>,
+    /// Every replica, this one included: 1=host:port,2=host:port,...
+    /// The same list on every replica.
+    #[arg(long, value_delimiter = ',')]
+    pub raft_peers: Vec<String>,
     /// Serve the SDK door on this unix socket (ARCHITECTURE.md §8): the
     /// arena and the watch ring live in memfds a co-located controller
     /// maps read-only, and it writes in batches through a staging region.
@@ -91,22 +105,49 @@ pub fn run(a: GatewayArgs) {
         data_dir: a.data_dir.clone(),
         fsync: a.fsync,
         shared: a.sdk_socket.is_some(),
+        repl: a.raft_id.map(|id| Replica {
+            id,
+            listen: a
+                .raft_listen
+                .clone()
+                .expect("--raft-id needs --raft-listen"),
+            peers: a
+                .raft_peers
+                .iter()
+                .map(|p| {
+                    let (id, addr) = p.split_once('=').expect("--raft-peers: id=host:port");
+                    (id.parse().expect("--raft-peers: id"), addr.to_string())
+                })
+                .collect(),
+        }),
         ..a.store.opts(0)
     }));
-    for ns in ["default", "kube-system", "kube-node-lease", "kube-public"] {
-        if store.get(NAMESPACE, "", ns).is_none() {
-            store
-                .create(NAMESPACE, "", json!({"metadata": {"name": ns}}))
-                .unwrap();
-        }
+    // The namespaces every cluster has. On a replica, whoever leads
+    // first creates them and the rest receive them.
+    {
+        let store = store.clone();
+        std::thread::spawn(move || {
+            while !store.leading() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            for ns in ["default", "kube-system", "kube-node-lease", "kube-public"] {
+                if store.get(NAMESPACE, "", ns).is_none() {
+                    let _ = store.create(NAMESPACE, "", json!({"metadata": {"name": ns}}));
+                }
+            }
+        });
     }
     let _controllers = a.scheduler.then(|| {
-        let mut o = LiveOpts::default();
-        o.cfg.threads = a.sched_threads.max(1);
-        o.events = a.sched_events;
-        (
-            LiveScheduler::spawn(store.clone(), o),
-            Lifecycle::spawn(store.clone(), LifecycleOpts::default()),
+        let (threads, events) = (a.sched_threads.max(1), a.sched_events);
+        Controllers::spawn(
+            store.clone(),
+            move || {
+                let mut o = LiveOpts::default();
+                o.cfg.threads = threads;
+                o.events = events;
+                o
+            },
+            LifecycleOpts::default,
         )
     });
     let ca = DevCa::load_or_create(&dir);
@@ -208,7 +249,21 @@ pub fn run(a: GatewayArgs) {
         for u in s.unknown.lock().unwrap().iter() {
             println!("  unhandled: {u}");
         }
-        if let Some((sc, lc)) = &_controllers {
+        if let Some(n) = store.replica_node() {
+            let st = n.status();
+            let l = &n.log_stats;
+            let syncs = l.syncs.load(Relaxed).max(1);
+            println!(
+                "  replica {}: leader={:?} leading={} term={} log={:?} committed={:?} applied_log={:?} snapshot={:?} purged={:?} rv={} | entries={} bytes={}MiB syncs={} sync_avg={}us sync_max={}us forwarded={} snapshots_built={} installed={}",
+                st.id, st.leader, store.leading(), st.term, st.last_log_index, st.committed_index,
+                st.applied_log_index, st.snapshot_log_index, st.purged_log_index, st.applied,
+                l.entries.load(Relaxed), l.bytes.load(Relaxed) >> 20, l.syncs.load(Relaxed),
+                l.sync_ns_total.load(Relaxed) / syncs / 1000, l.sync_ns_max.load(Relaxed) / 1000,
+                n.forwarded.load(Relaxed),
+                n.sm_stats.snapshots_built.load(Relaxed), n.sm_stats.snapshots_installed.load(Relaxed),
+            );
+        }
+        _controllers.as_ref().and_then(|c| c.with(|sc, lc| {
             let (s, l) = (&sc.stats, &lc.stats);
             println!(
                 "  scheduler: nodes={} pending={} scheduled={} unschedulable={} rejected={} dropped={} cycles={} | lifecycle: unknown={} evicted={} restored={} not_ready_removed={} not_ready_added={}",
@@ -225,7 +280,7 @@ pub fn run(a: GatewayArgs) {
                 l.not_ready_removed.load(Relaxed),
                 l.not_ready_added.load(Relaxed),
             );
-        }
+        }));
         if a.sdk_socket.is_some() {
             use karavel_gateway::sdk;
             println!(

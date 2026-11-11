@@ -1059,6 +1059,7 @@ dependencies = [
  "json-patch",
  "karavel-core",
  "karavel-k8s-proto",
+ "karavel-repl",
  "libc",
  "prost 0.13.5",
  "prost-reflect",
