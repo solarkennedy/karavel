@@ -72,7 +72,12 @@ stock kubelet v1.37.1 with the following known holes (`phase0/kubelet`,
   field deliberately set to zero from a plain field never set
   (`phase0/stock-comparison`). A JSON reader may therefore see
   `hostNetwork: false` or `priority: 0` where the apiserver shows
-  nothing or the same; semantics are unaffected.
+  nothing or the same; semantics are unaffected. A time a Go client
+  left unset (it sends a zero, not nothing: an Event's `eventTime`, the
+  `creationTimestamp` of everything a kubelet creates) is `null` in JSON
+  and, for a creation time, is set by the store, as the apiserver does;
+  until 2026-11-11 both read as 1970 (`kubectl` showed a kubelet's node
+  as 56 years old).
 - A watch record whose arena slot was recycled before the cursor read it is
   skipped; the later record for the key carries the current state. Counted
   as `watch_skipped`; it is the §1 "status reports are coalesced" stance
