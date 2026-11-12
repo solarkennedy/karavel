@@ -431,6 +431,21 @@ impl Filter {
                 .is_none_or(|f| f.matches(&m.name, &m.namespace, &m.node_name, &m.cluster_ip))
     }
 
+    /// As [`matches`](Self::matches), with the fields selected by path
+    /// as well: those are read from the object, decoded for the purpose
+    /// (and only then).
+    pub fn matches_obj(&self, o: &Obj) -> bool {
+        if !self.matches(&o.meta) {
+            return false;
+        }
+        match &self.fields {
+            Some(f) if f.paths().next().is_some() => serde_json::from_slice::<Value>(&o.json())
+                .map(|v| f.matches_object(&v))
+                .unwrap_or(false),
+            _ => true,
+        }
+    }
+
     /// One exact term the indexes can serve: `spec.nodeName=X`,
     /// `metadata.name=X`, or a `key=value` label.
     pub(crate) fn exact_field(&self, field: Field) -> Option<&str> {
@@ -2054,7 +2069,7 @@ impl Store {
         let items = raw
             .into_iter()
             .filter_map(|(b, rv)| Self::from_bytes(k, b, rv).ok())
-            .filter(|o| ns.is_none_or(|n| o.meta.namespace == n) && f.matches(&o.meta))
+            .filter(|o| ns.is_none_or(|n| o.meta.namespace == n) && f.matches_obj(o))
             .collect();
         (rv, items)
     }
@@ -2601,7 +2616,7 @@ impl Store {
         if start_router {
             self.spawn_pod_router();
         }
-        let matches = |o: &Obj| ns.is_none_or(|n| o.meta.namespace == n) && f.matches(&o.meta);
+        let matches = |o: &Obj| ns.is_none_or(|n| o.meta.namespace == n) && f.matches_obj(o);
         let mut replay = Vec::new();
         if from_rv == 0 {
             for n in &nodes {
@@ -2907,7 +2922,7 @@ impl Store {
             items.extend(
                 shard
                     .values()
-                    .filter(|o| ns.is_none_or(|n| o.meta.namespace == n) && f.matches(&o.meta))
+                    .filter(|o| ns.is_none_or(|n| o.meta.namespace == n) && f.matches_obj(o))
                     .cloned(),
             );
         }
@@ -3131,7 +3146,7 @@ impl Store {
         }
         self.lease_gate()?;
         let from_rv = from_rv.unwrap_or_else(|| self.lease_rv());
-        let matches = |o: &Obj| ns.is_none_or(|n| o.meta.namespace == n) && f.matches(&o.meta);
+        let matches = |o: &Obj| ns.is_none_or(|n| o.meta.namespace == n) && f.matches_obj(o);
         let event = |o: &Arc<Obj>| {
             Arc::new(Event {
                 rv: o.rv,
@@ -3245,7 +3260,7 @@ impl Cursor {
                 };
                 let m = &ev.obj.meta;
                 if self.ns.as_deref().is_none_or(|n| m.namespace == n)
-                    && self.filter.matches(m)
+                    && self.filter.matches_obj(&ev.obj)
                     && keep(&ev.obj)
                 {
                     out.push(ev);
@@ -3265,7 +3280,9 @@ impl Cursor {
                     continue;
                 };
                 let m = &ev.obj.meta;
-                if self.ns.as_deref().is_none_or(|n| m.namespace == n) && self.filter.matches(m) {
+                if self.ns.as_deref().is_none_or(|n| m.namespace == n)
+                    && self.filter.matches_obj(&ev.obj)
+                {
                     return Ok(ev);
                 }
             }
@@ -3331,7 +3348,7 @@ impl RemoteWatch {
             }
             let (ns, f) = (&self.ns, &self.filter);
             self.pending.extend(events.into_iter().filter(|e| {
-                ns.as_deref().is_none_or(|n| e.obj.meta.namespace == n) && f.matches(&e.obj.meta)
+                ns.as_deref().is_none_or(|n| e.obj.meta.namespace == n) && f.matches_obj(&e.obj)
             }));
         }
     }

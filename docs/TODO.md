@@ -78,9 +78,10 @@ fixes behaviour gets a check that fails first.
 
 - [x] 3.1 Watch bookmarks. Done 2026-11-11.
 - [x] 3.2 Streaming lists (`sendInitialEvents`). Done 2026-11-11.
-- [ ] 3.3 `resourceVersionMatch=Exact` / list at a version.
-- [ ] 3.4 Field selectors beyond name, namespace, `spec.nodeName`,
-      `spec.clusterIP`.
+- [x] 3.3 `resourceVersionMatch=Exact` / list at a version. Done
+      2026-11-11: the store's own version or 410. Left: paginated
+      lists (`limit` / `continue`) at the south door.
+- [x] 3.4 Field selectors: upstream's set per kind. Done 2026-11-11.
 - [ ] 3.5 Static JSON ↔ protobuf for Pod and Node (zero-value fields
       rendered as the apiserver does).
 

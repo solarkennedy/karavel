@@ -97,13 +97,54 @@ fn split_top_level(s: &str) -> Vec<&str> {
 
 /// The fields a node agent selects on. Anything else is rejected as the
 /// apiserver would ("field label not supported").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Field {
     Name,
     Namespace,
     NodeName,
     /// `spec.clusterIP` on Services: kubelet lists `spec.clusterIP!=None`.
     ClusterIp,
+    /// Any other field, by its path: read from the object itself, which
+    /// has to be decoded for it. Which paths a kind has is the caller's
+    /// to check ([`fields_of`]).
+    Path(String),
+}
+
+/// The field selectors a kind has upstream beyond `metadata.name` and
+/// `metadata.namespace`, which every kind has.
+pub fn fields_of(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "Pod" => &[
+            "spec.nodeName",
+            "spec.restartPolicy",
+            "spec.schedulerName",
+            "spec.serviceAccountName",
+            "spec.hostNetwork",
+            "status.phase",
+            "status.podIP",
+            "status.nominatedNodeName",
+        ],
+        "Node" => &["spec.unschedulable"],
+        "Service" => &["spec.clusterIP", "spec.type"],
+        "Namespace" => &["status.phase"],
+        "Secret" => &["type"],
+        "Event" => &[
+            "involvedObject.kind",
+            "involvedObject.namespace",
+            "involvedObject.name",
+            "involvedObject.uid",
+            "involvedObject.apiVersion",
+            "involvedObject.resourceVersion",
+            "involvedObject.fieldPath",
+            "reason",
+            "reportingComponent",
+            "source",
+            "type",
+        ],
+        // Not upstream's, but what the node paths select them by.
+        "ResourceSlice" => &["spec.nodeName"],
+        _ => &[],
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,7 +179,7 @@ impl FieldSelector {
                 "metadata.namespace" => Field::Namespace,
                 "spec.nodeName" => Field::NodeName,
                 "spec.clusterIP" => Field::ClusterIp,
-                other => return Err(format!("field label not supported: {other}")),
+                other => Field::Path(other.to_string()),
             };
             reqs.push(FieldReq {
                 field,
@@ -151,11 +192,49 @@ impl FieldSelector {
 
     pub fn matches(&self, name: &str, namespace: &str, node_name: &str, cluster_ip: &str) -> bool {
         self.0.iter().all(|r| {
-            let actual = match r.field {
+            let actual = match &r.field {
                 Field::Name => name,
                 Field::Namespace => namespace,
                 Field::NodeName => node_name,
                 Field::ClusterIp => cluster_ip,
+                // Decided on the object: `matches_object`.
+                Field::Path(_) => return true,
+            };
+            (actual == r.value) != r.negate
+        })
+    }
+
+    /// The fields selected by path, if any: the object has to be decoded
+    /// to check them.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().filter_map(|r| match &r.field {
+            Field::Path(p) => Some(p.as_str()),
+            _ => None,
+        })
+    }
+
+    /// The requirements on fields selected by path, against the object
+    /// as JSON. A field that is not set compares as the empty string, as
+    /// upstream's field sets have it.
+    pub fn matches_object(&self, obj: &serde_json::Value) -> bool {
+        self.0.iter().all(|r| {
+            let Field::Path(path) = &r.field else {
+                return true;
+            };
+            // An Event's `source` is its component.
+            let path = if path == "source" {
+                "source.component"
+            } else {
+                path
+            };
+            let mut v = obj;
+            for part in path.split('.') {
+                v = &v[part];
+            }
+            let actual = match v {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Null => String::new(),
+                other => other.to_string(),
             };
             (actual == r.value) != r.negate
         })
@@ -184,6 +263,19 @@ mod tests {
         assert!(!f.matches("p", "default", "", ""));
         let f = FieldSelector::parse("metadata.name=kwok-node-1").unwrap();
         assert!(f.matches("kwok-node-1", "", "", ""));
-        assert!(FieldSelector::parse("status.phase=Running").is_err());
+        let f = FieldSelector::parse("status.phase=Running,spec.hostNetwork!=true").unwrap();
+        assert_eq!(
+            f.paths().collect::<Vec<_>>(),
+            ["status.phase", "spec.hostNetwork"]
+        );
+        assert!(
+            f.matches("p", "default", "", ""),
+            "paths are not decided on the metadata"
+        );
+        assert!(f.matches_object(&serde_json::json!({"status": {"phase": "Running"}})));
+        assert!(!f.matches_object(
+            &serde_json::json!({"status": {"phase": "Running"}, "spec": {"hostNetwork": true}})
+        ));
+        assert!(!f.matches_object(&serde_json::json!({"spec": {}})));
     }
 }

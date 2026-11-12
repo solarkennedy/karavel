@@ -38,7 +38,6 @@ Sources: `ARCHITECTURE.md` (section numbers below), `docs/phase0/`,
 | `nodeAffinityPolicy` and `nodeTaintsPolicy` on spread constraints; preferred node affinity terms of more than one expression | The two policies are ignored: every node's domain counts toward the skew, whatever the pod's node affinity or the node's taints (upstream's default honours node affinity). A preferred node affinity term is scored when it is one `In` expression, and not otherwise. |
 | Scheduling of pods with volumes | Karavel's scheduler does not implement volume binding, volume zones or attach limits, and does not place a pod that has a PersistentVolumeClaim (or a generic ephemeral volume): the pod stays Pending and says so. Such pods are handed to a stock kube-scheduler instead: `hack/north/volume-handoff.yaml` is an admission policy (CEL, §1) that gives them the schedulerName `karavel-volume-scheduler` as they are created, and a kube-scheduler with a profile of that name binds their claims and places them (`VOLUME_SCHEDULER=1 hack/north/control-plane.sh`, `hack/north/volumes.sh`). Until 2026-11-11 such a pod was placed as if it had no volume. |
 | Node allocatable scoring strategies, `NodeResourcesBalancedAllocation` and the other score plugins' weights as configured | One scoring function; `scheduler_perf` workloads needing a configured strategy are reported unsupported. |
-| `resourceVersionMatch=Exact` and list-at-RV | Immutable versions make it possible until truncation; whether to serve it or answer `410 Gone` is open (§12). |
 | Owner-reference garbage collection in core | Tier A (`kube-controller-manager`) does it first; in-core only if the graph traversal proves to need pointer access (§6a). |
 | kube-proxy and `EndpointSlice` on the gateway | Open whether kube-proxy is in scope (§6b). |
 
@@ -183,8 +182,17 @@ stock kubelet v1.37.1 with the following known holes (`phase0/kubelet`,
   PodCertificateRequests for the node. kwok's fleet identities (`kwok-<g>`
   in `system:nodes`, managing many nodes) and the plain-HTTP harness
   identities (bearer token, `Impersonate-User`) are not restricted.
-- `spec.clusterIP` is the only field selector beyond name, namespace and
-  `spec.nodeName`.
+- Field selectors are upstream's for each kind the gateway serves
+  (a pod's `status.phase`, `spec.schedulerName` and the rest, an
+  Event's `involvedObject.*`, `reason`, `type`, ...); a field the kind
+  does not have is refused with 400, not ignored. Name, namespace,
+  `spec.nodeName` and `spec.clusterIP` come from the indexes; the
+  others decode each object they are checked against (2026-11-11;
+  until then those four were all there was).
+- A list at an exact version (`resourceVersionMatch=Exact`) is served
+  when the version is the store's own and is `410 Gone` otherwise: the
+  store keeps one state. `limit` is not honoured: a list is whole, and
+  no `continue` token is ever given.
 - Watch bookmarks are sent to a watch that asks (`allowWatchBookmarks`):
   about once a minute and once more as the watch reaches its timeout,
   at the version the store had published with every event the watch

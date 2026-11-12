@@ -448,7 +448,7 @@ pub(crate) fn error(e: ApiError) -> Response<Body> {
     r
 }
 
-fn parse_filter(q: &ListQuery) -> Result<Filter, ApiError> {
+fn parse_filter(q: &ListQuery, k: usize) -> Result<Filter, ApiError> {
     let labels = match q.label_selector.as_deref() {
         Some(s) if !s.is_empty() => Some(LabelSelector::parse(s).map_err(ApiError::bad_request)?),
         _ => None,
@@ -457,6 +457,21 @@ fn parse_filter(q: &ListQuery) -> Result<Filter, ApiError> {
         Some(s) if !s.is_empty() => Some(FieldSelector::parse(s).map_err(ApiError::bad_request)?),
         _ => None,
     };
+    // A field the kind does not have is an error, as upstream: a client
+    // that selects by it must not be handed everything instead.
+    let kind = &KINDS[k];
+    if let Some(bad) = fields.as_ref().and_then(|f| {
+        f.paths()
+            .find(|p| !crate::selector::fields_of(kind.kind).contains(p))
+    }) {
+        return Err(ApiError::bad_request(format!(
+            "\"{bad}\" is not a known field selector: only \"metadata.name\", \"metadata.namespace\"{}",
+            crate::selector::fields_of(kind.kind)
+                .iter()
+                .map(|f| format!(", \"{f}\""))
+                .collect::<String>()
+        )));
+    }
     Ok(Filter { labels, fields })
 }
 
@@ -763,7 +778,7 @@ async fn collection(
     let ns = params.get("ns").cloned();
     match method {
         Method::GET => {
-            let filter = match parse_filter(&q) {
+            let filter = match parse_filter(&q, k) {
                 Ok(f) => f,
                 Err(e) => return error(e),
             };
@@ -812,7 +827,29 @@ async fn collection(
                     accepts_proto(&headers) && k != LEASE,
                 )
             } else {
-                list(&store, &headers, k, ns.as_deref(), &filter)
+                // `Exact`: that version's state or nothing. The store
+                // keeps one state, so only its own version can be had.
+                let exact = match q.resource_version_match.as_deref() {
+                    None | Some("") | Some("NotOlderThan") => None,
+                    Some("Exact") => match q
+                        .resource_version
+                        .as_deref()
+                        .and_then(|v| v.parse::<u64>().ok())
+                    {
+                        Some(v) if v > 0 => Some(v),
+                        _ => {
+                            return error(ApiError::bad_request(
+                                "resourceVersionMatch=Exact needs a resourceVersion".into(),
+                            ))
+                        }
+                    },
+                    Some(other) => {
+                        return error(ApiError::bad_request(format!(
+                            "resourceVersionMatch {other:?}: Exact or NotOlderThan"
+                        )))
+                    }
+                };
+                list(&store, &headers, k, ns.as_deref(), &filter, exact)
             }
         }
         Method::POST => {
@@ -885,7 +922,7 @@ async fn collection(
         // startup (`spec.nodeName` field selector). Deletes every match
         // and returns them as a list, as upstream.
         Method::DELETE => {
-            let filter = match parse_filter(&q) {
+            let filter = match parse_filter(&q, k) {
                 Ok(f) => f,
                 Err(e) => return error(e),
             };
@@ -970,10 +1007,21 @@ fn list(
     k: usize,
     ns: Option<&str>,
     filter: &Filter,
+    exact: Option<u64>,
 ) -> Response<Body> {
     store.stats.lists.fetch_add(1, Relaxed);
     let (rv, items) = store.list(k, ns, filter);
-    list_response(headers, k, rv, &items)
+    match exact {
+        Some(want) if want < rv => error(ApiError::gone(format!(
+            "too old resource version: {want} ({rv})"
+        ))),
+        Some(want) if want > rv => error(ApiError {
+            code: 504,
+            reason: "Timeout",
+            message: format!("Too large resource version: {want}, current: {rv}"),
+        }),
+        _ => list_response(headers, k, rv, &items),
+    }
 }
 
 fn list_response(headers: &HeaderMap, k: usize, rv: u64, items: &[Arc<Obj>]) -> Response<Body> {
@@ -1210,7 +1258,7 @@ fn watch(
                         if ordered && ev.rv <= last_rv {
                             continue;
                         }
-                        if ns.as_deref().is_some_and(|n| ev.obj.meta.namespace != n) || !filter.matches(&ev.obj.meta) {
+                        if ns.as_deref().is_some_and(|n| ev.obj.meta.namespace != n) || !filter.matches_obj(&ev.obj) {
                             continue;
                         }
                         // Which Leases an identified watcher sees is decided
@@ -1644,6 +1692,150 @@ mod tests {
             .count();
         assert_eq!(ends, 1, "{frames:?}");
         assert_eq!(frames.iter().filter(|f| f["type"] == "ADDED").count(), 2);
+    }
+
+    fn get(store: &Arc<Store>, uri: &str) -> (u16, serde_json::Value) {
+        use tower::ServiceExt;
+        let app = router(store.clone(), None);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        rt.block_on(async {
+            let resp = app.oneshot(req).await.unwrap();
+            let code = resp.status().as_u16();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (code, serde_json::from_slice(&body).unwrap_or_default())
+        })
+    }
+
+    /// A list at exactly a version is that version's state or nothing:
+    /// the store keeps one state, so only its own version can be had,
+    /// and any other is gone (410), which a client answers by listing
+    /// again. It is not answered with the current state under another
+    /// version's name.
+    #[test]
+    fn a_list_at_an_exact_version() {
+        let store = Arc::new(Store::new());
+        let first = cm(&store, "a");
+        let last = cm(&store, "b");
+        let at = |rv: u64| {
+            format!("/api/v1/namespaces/default/configmaps?resourceVersionMatch=Exact&resourceVersion={rv}")
+        };
+        let (code, list) = get(&store, &at(last));
+        assert_eq!(code, 200);
+        assert_eq!(list["metadata"]["resourceVersion"], last.to_string());
+        assert_eq!(list["items"].as_array().unwrap().len(), 2);
+        let (code, status) = get(&store, &at(first));
+        assert_eq!(
+            (code, status["reason"].as_str()),
+            (410, Some("Expired")),
+            "{status}"
+        );
+        let (code, _) = get(&store, &at(last + 1000));
+        assert_eq!(code, 504);
+        let (code, _) = get(
+            &store,
+            "/api/v1/namespaces/default/configmaps?resourceVersionMatch=Exact",
+        );
+        assert_eq!(code, 400);
+        let (code, _) = get(
+            &store,
+            "/api/v1/namespaces/default/configmaps?resourceVersionMatch=Sometime&resourceVersion=5",
+        );
+        assert_eq!(code, 400);
+        // Not older than a version the store has reached: what it has.
+        let (code, list) = get(&store, &format!("/api/v1/namespaces/default/configmaps?resourceVersionMatch=NotOlderThan&resourceVersion={first}"));
+        assert_eq!((code, list["items"].as_array().unwrap().len()), (200, 2));
+    }
+
+    /// The field selectors upstream has for each kind, beyond the ones
+    /// the indexes serve; and a field it does not have is refused, not
+    /// ignored.
+    #[test]
+    fn field_selectors_by_kind() {
+        let store = Arc::new(Store::new());
+        let pod = |name: &str, sched: &str, phase: &str| {
+            store
+                .create(POD, "default", serde_json::json!({
+                    "metadata": {"name": name},
+                    "spec": {"schedulerName": sched, "restartPolicy": "Always", "nodeName": "n1",
+                             "containers": [{"name": "c", "image": "x"}]},
+                    "status": {"phase": phase},
+                }))
+                .unwrap();
+        };
+        pod("a", "default-scheduler", "Running");
+        pod("b", "mine", "Pending");
+        pod("c", "mine", "Running");
+        let names = |sel: &str| -> Vec<String> {
+            let (code, list) = get(
+                &store,
+                &format!("/api/v1/namespaces/default/pods?fieldSelector={sel}"),
+            );
+            assert_eq!(code, 200, "{sel}: {list}");
+            let mut v: Vec<String> = list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["metadata"]["name"].as_str().unwrap().to_string())
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(names("status.phase=Running"), ["a", "c"]);
+        assert_eq!(names("status.phase!=Running"), ["b"]);
+        assert_eq!(names("spec.schedulerName=mine,status.phase=Running"), ["c"]);
+        assert_eq!(
+            names("spec.nodeName=n1,spec.schedulerName=mine"),
+            ["b", "c"]
+        );
+        assert_eq!(names("spec.restartPolicy=Never"), Vec::<String>::new());
+        // An Event by what it is about.
+        for (n, about, reason) in [
+            ("e1", "a", "Scheduled"),
+            ("e2", "b", "FailedScheduling"),
+            ("e3", "a", "Pulled"),
+        ] {
+            store
+                .create(
+                    crate::store::EVENT,
+                    "default",
+                    serde_json::json!({
+                        "metadata": {"name": n},
+                        "involvedObject": {"kind": "Pod", "name": about, "namespace": "default"},
+                        "reason": reason, "type": "Normal",
+                    }),
+                )
+                .unwrap();
+        }
+        let (code, list) = get(&store, "/api/v1/namespaces/default/events?fieldSelector=involvedObject.name=a,reason=Scheduled");
+        assert_eq!(code, 200);
+        let got: Vec<&str> = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(got, ["e1"]);
+        // Not a field of the kind.
+        let (code, status) = get(
+            &store,
+            "/api/v1/namespaces/default/pods?fieldSelector=spec.priority=5",
+        );
+        assert_eq!(code, 400, "{status}");
+        let (code, _) = get(
+            &store,
+            "/api/v1/namespaces/default/configmaps?fieldSelector=status.phase=Running",
+        );
+        assert_eq!(code, 400);
     }
 
     #[test]
