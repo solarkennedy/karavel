@@ -36,7 +36,9 @@
 # knows volume binding and volume zones and Karavel's scheduler does
 # not: an admission policy gives such a pod the schedulerName
 # karavel-volume-scheduler as it is created, and a kube-scheduler runs
-# under that name), LEADER (which replica asks to lead,
+# under that name), GATEWAY_ADVERTISE (127.0.0.1:6443: the address in
+# the gateway's certificate and kubeconfigs, for nodes on other
+# machines; hack/north/nas-node.sh), LEADER (which replica asks to lead,
 # default 1; another puts the gateway with the north door and the nodes
 # beside a follower, its Lease calls passed to the leader).
 set -euo pipefail
@@ -129,7 +131,7 @@ start)
   fi
   # 2. The gateway, with the etcd seam on $RUN/etcd.sock and everything it
   # does not serve forwarded to the apiserver as the caller.
-  nohup "$KB" gateway --scheduler --tls true --listen 0.0.0.0:6443 --advertise 127.0.0.1:6443 \
+  nohup "$KB" gateway --scheduler --tls true --listen 0.0.0.0:6443 --advertise "${GATEWAY_ADVERTISE:-127.0.0.1:6443}" \
     --workers "$WORKERS" --client "$CLIENTS" --run-dir "$RUN/gateway" \
     --etcd-socket "$RUN/etcd.sock" ${DATA:+--data-dir "$DATA"} --stats-secs "${STATS_SECS:-30}" \
     $([ "$SDK" = 1 ] && echo "--sdk-socket $RUN/sdk.sock") $RAFT_ARGS ${GATEWAY_ARGS:-} \
@@ -160,6 +162,8 @@ start)
     --bind-address=127.0.0.1 --secure-port=6444 --advertise-address="$IP" \
     --tls-cert-file="$RUN/apiserver/server.pem" --tls-private-key-file="$RUN/apiserver/server-key.pem" \
     --client-ca-file="$RUN/apiserver/ca.pem" \
+    --kubelet-client-certificate="$RUN/apiserver/client-admin.pem" --kubelet-client-key="$RUN/apiserver/client-admin-key.pem" \
+    --kubelet-preferred-address-types=InternalIP,Hostname \
     --requestheader-client-ca-file="$RUN/front-proxy/ca.pem" --requestheader-allowed-names=front-proxy-client \
     --requestheader-username-headers=X-Remote-User --requestheader-group-headers=X-Remote-Group \
     --requestheader-extra-headers-prefix=X-Remote-Extra- \

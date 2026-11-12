@@ -332,16 +332,26 @@ fn special(msg: &DynamicMessage) -> Option<Value> {
         "k8s.io.apimachinery.pkg.api.resource.Quantity" => {
             Some(Value::String(get_str("string").unwrap_or_default()))
         }
-        "k8s.io.apimachinery.pkg.apis.meta.v1.Time" => Some(Value::String(rfc3339(
-            get_i64("seconds").unwrap_or(0),
-            get_i32("nanos").unwrap_or(0),
-            0,
-        ))),
-        "k8s.io.apimachinery.pkg.apis.meta.v1.MicroTime" => Some(Value::String(rfc3339(
-            get_i64("seconds").unwrap_or(0),
-            get_i32("nanos").unwrap_or(0),
-            6,
-        ))),
+        // A zero time is `null`, as Go renders it, not the first second
+        // of 1970: a Go client sends one for every time it has not set
+        // (an Event's `eventTime`, a Lease's `acquireTime`), and a reader
+        // of "1970-01-01" takes it for a time (`kubectl` shows 56y).
+        "k8s.io.apimachinery.pkg.apis.meta.v1.Time"
+        | "k8s.io.apimachinery.pkg.apis.meta.v1.MicroTime" => {
+            let (secs, nanos) = (
+                get_i64("seconds").unwrap_or(0),
+                get_i32("nanos").unwrap_or(0),
+            );
+            Some(if secs == 0 && nanos == 0 {
+                Value::Null
+            } else {
+                Value::String(rfc3339(
+                    secs,
+                    nanos,
+                    if name.ends_with("MicroTime") { 6 } else { 0 },
+                ))
+            })
+        }
         "k8s.io.apimachinery.pkg.util.intstr.IntOrString" => {
             if get_i64("type").unwrap_or(0) == 1 {
                 Some(Value::String(get_str("strVal").unwrap_or_default()))
@@ -668,6 +678,35 @@ mod tests {
     use karavel_k8s_proto::k8s::io::api::core::v1 as core;
     use karavel_k8s_proto::k8s::io::apimachinery::pkg::apis::meta::v1 as meta;
     use prost::Message;
+
+    /// A time a Go client left unset is `null` in JSON, and `null` reads
+    /// back as unset.
+    #[test]
+    fn a_zero_time_is_null() {
+        let ev = core::Event {
+            metadata: Some(meta::ObjectMeta {
+                name: Some("e".into()),
+                ..Default::default()
+            }),
+            event_time: Some(meta::MicroTime {
+                seconds: Some(0),
+                nanos: Some(0),
+            }),
+            first_timestamp: Some(meta::Time {
+                seconds: Some(1_700_000_000),
+                nanos: Some(0),
+            }),
+            last_timestamp: Some(meta::Time::default()),
+            ..Default::default()
+        };
+        let v = decode_object("v1", "Event", &ev.encode_to_vec()).unwrap();
+        assert!(v["eventTime"].is_null(), "{v}");
+        assert!(v["lastTimestamp"].is_null(), "{v}");
+        assert_eq!(v["firstTimestamp"], "2023-11-14T22:13:20Z");
+        let back = core::Event::decode(&encode("v1", "Event", &v).unwrap()[..]).unwrap();
+        assert!(back.event_time.is_none_or(|t| t.seconds.unwrap_or(0) == 0));
+        assert_eq!(back.first_timestamp.unwrap().seconds, Some(1_700_000_000));
+    }
 
     #[test]
     fn node_round_trip() {

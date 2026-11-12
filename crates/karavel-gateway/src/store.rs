@@ -1674,11 +1674,13 @@ impl Store {
             v["metadata"]["uid"] =
                 Value::String(format!("{}-4000-8000-{uid:012x}", self.uid_prefix));
         }
-        if v["metadata"]["creationTimestamp"]
+        // A Go client's zero time arrives as 1970 (or year 1), not as
+        // nothing: that is "not set" too.
+        let set = v["metadata"]["creationTimestamp"]
             .as_str()
-            .unwrap_or("")
-            .is_empty()
-        {
+            .and_then(crate::proto::parse_rfc3339)
+            .is_some_and(|(secs, _)| secs > 0);
+        if !set {
             v["metadata"]["creationTimestamp"] = Value::String(rfc3339_now());
         }
         Ok((Self::key(k, &ns, &name), v))
@@ -1722,7 +1724,13 @@ impl Store {
             let uid = self.uid.fetch_add(1, Relaxed);
             md.uid = Some(format!("{}-4000-8000-{uid:012x}", self.uid_prefix));
         }
-        if md.creation_timestamp.is_none() {
+        // Go marshals a zero time as a Time with no seconds, not as no
+        // Time: "not set" either way.
+        if md
+            .creation_timestamp
+            .as_ref()
+            .is_none_or(|t| t.seconds.unwrap_or(0) <= 0)
+        {
             let now = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
@@ -4485,6 +4493,73 @@ mod tests {
             "of {} unconditional replaces",
             64 * 60
         );
+    }
+
+    /// A Go client's object carries a creation time of zero, not none
+    /// (a kubelet's Node, its Lease, its Events): that is "not set", and
+    /// the object is created now, not in 1970.
+    #[test]
+    fn a_zero_creation_time_is_not_a_creation_time() {
+        let s = Store::new();
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        for (i, zero) in [
+            Some(meta::Time {
+                seconds: Some(0),
+                nanos: Some(0),
+            }),
+            Some(meta::Time::default()),
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pod = core::Pod {
+                metadata: Some(meta::ObjectMeta {
+                    name: Some(format!("p{i}")),
+                    creation_timestamp: zero,
+                    ..Default::default()
+                }),
+                spec: Some(core::PodSpec::default()),
+                ..Default::default()
+            };
+            let o = rt()
+                .block_on(s.create_proto(POD, "default", &pod.encode_to_vec()))
+                .unwrap();
+            let back = core::Pod::decode(&o.proto().unwrap()[..]).unwrap();
+            let at = back
+                .metadata
+                .unwrap()
+                .creation_timestamp
+                .unwrap()
+                .seconds
+                .unwrap_or(0);
+            assert!((at - now).abs() < 60, "p{i} created at {at}");
+        }
+        // The same through JSON, as a Lease or an Event arrives.
+        let l = s
+            .create(LEASE, "kube-node-lease", json!({"metadata": {"name": "n1", "creationTimestamp": "1970-01-01T00:00:00Z"}, "spec": {}}))
+            .unwrap();
+        let v: Value = serde_json::from_slice(&l.json()).unwrap();
+        assert!(
+            v["metadata"]["creationTimestamp"]
+                .as_str()
+                .unwrap()
+                .starts_with("20"),
+            "{v}"
+        );
+        // A real one, the north door's, is kept.
+        let c = s
+            .create(
+                CONFIGMAP,
+                "default",
+                json!({"metadata": {"name": "c", "creationTimestamp": "2024-05-06T07:08:09Z"}}),
+            )
+            .unwrap();
+        let v: Value = serde_json::from_slice(&c.json()).unwrap();
+        assert_eq!(v["metadata"]["creationTimestamp"], "2024-05-06T07:08:09Z");
     }
 
     #[test]

@@ -95,7 +95,14 @@ fixes behaviour gets a check that fails first.
 ## 5. Real nodes
 
 - [ ] 5.1 exec / attach / port-forward and logs against a real kubelet
-      through the north door, checked end to end.
+      through the north door, checked end to end. Half done
+      2026-11-11: a stock kubelet on the NAS joins the full control
+      plane (`hack/north/nas-node.sh start|check`): registration, pods,
+      graceful deletion, the apiserver reaching the kubelet's API with
+      its client certificate checked through the control plane, node
+      proxy and metrics. Its runtime there is the fake CRI, so exec,
+      logs and port-forward reach the kubelet and stop at a runtime
+      with nothing in it: the rest needs a real runtime on that box.
 - [ ] 5.2 kube-proxy and EndpointSlice: decide and do.
 - [ ] 5.3 Conformance on real kubelets (not kwok).
 
