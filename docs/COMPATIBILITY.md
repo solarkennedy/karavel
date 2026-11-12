@@ -125,11 +125,23 @@ stock kubelet v1.37.1 with the following known holes (`phase0/kubelet`,
   `node.kubernetes.io/not-ready` taints follow the node's own `Ready`
   report from a node watch (2026-11-08: `True` removes them, which is
   what lets a Node the apiserver's TaintNodesByCondition plugin tainted
-  at creation schedule anything; `False` adds them). Not done: the
-  eviction rate limit (`--node-eviction-rate`), the zone-wide
-  partial-disruption and large-cluster modes, setting the pressure
-  conditions to Unknown, and the pod GC that force-deletes pods on nodes
-  that never come back. The sweep
+  at creation schedule anything; `False` adds them). Evictions are paced
+  and can be held as upstream's are (2026-11-11): a quiet node is marked
+  and closed to new pods at once, with its pressure conditions set to
+  Unknown beside `Ready`, but the NoExecute taint that starts the clock
+  on its pods is given to one node at a time per zone at
+  `--node-eviction-rate` (0.1/s), at the secondary rate (0.01/s) in a
+  large zone where 55% or more are quiet, to none in a small such zone,
+  and to none at all, with those already given taken back, when every
+  node of every zone is quiet: then it is the control plane that cannot
+  hear, and until that day's change every pod in the cluster would have
+  been evicted five minutes later. The pods of a node whose object is
+  deleted are removed outright after 40 s, as upstream's pod garbage
+  collector does. Not done: the same pacing for the `not-ready`
+  NoExecute taint (it follows the node's own report); the garbage
+  collector's other duties (terminated pods beyond a threshold, pods
+  bound to a node that never existed) are the stock controller
+  manager's when there is one. The sweep
   walks the Lease map under its lock every 5 s; at 1M nodes that is a few
   milliseconds of stalled renewals per sweep, the timer wheel of §4 is
   the fix if it shows.

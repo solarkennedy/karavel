@@ -87,9 +87,10 @@ fixes behaviour gets a check that fails first.
 
 ## 4. Node lifecycle
 
-- [ ] 4.1 Eviction rate limit and the zone disruption modes.
-- [ ] 4.2 Pressure conditions to Unknown; pod GC for nodes that never
-      return.
+- [x] 4.1 Eviction rate limit and the zone disruption modes. Done
+      2026-11-11.
+- [x] 4.2 Pressure conditions to Unknown; pods of a deleted node
+      collected. Done 2026-11-11.
 
 ## 5. Real nodes
 
