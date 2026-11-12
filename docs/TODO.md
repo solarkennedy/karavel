@@ -102,7 +102,9 @@ fixes behaviour gets a check that fails first.
       its client certificate checked through the control plane, node
       proxy and metrics. Its runtime there is the fake CRI, so exec,
       logs and port-forward reach the kubelet and stop at a runtime
-      with nothing in it: the rest needs a real runtime on that box.
+      with nothing in it. The rest needs real containers, which are
+      not to run on the NAS (it carries other services): a cloud VM or
+      another machine, as do 5.2 and 5.3.
 - [ ] 5.2 kube-proxy and EndpointSlice: decide and do.
 - [ ] 5.3 Conformance on real kubelets (not kwok).
 
