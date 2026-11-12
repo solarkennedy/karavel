@@ -210,7 +210,7 @@ Raw output: the laptop run logs from 2026-11-08 (not committed).
 
 ## The RDMA thesis, revisited
 
-The README's second sentence, "RDMA is what makes the monolith's high
+The README's second sentence (the thesis is kept in `HISTORY.md` since the README was rewritten), "RDMA is what makes the monolith's high
 availability nearly free", did not survive Phase 0's durability decision.
 With etcd's guarantee kept (fsync on a quorum before the ack), a quorum
 commit waits ~1.2 ms on the disk whichever way the log crosses the wire,

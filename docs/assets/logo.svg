@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Karavel">
+  <title>Karavel</title>
+  <defs>
+    <clipPath id="disc"><circle cx="128" cy="128" r="120"/></clipPath>
+  </defs>
+  <circle cx="128" cy="128" r="120" fill="#123A6B"/>
+  <g clip-path="url(#disc)">
+    <!-- three lateen sails, one to a mast: the yard runs from low at
+         the bow side up to a high peak aft -->
+    <g fill="#F3E6CF">
+      <path d="M50 146 Q 70 96 106 58 L 102 146 Z"/>
+      <path d="M112 146 Q 128 86 160 34 L 156 146 Z"/>
+      <path d="M164 144 Q 176 106 200 74 L 198 144 Z"/>
+    </g>
+    <g stroke="#B8772A" stroke-width="4" stroke-linecap="round">
+      <line x1="88" y1="150" x2="88" y2="84"/>
+      <line x1="136" y1="150" x2="136" y2="62"/>
+      <line x1="180" y1="148" x2="180" y2="98"/>
+    </g>
+    <!-- hull, the stern castle aft (right) -->
+    <path d="M30 144 L 196 144 L 220 126 L 218 150 Q 208 184 170 188 L 90 188 Q 50 184 30 144 Z" fill="#E9A23B"/>
+    <path d="M44 156 L 210 156" stroke="#B8772A" stroke-width="4" stroke-linecap="round"/>
+    <!-- sea, over the hull's foot -->
+    <path d="M0 178 Q 32 168 64 178 T 128 178 T 192 178 T 256 178 V256 H0 Z" fill="#0C2B52"/>
+    <path d="M0 198 Q 32 190 64 198 T 128 198 T 192 198 T 256 198" fill="none" stroke="#2E6DB4" stroke-width="5" stroke-linecap="round"/>
+    <path d="M20 218 Q 48 211 76 218 T 132 218 T 188 218 T 244 218" fill="none" stroke="#2E6DB4" stroke-width="4" stroke-linecap="round" opacity=".7"/>
+  </g>
+  <circle cx="128" cy="128" r="120" fill="none" stroke="#E9A23B" stroke-width="6"/>
+</svg>
