@@ -69,9 +69,8 @@ fixes behaviour gets a check that fails first.
 
 ## 3. Watch and list details (south door)
 
-- [ ] 3.1 Watch bookmarks.
-- [ ] 3.2 Streaming lists (`sendInitialEvents`), or the rejection
-      client-go falls back from.
+- [x] 3.1 Watch bookmarks. Done 2026-11-11.
+- [x] 3.2 Streaming lists (`sendInitialEvents`). Done 2026-11-11.
 - [ ] 3.3 `resourceVersionMatch=Exact` / list at a version.
 - [ ] 3.4 Field selectors beyond name, namespace, `spec.nodeName`,
       `spec.clusterIP`.

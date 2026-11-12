@@ -1032,6 +1032,33 @@ fn encode_frame(proto_stream: bool, k: usize, ty: EventType, obj: &Obj) -> Bytes
     encode_event(ty, obj)
 }
 
+/// How often a watch that asked for bookmarks is sent one while it
+/// runs (upstream's cacher: about a minute); one more goes out as the
+/// watch reaches its timeout, so the client that reconnects does so from
+/// where the server was, not from its last event.
+const BOOKMARK_EVERY: Duration = Duration::from_secs(60);
+
+/// A BOOKMARK event: an object of the kind with nothing but the version
+/// the watch has been served up to. `end` marks the bookmark that closes
+/// the initial events of a streaming list (`sendInitialEvents`).
+fn bookmark_frame(proto_stream: bool, k: usize, rv: u64, end: bool) -> Bytes {
+    let kind = &KINDS[k];
+    let mut obj = serde_json::json!({
+        "kind": kind.kind, "apiVersion": kind.api_version,
+        "metadata": {"resourceVersion": rv.to_string()},
+    });
+    if end {
+        obj["metadata"]["annotations"] = serde_json::json!({"k8s.io/initial-events-end": "true"});
+    }
+    if proto_stream {
+        if let Ok(raw) = crate::proto::encode(kind.api_version, kind.kind, &obj) {
+            let env = crate::proto::envelope(kind.api_version, kind.kind, &raw);
+            return Bytes::from(crate::proto::watch_frame("BOOKMARK", &env));
+        }
+    }
+    Bytes::from(format!("{{\"type\":\"BOOKMARK\",\"object\":{obj}}}\n"))
+}
+
 fn error_frame(proto_stream: bool, code: u16, reason: &str, message: &str) -> Bytes {
     let body = status_body(code, reason, message);
     if proto_stream {
@@ -1072,12 +1099,21 @@ fn watch(
             }
         },
     };
-    if is_true(&q.send_initial_events) {
-        // Not implemented; client-go falls back to list+watch on this error.
-        return error(ApiError::bad_request(
-            "sendInitialEvents is not supported".into(),
-        ));
-    }
+    // A streaming list: the watch begins with what exists, as ADDED
+    // events, and a bookmark says where that ends. It is the watch from
+    // version 0 this door has always served (everything that exists,
+    // synthesized as ADDED), plus that bookmark; the version asked for
+    // (`NotOlderThan`) is met by the read barrier before this is called.
+    let initial = is_true(&q.send_initial_events);
+    let bookmarks = is_true(&q.allow_watch_bookmarks);
+    let from_rv = if initial { 0 } else { from_rv };
+    // The store's version before the watch is opened: everything up to
+    // it is in the replay, whatever kind of watch this turns out to be.
+    let opened_at = if k == LEASE {
+        store.lease_rv()
+    } else {
+        store.current_rv()
+    };
     let (replay, mut rx) = match store.watch_as(k, ns.as_deref(), &filter, from_rv, principal, node)
     {
         Ok(x) => x,
@@ -1099,11 +1135,76 @@ fn watch(
             last_rv = last_rv.max(ev.rv);
             store.stats.watch_events.fetch_add(1, Relaxed);
         }
+        // Everything the watch selects up to the version returned has
+        // been sent (a ring cursor is drained to the published index; a
+        // routed queue has no position, and yields none), then the
+        // bookmark for it. `false`: the client is gone, or fell behind.
+        let mut drained: Vec<Arc<Event>> = Vec::new();
+        macro_rules! bookmark {
+            ($floor:expr, $end:expr) => {{
+                drained.clear();
+                match rx.drain_to_published(&mut drained) {
+                    Err(_) => {
+                        let _ = tx
+                            .send(Ok(error_frame(
+                                proto_stream,
+                                410,
+                                "Expired",
+                                "watch fell behind; relist",
+                            )))
+                            .await;
+                        false
+                    }
+                    Ok(at) => {
+                        let mut ok = true;
+                        for ev in drained.drain(..) {
+                            if ordered && ev.rv <= last_rv {
+                                continue;
+                            }
+                            last_rv = last_rv.max(ev.rv);
+                            ok &= tx
+                                .send(Ok(encode_frame(proto_stream, k, ev.ty, &ev.obj)))
+                                .await
+                                .is_ok();
+                        }
+                        match at.or($floor) {
+                            Some(rv) => {
+                                ok && tx
+                                    .send(Ok(bookmark_frame(
+                                        proto_stream,
+                                        k,
+                                        rv.max(last_rv),
+                                        $end,
+                                    )))
+                                    .await
+                                    .is_ok()
+                            }
+                            None => ok,
+                        }
+                    }
+                }
+            }};
+        }
+        if initial && !bookmark!(Some(opened_at), true) {
+            return;
+        }
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
+        let mut every = tokio::time::interval(BOOKMARK_EVERY);
+        every.tick().await;
         loop {
             tokio::select! {
-                _ = &mut deadline => break,
+                _ = &mut deadline => {
+                    if bookmarks {
+                        let _ = bookmark!(None::<u64>, false);
+                    }
+                    break;
+                }
+                _ = every.tick(), if bookmarks => {
+                    if !bookmark!(None::<u64>, false) {
+                        break;
+                    }
+                }
                 r = rx.recv() => match r {
                     Ok(ev) => {
                         if ordered && ev.rv <= last_rv {
@@ -1117,6 +1218,7 @@ fn watch(
                         if tx.send(Ok(encode_frame(proto_stream, k, ev.ty, &ev.obj))).await.is_err() {
                             break;
                         }
+                        last_rv = last_rv.max(ev.rv);
                         store.stats.watch_events.fetch_add(1, Relaxed);
                     }
                     Err(WatchErr::Lagged) => {
@@ -1435,6 +1537,113 @@ mod tests {
         assert_eq!(post("p", "n8"), 409, "already assigned");
         assert_eq!(store.get(POD, "default", "p").unwrap().meta.node_name, "n7");
         assert_eq!(post("nobody", "n7"), 404);
+    }
+
+    /// The frames of a watch that ends by its timeout, as JSON values.
+    fn watch_frames(
+        store: &Arc<Store>,
+        query: &str,
+        user: Option<&str>,
+    ) -> (u16, Vec<serde_json::Value>) {
+        use tower::ServiceExt;
+        let app = router(store.clone(), None);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut req = axum::http::Request::builder().method("GET").uri(format!(
+            "/api/v1/namespaces/default/configmaps?watch=1&timeoutSeconds=1&{query}"
+        ));
+        if let Some(u) = user {
+            req = req.header("impersonate-user", u);
+        }
+        let req = req.body(Body::empty()).unwrap();
+        rt.block_on(async {
+            let resp = app.oneshot(req).await.unwrap();
+            let code = resp.status().as_u16();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let frames = body
+                .split(|b| *b == b'\n')
+                .filter(|l| !l.is_empty())
+                .map(|l| serde_json::from_slice(l).unwrap())
+                .collect();
+            (code, frames)
+        })
+    }
+
+    fn cm(store: &Store, name: &str) -> u64 {
+        store
+            .create(
+                crate::store::CONFIGMAP,
+                "default",
+                serde_json::json!({"metadata": {"name": name}, "data": {}}),
+            )
+            .unwrap()
+            .rv
+    }
+
+    /// `allowWatchBookmarks`: a watch that asked is told how far it has
+    /// been served even when nothing it selects has changed, so it can
+    /// resume from there and not from its last event. One that did not
+    /// ask gets none.
+    #[test]
+    fn a_watch_gets_bookmarks_when_it_asks() {
+        let store = Arc::new(Store::new());
+        let first = cm(&store, "a");
+        cm(&store, "b");
+        // Something the watch does not select moves the store on.
+        let last = store
+            .create(
+                crate::store::CONFIGMAP,
+                "kube-system",
+                serde_json::json!({"metadata": {"name": "elsewhere"}}),
+            )
+            .unwrap()
+            .rv;
+        let (code, frames) = watch_frames(
+            &store,
+            &format!("resourceVersion={first}&allowWatchBookmarks=true"),
+            None,
+        );
+        assert_eq!(code, 200);
+        let types: Vec<&str> = frames.iter().map(|f| f["type"].as_str().unwrap()).collect();
+        assert_eq!(types, ["ADDED", "BOOKMARK"], "{frames:?}");
+        let mark = &frames[1]["object"];
+        assert_eq!(mark["kind"], "ConfigMap");
+        assert_eq!(mark["metadata"]["resourceVersion"], last.to_string());
+        let (_, frames) = watch_frames(&store, &format!("resourceVersion={first}"), None);
+        assert!(frames.iter().all(|f| f["type"] != "BOOKMARK"), "{frames:?}");
+    }
+
+    /// `sendInitialEvents` (a streaming list): what exists arrives as
+    /// ADDED events, then a bookmark annotated as their end at the
+    /// version they are as of, then the watch goes on.
+    #[test]
+    fn a_watch_can_begin_with_what_exists() {
+        let store = Arc::new(Store::new());
+        cm(&store, "a");
+        let last = cm(&store, "b");
+        let q = "sendInitialEvents=true&resourceVersionMatch=NotOlderThan&allowWatchBookmarks=true";
+        let (code, frames) = watch_frames(&store, q, None);
+        assert_eq!(code, 200, "{frames:?}");
+        let types: Vec<&str> = frames.iter().map(|f| f["type"].as_str().unwrap()).collect();
+        assert_eq!(&types[..3], ["ADDED", "ADDED", "BOOKMARK"], "{frames:?}");
+        let end = &frames[2]["object"]["metadata"];
+        assert_eq!(end["annotations"]["k8s.io/initial-events-end"], "true");
+        assert_eq!(end["resourceVersion"], last.to_string());
+        // The same for a node's identity, whose watches are routed.
+        let (code, frames) = watch_frames(&store, q, Some("kwok-0"));
+        assert_eq!(code, 200);
+        let ends = frames
+            .iter()
+            .filter(|f| {
+                f["object"]["metadata"]["annotations"]["k8s.io/initial-events-end"] == "true"
+            })
+            .count();
+        assert_eq!(ends, 1, "{frames:?}");
+        assert_eq!(frames.iter().filter(|f| f["type"] == "ADDED").count(), 2);
     }
 
     #[test]
