@@ -14,6 +14,10 @@
 #                                                        leader add it: sent the state, then a voter
 #        hack/repl/cluster.sh remove <run-dir> <i>       have the leader remove replica i (itself
 #                                                        too), then stop it if it runs
+#        hack/repl/cluster.sh cut <run-dir> <i> <j>      requests from replica i to replica j go nowhere
+#                                                        (one direction; cut j i as well for the link)
+#        hack/repl/cluster.sh heal <run-dir>             undo every cut and slow disk
+#        hack/repl/cluster.sh slow-disk <run-dir> <i> <ms>   replica i's log waits ms before each sync
 #        hack/repl/cluster.sh leader <run-dir>           print the leading replica's number
 #        hack/repl/cluster.sh status <run-dir>           each replica's last status line
 #        hack/repl/cluster.sh stop <run-dir>
@@ -38,7 +42,10 @@ start_one() {
     [ -e "$RUN/raft-tls/replica-$i.pem" ] || "$KB" certs --dir "$RUN/raft-tls" --replica "$i" > /dev/null
     how="$how --raft-tls-ca $RUN/raft-tls/ca.pem --raft-tls-cert $RUN/raft-tls/replica-$i.pem --raft-tls-key $RUN/raft-tls/replica-$i-key.pem"
   fi
-  nohup "$KB" gateway --scheduler --tls false --listen "127.0.0.1:645$i" --workers 2 \
+  # Faults on request, for the checker: files in <run-dir>/faults
+  # (crates/karavel-repl/src/faults.rs; `cut`, `heal` and `slow-disk` below).
+  mkdir -p "$RUN/faults"
+  KARAVEL_FAULTS="$RUN/faults" nohup "$KB" gateway --scheduler --tls false --listen "127.0.0.1:645$i" --workers 2 \
     --run-dir "$RUN/gw-$i" --data-dir "$RUN/data-$i" --stats-secs "${STATS_SECS:-2}" \
     --raft-id "$i" --raft-listen "127.0.0.1:745$i" $how ${GATEWAY_ARGS:-} \
     >> "$RUN/logs/gw-$i.log" 2>&1 &
@@ -96,6 +103,9 @@ start-one) RUN=$(cd "$RUN" && pwd); start_one "$3";;
 kill) kill -9 "$(cat "$RUN/gw-$3.pid")" 2>/dev/null || true;;
 pause) kill -STOP "$(cat "$RUN/gw-$3.pid")" 2>/dev/null || true;;
 resume) kill -CONT "$(cat "$RUN/gw-$3.pid")" 2>/dev/null || true;;
+cut) mkdir -p "$RUN/faults"; touch "$RUN/faults/drop-$3-$4";;
+heal) rm -f "$RUN"/faults/drop-* "$RUN"/faults/slow-disk-*;;
+slow-disk) mkdir -p "$RUN/faults"; echo "$4" > "$RUN/faults/slow-disk-$3";;
 leader) leader;;
 status)
   for i in $(ids); do
@@ -111,5 +121,5 @@ stop)
   done
   echo stopped
   ;;
-*) echo "usage: $0 start|start-one|add|remove|kill|pause|resume|leader|status|stop <run-dir> [i]" >&2; exit 2;;
+*) echo "usage: $0 start|start-one|add|remove|kill|pause|resume|cut|heal|slow-disk|leader|status|stop <run-dir> [i]" >&2; exit 2;;
 esac

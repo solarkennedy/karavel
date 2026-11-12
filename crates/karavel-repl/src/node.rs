@@ -303,7 +303,7 @@ impl Node {
         machine.first_index = 1;
         let (m, reader) = Machine::new(machine);
         let (sm, applied) = StateMachine::new(m, reader.clone(), db.clone(), opts.dir.clone());
-        let log = LogStore::new(db.clone(), opts.fsync);
+        let log = LogStore::for_replica(db.clone(), opts.fsync, opts.id);
         let config = Config {
             cluster_name: "karavel".into(),
             heartbeat_interval: opts.heartbeat_ms,

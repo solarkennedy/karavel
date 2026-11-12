@@ -101,7 +101,9 @@ fixes behaviour gets a check that fails first.
 
 ## 6. Evidence
 
-- [ ] 6.1 Network partitions and disk faults in the lincheck nemesis.
+- [x] 6.1 Network partitions and a slow disk in the lincheck nemesis.
+      Done 2026-11-11 (`hack/repl/lincheck.sh <secs> every`). Left: a
+      disk that errors or fills; packet loss short of a cut.
 - [ ] 6.2 Three replicas on separate machines: kill test, lincheck,
       the 20k-pod bench.
 - [ ] 6.3 Restart time and snapshot transfer at 1M objects.

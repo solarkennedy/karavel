@@ -24,6 +24,7 @@
 //! `propose` a batch and get its results, and read from the local
 //! machine's `Reader`.
 
+pub mod faults;
 pub mod logstore;
 pub mod net;
 pub mod node;

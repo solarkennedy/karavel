@@ -31,7 +31,11 @@ saw something one copy of the store could not have shown it.
 the check must then fail; `GATEWAY_ARGS="--snapshot-log-kib 256
 --raft-keep-entries 50"` makes replicas snapshot, purge and send
 snapshots during the run. `curl http://127.0.0.1:645<i>/karavel/replica`
-is a replica's own view of the cluster.
+is a replica's own view of the cluster. `hack/repl/lincheck.sh 110
+every` adds the faults that leave every process running: partitions
+(`cluster.sh cut <run-dir> <i> <j>` drops what replica i sends to
+replica j, `heal` undoes it) and a slow disk (`slow-disk <run-dir> <i>
+<ms>`).
 
 `hack/repl/diverge-test.sh` changes one follower's state behind the
 log's back and checks that the replica notices from the leader's logged

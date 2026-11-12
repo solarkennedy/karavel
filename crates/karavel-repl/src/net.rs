@@ -218,6 +218,16 @@ impl Net {
     }
 
     async fn call(&mut self, req: &Req, ttl: Duration) -> Result<Resp, CallError> {
+        // A link cut on purpose (`faults`): the request goes nowhere and
+        // the caller finds out by waiting, as it would.
+        if crate::faults::dropped(self.me, self.target) {
+            self.conn = None;
+            tokio::time::sleep(ttl).await;
+            return Err(CallError::Lost(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no answer from node {} in {ttl:?} (fault)", self.target),
+            )));
+        }
         match tokio::time::timeout(ttl, self.call_inner(req)).await {
             Ok(r) => r,
             Err(_) => {
@@ -280,6 +290,9 @@ impl Net {
     /// and the connection, on which the answer's frames arrive
     /// ([`read_stream_frame`]), is handed over.
     pub async fn app_stream(mut self, req: Vec<u8>) -> io::Result<Conn> {
+        if crate::faults::dropped(self.me, self.target) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "link down (fault)"));
+        }
         let body = encode(&Req::AppStream(req))?;
         let s = self.connect().await?;
         write_frame(s, &body).await?;
@@ -502,8 +515,14 @@ async fn serve_conn(
     }
     s.write_all(&[1]).await?;
     s.flush().await?;
+    let from = word(2);
     loop {
         let req: Req = decode(&read_frame(&mut s).await?)?;
+        // A request that got through a link cut on purpose is not
+        // answered while it is cut (`faults`).
+        while crate::faults::dropped(from, me) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let resp = match req {
             Req::Append(r) => match raft.append_entries(r).await {
                 Ok(result) => Resp::Append(AppendEntriesResponse::from(result)),
@@ -563,6 +582,11 @@ async fn serve_conn(
                         // The caller sends nothing more: anything read
                         // here is its end of the connection closing.
                         _ = rd.read(&mut hung_up) => return Ok(()),
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                            if crate::faults::dropped(from, me) {
+                                return Ok(());
+                            }
+                        }
                     }
                 }
             }

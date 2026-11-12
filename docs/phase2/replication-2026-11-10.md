@@ -219,12 +219,34 @@ A single node does it too: a test listing under writes
 lists. The list now takes one snapshot for both (`Reader::view_at`),
 and the seam's point read takes its header revision after the value.
 
-What the checker does not show: a network partition (a pause is a
-replica that neither hears nor is heard, which is the stale-leader case,
-but an asymmetric or flapping network is not that), clock trouble
-(nothing here reads a clock for correctness: ReadIndex, not leases),
-disk faults, and anything on more than one machine. And passing runs
-are evidence, not proof.
+**Partitions and a slow disk (2026-11-11).** A pause or a kill takes a
+whole replica away; a partition leaves it running, serving its
+clients, and cut off, which is where a stale leader does its damage.
+The transport takes faults on request (`karavel-repl/src/faults.rs`,
+off unless `KARAVEL_FAULTS` names a directory, which the harness's
+gateways are started with): requests from one named replica to another
+go nowhere, in one direction or both, and a replica's log waits before
+each sync. Five more faults for the nemesis: the leader cut off from
+both followers (which elect one of themselves while the old leader goes
+on being asked), a follower cut off, the one link between the leader
+and a follower cut, the leader heard by nobody while it still hears,
+and the leader's log taking 300 ms a sync.
+
+| Run | Operations | Result |
+|---|---|---|
+| The five new faults | 21,070 | linearizable; watches complete |
+| All eleven, snapshots forced, checksums every 200 ms | 42,662 | linearizable; watches complete; no replica differed |
+| `--unsafe-local-reads` under the two partitions | about 5,000 | NOT linearizable, 180 violations (the control) |
+
+The gateways' logs show what the checker cannot: a cut-off leader
+giving up ("no longer leading (no leader with a quorum)") and another
+taking over, each time.
+
+What the checker does not show: a network that loses or delays some
+packets and not others (the cuts are whole, per direction), clock
+trouble (nothing here reads a clock for correctness: ReadIndex, not
+leases), a disk that fails or fills and not merely slows, and anything
+on more than one machine. And passing runs are evidence, not proof.
 
 ## A replica that differs
 
@@ -682,8 +704,9 @@ Not measured:
   75–90k ops/s, plus the snapshot load. A leader change needs none of
   that; a full-cluster restart does.
 - **Snapshot transfer of a large store** (always the full object set).
-- **Failure modes other than a clean kill**: a partitioned leader, a
-  slow disk on one replica, a full disk.
+- **Failure modes of real hardware**: a disk that returns errors or
+  fills (a slow one is in the checker), a network that drops some
+  packets (whole cuts are).
 
 Loose ends:
 

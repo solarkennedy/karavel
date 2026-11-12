@@ -74,6 +74,12 @@ pub struct LogStore {
 impl LogStore {
     /// `db` has the families [`CF_LOG`] and [`CF_META`].
     pub fn new(db: Arc<Db>, fsync: bool) -> LogStore {
+        Self::for_replica(db, fsync, 0)
+    }
+
+    /// `id`: this replica's, for the faults a checker may ask of its
+    /// disk (`faults::disk_delay`).
+    pub fn for_replica(db: Arc<Db>, fsync: bool, id: u64) -> LogStore {
         let stats = Arc::new(LogStats::default());
         let flusher = fsync.then(|| {
             let (tx, rx) = mpsc::channel::<IOFlushed<TypeConfig>>();
@@ -85,6 +91,10 @@ impl LogStore {
                         let mut waiting = vec![first];
                         while let Ok(more) = rx.try_recv() {
                             waiting.push(more);
+                        }
+                        let slow = crate::faults::disk_delay(id);
+                        if !slow.is_zero() {
+                            std::thread::sleep(slow);
                         }
                         let t = Instant::now();
                         let r = db.flush_wal(true);
