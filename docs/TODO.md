@@ -67,6 +67,13 @@ fixes behaviour gets a check that fails first.
       with a north door); cordoned and not-ready nodes closed by taint,
       so tolerations apply (`hack/north/constraints.sh`).
 
+- [x] 2.6 **Resources beyond CPU, memory and pods** (not on the first
+      list: found by the preemption conformance tests, which fill nodes
+      with an extended resource). Done 2026-11-11: extended resources,
+      hugepages and ephemeral-storage are counted in filtering, binding
+      and preemption; a preempted pod gets the `DisruptionTarget`
+      condition.
+
 ## 3. Watch and list details (south door)
 
 - [x] 3.1 Watch bookmarks. Done 2026-11-11.

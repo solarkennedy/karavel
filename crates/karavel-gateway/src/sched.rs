@@ -150,6 +150,8 @@ struct Pending {
     /// itself among lower (`preempt`, unless `preemptionPolicy: Never`).
     priority: i32,
     preempt: bool,
+    /// What it asks of the resources without a column.
+    extra: Extra,
     /// When this pod last had pods removed for it: they take a moment
     /// to go, and it does not ask again meanwhile.
     preempted_at: Option<Instant>,
@@ -520,6 +522,80 @@ struct Bound {
     req: Resources,
     counted: Vec<(u32, u32)>,
     priority: i32,
+    extra: Extra,
+}
+
+/// Amounts of the resources the node table has no column for: every
+/// name a node reports or a pod asks for beyond `cpu`, `memory` and
+/// `pods` (extended resources such as a vendor's GPUs, `hugepages-*`,
+/// `ephemeral-storage`), by the id the scheduler gave the name, sorted.
+type Extra = Vec<(u32, i64)>;
+
+fn extra_of(e: &Extra, res: u32) -> i64 {
+    e.iter().find(|(r, _)| *r == res).map_or(0, |(_, q)| *q)
+}
+
+fn extra_add(e: &mut Extra, res: u32, q: i64) {
+    match e.iter_mut().find(|(r, _)| *r == res) {
+        Some((_, have)) => *have += q,
+        None => {
+            e.push((res, q));
+            e.sort_unstable();
+        }
+    }
+}
+
+/// Those resources per node: what each has, and what the pods bound to
+/// it hold. Read and written under one lock, the binder's included, so
+/// a unit of a resource is handed out once however many scheduler
+/// threads propose it.
+#[derive(Default)]
+struct ExtraBook {
+    alloc: Vec<Extra>,
+    used: Vec<Extra>,
+}
+
+impl ExtraBook {
+    fn slot(&mut self, slot: u32) {
+        if slot as usize >= self.alloc.len() {
+            self.alloc.resize_with(slot as usize + 1, Vec::new);
+            self.used.resize_with(slot as usize + 1, Vec::new);
+        }
+    }
+
+    fn free(&self, slot: u32, res: u32) -> i64 {
+        let of = |v: &Vec<Extra>| v.get(slot as usize).map_or(0, |e| extra_of(e, res));
+        of(&self.alloc) - of(&self.used)
+    }
+
+    fn fits(&self, slot: u32, need: &Extra) -> bool {
+        need.iter().all(|(r, q)| self.free(slot, *r) >= *q)
+    }
+
+    fn take(&mut self, slot: u32, need: &Extra) {
+        self.slot(slot);
+        for (r, q) in need {
+            extra_add(&mut self.used[slot as usize], *r, *q);
+        }
+    }
+
+    fn give(&mut self, slot: u32, held: &Extra) {
+        self.slot(slot);
+        for (r, q) in held {
+            extra_add(&mut self.used[slot as usize], *r, -*q);
+        }
+    }
+}
+
+/// A quantity of a resource that is not CPU: a count, or bytes.
+fn extra_quantity(
+    q: &karavel_k8s_proto::k8s::io::apimachinery::pkg::api::resource::Quantity,
+) -> i64 {
+    q.string.as_deref().and_then(quantity::bytes).unwrap_or(0)
+}
+
+fn has_column(resource: &str) -> bool {
+    matches!(resource, "cpu" | "memory" | "pods")
 }
 
 /// How long a pod that had pods removed for it waits before asking for
@@ -550,6 +626,9 @@ struct Live {
     bound: FxHashMap<PodKey, Bound>,
     /// The bound pods of each node, for finding who could make room.
     on_slot: FxHashMap<u32, Vec<PodKey>>,
+    /// Names of the resources without a column, and their books.
+    resources: karavel_core::sched::Interner<String>,
+    book: Mutex<ExtraBook>,
     node_rx: Option<WatchRx>,
     pod_rx: Option<WatchRx>,
     nodes_changed: bool,
@@ -710,6 +789,8 @@ impl Live {
             pending: FxHashMap::default(),
             bound: FxHashMap::default(),
             on_slot: FxHashMap::default(),
+            resources: karavel_core::sched::Interner::new(),
+            book: Mutex::new(ExtraBook::default()),
             node_rx: None,
             pod_rx: None,
             nodes_changed: false,
@@ -728,6 +809,7 @@ impl Live {
         self.pending.clear();
         self.bound.clear();
         self.on_slot.clear();
+        *self.book.lock().unwrap() = ExtraBook::default();
         let (nodes, node_rx) = self
             .store
             .watch(NODE, None, &Filter::default(), 0)
@@ -753,6 +835,11 @@ impl Live {
         match ty {
             EventType::Deleted => {
                 if let Some(slot) = self.nodes.slot_of(&obj.meta.name) {
+                    let mut book = self.book.lock().unwrap();
+                    book.slot(slot);
+                    book.alloc[slot as usize].clear();
+                    book.used[slot as usize].clear();
+                    drop(book);
                     self.nodes.remove(slot);
                     self.slot_gen[slot as usize] += 1;
                 }
@@ -763,6 +850,24 @@ impl Live {
                     return;
                 };
                 let slot = self.nodes.add(node_spec(&n, obj.meta.ready));
+                // What it has of the resources without a column.
+                let status = n.status.clone().unwrap_or_default();
+                let alloc = if status.allocatable.is_empty() {
+                    &status.capacity
+                } else {
+                    &status.allocatable
+                };
+                let mut extra = Extra::new();
+                for (name, q) in alloc.iter().filter(|(n, _)| !has_column(n)) {
+                    let amount = extra_quantity(q);
+                    if amount > 0 {
+                        extra_add(&mut extra, self.resources.intern(name.clone()), amount);
+                    }
+                }
+                let mut book = self.book.lock().unwrap();
+                book.slot(slot);
+                book.alloc[slot as usize] = extra;
+                drop(book);
                 if slot as usize >= self.slot_gen.len() {
                     self.slot_gen.resize(slot as usize + 1, 0);
                 }
@@ -784,6 +889,7 @@ impl Live {
             if let Some(b) = self.bound.remove(&key) {
                 if self.slot_gen.get(b.slot as usize) == Some(&b.gen) {
                     self.nodes.release(b.slot, &b.req);
+                    self.book.lock().unwrap().give(b.slot, &b.extra);
                 }
                 for (g, d) in b.counted {
                     self.spread.on_unbind(g, d);
@@ -822,6 +928,8 @@ impl Live {
                     if !self.nodes.reserve(slot, &req) {
                         self.nodes.force_reserve(slot, &req);
                     }
+                    let extra = self.extra(&spec);
+                    self.book.lock().unwrap().take(slot, &extra);
                     // It counts toward every group that selects it, and
                     // toward the terms it carries, which are registered
                     // here if this is the first pod seen with them.
@@ -847,6 +955,7 @@ impl Live {
                             req,
                             counted,
                             priority: spec.priority.unwrap_or(0),
+                            extra,
                         },
                     );
                 }
@@ -930,6 +1039,7 @@ impl Live {
             .map(|p| (p.attempts, p.preempted_at))
             .unwrap_or((0, None));
         let between = Arc::new(Between::of(&key.0, &obj.meta.labels, &spec));
+        let extra = self.extra(&spec);
         self.pending.insert(
             key,
             Pending {
@@ -945,6 +1055,7 @@ impl Live {
                 next_try: Instant::now(),
                 priority: spec.priority.unwrap_or(0),
                 preempt: spec.preemption_policy.as_deref() != Some("Never"),
+                extra,
                 preempted_at,
             },
         );
@@ -1025,6 +1136,48 @@ impl Live {
             carrier,
         });
         Some(carrier)
+    }
+
+    /// What a pod asks of the resources without a column, as upstream
+    /// sums requests: over its containers, and no less than any one init
+    /// container asks. A limit stands for the request where only the
+    /// limit is given (extended resources are written that way).
+    fn extra(&mut self, spec: &core::PodSpec) -> Extra {
+        let mut of = |c: &core::Container| -> Extra {
+            let mut e = Extra::new();
+            let Some(r) = &c.resources else { return e };
+            for (name, q) in r
+                .requests
+                .iter()
+                .chain(
+                    r.limits
+                        .iter()
+                        .filter(|(n, _)| !r.requests.contains_key(*n)),
+                )
+                .filter(|(n, _)| !has_column(n) && *n != "cpu" && *n != "memory")
+            {
+                let amount = extra_quantity(q);
+                if amount > 0 {
+                    extra_add(&mut e, self.resources.intern(name.clone()), amount);
+                }
+            }
+            e
+        };
+        let mut sum = Extra::new();
+        for c in &spec.containers {
+            for (r, q) in of(c) {
+                extra_add(&mut sum, r, q);
+            }
+        }
+        for c in &spec.init_containers {
+            for (r, q) in of(c) {
+                let have = extra_of(&sum, r);
+                if q > have {
+                    extra_add(&mut sum, r, q - have);
+                }
+            }
+        }
+        sum
     }
 
     /// A pod's host ports as groups: those it is counted into when it is
@@ -1295,6 +1448,22 @@ impl Live {
                 eligible_for.insert(terms.clone(), Arc::new(eligible(&self.nodes, terms)));
             }
         }
+        // And the nodes that have, free, what a pod asks of the
+        // resources without a column: as the books stand now. The
+        // binder checks again, under its lock, before each write.
+        let mut room_for: FxHashMap<Extra, Arc<roaring::RoaringBitmap>> = FxHashMap::default();
+        {
+            let book = self.book.lock().unwrap();
+            let live = self.nodes.live_slots();
+            for k in &keys {
+                let extra = &self.pending[k].extra;
+                if !extra.is_empty() && !room_for.contains_key(extra) {
+                    let fits: roaring::RoaringBitmap =
+                        live.iter().filter(|slot| book.fits(*slot, extra)).collect();
+                    room_for.insert(extra.clone(), Arc::new(fits));
+                }
+            }
+        }
         let reqs: Vec<PodRequest> = keys
             .iter()
             .enumerate()
@@ -1322,7 +1491,10 @@ impl Live {
                     id: i as u32,
                     req: p.req,
                     required,
-                    eligible: eligible_for.get(&p.node_terms).cloned(),
+                    eligible: match (eligible_for.get(&p.node_terms), room_for.get(&p.extra)) {
+                        (Some(a), Some(b)) => Some(Arc::new(&**a & &**b)),
+                        (a, b) => a.or(b).cloned(),
+                    },
                     preferred: p
                         .preferred
                         .iter()
@@ -1355,6 +1527,8 @@ impl Live {
             spread: &self.spread,
             keys: &keys,
             rvs: keys.iter().map(|k| self.pending[k].rv).collect(),
+            extras: keys.iter().map(|k| self.pending[k].extra.clone()).collect(),
+            book: &self.book,
             lock: Mutex::new(()),
             outcome: Mutex::new(vec![None; keys.len()]),
             stats: &self.stats,
@@ -1408,6 +1582,8 @@ impl Live {
                             req: p.req,
                             counted,
                             priority: p.priority,
+                            // The binder took these from the book.
+                            extra: p.extra,
                         },
                     );
                 }
@@ -1519,11 +1695,16 @@ impl Live {
     fn preempt(&mut self, k: &PodKey, r: &PodRequest, taken: &mut Vec<PodKey>) {
         let Some(p) = self.pending.get(k) else { return };
         let (rank, need, uid) = (p.priority, p.req, p.uid.clone());
+        let need_extra = p.extra.clone();
+        let book = self.book.lock().unwrap();
         let tolerations = self.pods.toleration_sets.get(p.toleration_set).clone();
-        // The nodes its selector and affinity leave.
-        let mut nodes = match &r.eligible {
-            Some(e) => (**e).clone(),
-            None => self.nodes.live_slots(),
+        // The nodes its selector and affinity leave (not `r.eligible`,
+        // which also leaves out the nodes without room for what it asks
+        // of the resources without a column: room is what this makes).
+        let mut nodes = if p.node_terms.is_empty() {
+            self.nodes.live_slots()
+        } else {
+            eligible(&self.nodes, &p.node_terms)
         };
         for term in &r.required {
             let mut any = roaring::RoaringBitmap::new();
@@ -1549,12 +1730,12 @@ impl Live {
             {
                 continue;
             }
-            let mut lower: Vec<(i32, &PodKey, Resources)> = there
+            let mut lower: Vec<(i32, &PodKey, Resources, &Extra)> = there
                 .iter()
                 .filter(|v| !taken.contains(v))
                 .filter_map(|v| {
                     let b = self.bound.get(v)?;
-                    (b.priority < rank).then_some((b.priority, v, b.req))
+                    (b.priority < rank).then_some((b.priority, v, b.req, &b.extra))
                 })
                 .collect();
             if lower.is_empty() {
@@ -1562,21 +1743,37 @@ impl Live {
             }
             looked += 1;
             // Lowest rank first; among equals the largest, so fewer go.
-            lower.sort_by_key(|(prio, key, req)| {
+            lower.sort_by_key(|(prio, key, req, _)| {
                 (*prio, std::cmp::Reverse(req.cpu_milli), (*key).clone())
             });
             let mut free = self.nodes.free(slot);
+            // What is still short of the resources without a column.
+            let mut short: Extra = need_extra
+                .iter()
+                .map(|(r, q)| (*r, q - book.free(slot, *r)))
+                .filter(|(_, q)| *q > 0)
+                .collect();
             let mut victims = Vec::new();
             let mut highest = i32::MIN;
-            for (prio, key, req) in lower {
-                if need.fits(&free) {
+            for (prio, key, req, extra) in lower {
+                let room = need.fits(&free);
+                if room && short.is_empty() {
                     break;
                 }
+                // With room enough, only a pod holding what is short
+                // is worth removing.
+                if room && short.iter().all(|(r, _)| extra_of(extra, *r) == 0) {
+                    continue;
+                }
                 free = free.add(&req);
+                for (r, q) in short.iter_mut() {
+                    *q -= extra_of(extra, *r);
+                }
+                short.retain(|(_, q)| *q > 0);
                 highest = highest.max(prio);
                 victims.push(key.clone());
             }
-            if need.fits(&free) && !victims.is_empty() {
+            if need.fits(&free) && short.is_empty() && !victims.is_empty() {
                 let score = (highest, victims.len());
                 if best.as_ref().is_none_or(|(s, _, _)| score < *s) {
                     best = Some((score, slot, victims));
@@ -1586,6 +1783,7 @@ impl Live {
                 break;
             }
         }
+        drop(book);
         let Some((_, slot, victims)) = best else {
             return;
         };
@@ -1604,6 +1802,36 @@ impl Live {
                     .and_then(|o| o["metadata"]["uid"].as_str().map(str::to_string))
                     .unwrap_or_default();
                 self.event(v, &vuid, "Normal", "Preempted", &message);
+            }
+            // Told the way upstream tells it, before it is deleted: the
+            // DisruptionTarget condition, added to those it has.
+            if let Some(o) = self.store.get(POD, &v.0, &v.1) {
+                if let Ok(pod) = serde_json::from_slice::<serde_json::Value>(&o.json()) {
+                    let mut conditions = pod["status"]["conditions"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    conditions.retain(|c| c["type"] != "DisruptionTarget");
+                    let now = SystemTime::now()
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    conditions.push(json!({
+                        "type": "DisruptionTarget", "status": "True",
+                        "reason": "PreemptionByScheduler",
+                        "message": "default-scheduler: preempting to accommodate a higher priority pod",
+                        "lastTransitionTime": crate::proto::rfc3339(now.as_secs() as i64, 0, 0),
+                    }));
+                    let body = json!({"status": {"conditions": conditions}}).to_string();
+                    let store = self.store.clone();
+                    let _ = self.rt.block_on(store.patch(
+                        POD,
+                        &v.0,
+                        &v.1,
+                        "application/merge-patch+json",
+                        body.as_bytes(),
+                        true,
+                    ));
+                }
             }
             let store = self.store.clone();
             let _ = self.rt.block_on(store.delete(POD, &v.0, &v.1, None));
@@ -1633,6 +1861,9 @@ struct StoreBinder<'a> {
     spread: &'a SpreadIndex,
     keys: &'a [PodKey],
     rvs: Vec<u64>,
+    /// Per pod: what it asks of the resources without a column.
+    extras: Vec<Extra>,
+    book: &'a Mutex<ExtraBook>,
     lock: Mutex<()>,
     /// Per pod: bound to slot, or conflicted.
     outcome: Mutex<Vec<Option<Result<u32, ()>>>>,
@@ -1677,12 +1908,17 @@ impl Binder for StoreBinder<'_> {
         let mut reserved: Vec<bool> = Vec::with_capacity(batch.len());
         {
             let _g = self.lock.lock().unwrap();
+            let mut book = self.book.lock().unwrap();
             for b in batch {
-                let ok = self.between_ok(b) && self.nodes.reserve(b.node, &b.req);
+                let extra = &self.extras[b.pod as usize];
+                let ok = self.between_ok(b)
+                    && book.fits(b.node, extra)
+                    && self.nodes.reserve(b.node, &b.req);
                 if ok {
                     // Counted now, so the next binding sees it; given
                     // back below if the write does not go through.
                     self.count(b, true);
+                    book.take(b.node, extra);
                 }
                 reserved.push(ok);
             }
@@ -1725,6 +1961,10 @@ impl Binder for StoreBinder<'_> {
                     self.nodes.release(b.node, &b.req);
                     let _g = self.lock.lock().unwrap();
                     self.count(b, false);
+                    self.book
+                        .lock()
+                        .unwrap()
+                        .give(b.node, &self.extras[b.pod as usize]);
                     outcome[b.pod as usize] = Some(Err(()));
                     out.push(Verdict::Dropped);
                 }
@@ -2748,6 +2988,125 @@ mod tests {
         );
         stop.store(true, Relaxed);
         kubelet.join().unwrap();
+        sched.stop();
+    }
+
+    // ---- Resources beyond CPU, memory and pods -----------------------------
+
+    fn gnode(name: &str, gpus: Option<&str>) -> Value {
+        let mut v = znode(name, "z", "64");
+        if let Some(g) = gpus {
+            v["status"]["allocatable"]["example.com/gpu"] = json!(g);
+            v["status"]["allocatable"]["ephemeral-storage"] = json!("100Gi");
+        }
+        v
+    }
+
+    fn gpod(name: &str, gpus: &str, priority: i32) -> Value {
+        let mut v = ppod(name, "100m", priority);
+        v["spec"]["containers"][0]["resources"]["limits"] = json!({"example.com/gpu": gpus});
+        v["spec"]["containers"][0]["resources"]["requests"]["example.com/gpu"] = json!(gpus);
+        v
+    }
+
+    /// A node has as much of an extended resource (a GPU, say) as it
+    /// reports, and that much is handed out and no more, like CPU: a pod
+    /// asking for one goes where one is free, waits when none is, and is
+    /// placed when one is given back. Storage a pod asks for is counted
+    /// the same way.
+    #[test]
+    fn extended_resources_are_counted() {
+        let store = Arc::new(Store::new());
+        store.create(NODE, "", gnode("gpu", Some("2"))).unwrap();
+        store.create(NODE, "", gnode("plain", None)).unwrap();
+        // One held already, by a pod placed by hand.
+        let mut pre = gpod("pre", "1", 0);
+        pre["spec"]["nodeName"] = json!("gpu");
+        store.create(POD, "default", pre).unwrap();
+        let o = LiveOpts {
+            retry_after: Duration::from_millis(50),
+            ..Default::default()
+        };
+        let sched = LiveScheduler::spawn(store.clone(), o);
+        store.create(POD, "default", gpod("g1", "1", 0)).unwrap();
+        wait(&store, || node_of(&store, "g1") == "gpu");
+        // None left: the big empty node beside it has no GPU at all.
+        store.create(POD, "default", gpod("g2", "1", 0)).unwrap();
+        store
+            .create(POD, "default", gpod("greedy", "3", 0))
+            .unwrap();
+        wait(&store, || {
+            unschedulable(&store, "g2") && unschedulable(&store, "greedy")
+        });
+        // A pod that asks for none is not held up, on either node.
+        store
+            .create(POD, "default", ppod("no-gpu", "100m", 0))
+            .unwrap();
+        wait(&store, || !node_of(&store, "no-gpu").is_empty());
+        // More scratch space than the node has: nowhere.
+        let mut big = ppod("big-disk", "100m", 0);
+        big["spec"]["containers"][0]["resources"]["requests"]["ephemeral-storage"] = json!("500Gi");
+        big["spec"]["nodeSelector"] = json!({"host": "gpu"});
+        store.create(POD, "default", big).unwrap();
+        let mut small = ppod("small-disk", "100m", 0);
+        small["spec"]["containers"][0]["resources"]["requests"]["ephemeral-storage"] =
+            json!("60Gi");
+        small["spec"]["nodeSelector"] = json!({"host": "gpu"});
+        store.create(POD, "default", small).unwrap();
+        wait(&store, || {
+            unschedulable(&store, "big-disk") && node_of(&store, "small-disk") == "gpu"
+        });
+        // One given back: the pod that was waiting for one gets it.
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(store.delete(POD, "default", "pre", Some(0)))
+            .unwrap();
+        wait(&store, || node_of(&store, "g2") == "gpu");
+        assert_eq!(node_of(&store, "greedy"), "");
+        sched.stop();
+    }
+
+    /// Preemption counts them too, and the pod removed is told so the
+    /// way upstream tells it: the `DisruptionTarget` condition, reason
+    /// `PreemptionByScheduler`, before it is deleted.
+    #[test]
+    fn preemption_for_an_extended_resource_marks_its_victim() {
+        let store = Arc::new(Store::new());
+        store.create(NODE, "", gnode("gpu", Some("1"))).unwrap();
+        let o = LiveOpts {
+            retry_after: Duration::from_millis(50),
+            ..Default::default()
+        };
+        let sched = LiveScheduler::spawn(store.clone(), o);
+        // The holder keeps a finalizer, so it stays to be looked at.
+        let mut low = gpod("low", "1", 0);
+        low["metadata"]["finalizers"] = json!(["example.com/hold"]);
+        store.create(POD, "default", low).unwrap();
+        wait(&store, || node_of(&store, "low") == "gpu");
+        store
+            .create(POD, "default", gpod("high", "1", 1000))
+            .unwrap();
+        let victim = || -> Value {
+            serde_json::from_slice(&store.get(POD, "default", "low").unwrap().json()).unwrap()
+        };
+        wait(&store, || {
+            !victim()["metadata"]["deletionTimestamp"].is_null()
+        });
+        let v = victim();
+        let c = v["status"]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["type"] == "DisruptionTarget")
+            .unwrap_or_else(|| panic!("no DisruptionTarget condition: {}", v["status"]));
+        assert_eq!(c["status"], "True");
+        assert_eq!(c["reason"], "PreemptionByScheduler");
+        // What it had (PodScheduled) is still there.
+        assert!(v["status"]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["type"] == "PodScheduled" && c["status"] == "True"));
         sched.stop();
     }
 }

@@ -159,6 +159,17 @@ Preemption stays out, as COMPATIBILITY §1 says: pods with priority
 classes schedule normally and nothing is evicted; the four
 `SchedulerPreemption` tests fail here by design.
 
+**2026-11-11: preemption is in, and those four pass.** The scheduler
+now places pods by priority, preempts, counts resources beyond CPU,
+memory and pods (the tests fill their nodes with an extended resource,
+which the scheduler had not been looking at: every node always had
+room), and marks a preempted pod with the `DisruptionTarget` condition.
+`hack/north/e2e.sh karavel 'Conformance && sig-scheduling'`: 11 of 11
+(7 of 11 the same morning, before extended resources were counted; the
+four that failed were the four `SchedulerPreemption` tests). The whole
+203-test run has not been repeated since; on the numbers above it
+would leave the stock baseline's 58, which need real kubelets.
+
 ## Latency
 
 A write-to-watch probe (`etcdctl watch` timestamped per event against

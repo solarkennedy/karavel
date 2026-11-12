@@ -149,7 +149,8 @@ a node needs only the gateway: what it does not serve itself
 own identity, and its own paths have a node authorizer. The Kubernetes
 conformance suite (the 203 tests of the SIGs fake nodes can answer) passes
 every test here that it passes on a stock control plane with the same kwok
-nodes; the four preemption tests are the difference, by design
+nodes; the four preemption tests were the difference until 2026-11-11,
+when the scheduler learned priority and preemption and they passed
 ([`docs/phase1/`](docs/phase1/), `hack/north/e2e.sh`). No Go was written:
 the apiserver is the north door, the seam is the one k3s uses.
 

@@ -93,7 +93,13 @@ stock kubelet v1.37.1 with the following known holes (`phase0/kubelet`,
   another zone by relabelling, and the pods of a node that was deleted
   go on being counted as they were until those pods go. `hostPort`: a
   node gives a port, protocol and address once (upstream's NodePorts),
-  counted the same way. A pod naming another `schedulerName` is left
+  counted the same way. Resources beyond CPU, memory and pod count
+  (extended resources such as GPUs, `hugepages-*`,
+  `ephemeral-storage`) are counted per node from what the node reports
+  and what its pods ask, checked again under the binder's lock, and
+  freed by preemption like the rest (2026-11-11; until then they were
+  not looked at, and a node's two GPUs could be promised to any number
+  of pods). A pod naming another `schedulerName` is left
   alone. A binding writes `spec.nodeName` and the
   `PodScheduled=True` condition (what the Binding subresource sets
   upstream); a pod no node fits gets `PodScheduled=False`, reason
