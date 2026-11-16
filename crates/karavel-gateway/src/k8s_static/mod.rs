@@ -14,11 +14,12 @@
 //! are the apiserver's own for the same object, which the fixtures check
 //! against Go itself (`fixtures/`, `hack/protogen/gen.sh`).
 //!
-//! What stays different: a `Quantity` is kept as written, where Go
-//! rewrites it in canonical form (`0.1` is `100m` there); a
+//! A `Quantity` is written in Go's canonical form (`0.1` is `100m`,
+//! `quantity.rs`). What stays different: a
 //! `RawExtension` is re-serialized compactly; a `Time` of exactly the
 //! epoch reads as unset (`null`), as a zero `Time` does.
 
+pub mod quantity;
 mod render;
 #[rustfmt::skip]
 mod tables;
@@ -685,13 +686,20 @@ fn encode_special(m: &Msg, v: Option<&Value>, out: &mut Vec<u8>) -> Result<(), S
             put_varint(out, nanos as i64 as u64);
         }
         Special::Quantity => {
+            let n;
             let s = match v {
-                None => "0".to_string(),
-                Some(Value::String(s)) => s.clone(),
-                Some(Value::Number(n)) => n.to_string(),
+                None => "0",
+                Some(Value::String(s)) => s.as_str(),
+                Some(Value::Number(x)) => {
+                    n = x.to_string();
+                    n.as_str()
+                }
                 Some(_) => return Err("Quantity: expected string".into()),
             };
-            encode_scalar(Ty::Str, 1, Some(&Value::String(s)), out, "quantity")?;
+            let s = quantity::canonical(s)?;
+            put_key(out, 1, 2);
+            put_varint(out, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
         }
         Special::IntOrString => {
             let (ty, iv, sv) = match v {

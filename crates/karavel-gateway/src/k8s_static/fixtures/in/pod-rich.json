@@ -102,12 +102,12 @@
     "terminationMessagePolicy": "File",
     "resources": {
      "requests": {
-      "cpu": "100m",
+      "cpu": "0.1",
       "memory": "64Mi"
      },
      "limits": {
       "cpu": "200m",
-      "memory": "128Mi"
+      "memory": "0.125Gi"
      }
     },
     "ports": [

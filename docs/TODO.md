@@ -89,9 +89,11 @@ fixes behaviour gets a check that fails first.
       marshals and the JSON the one Go renders, checked on 16 fixtures
       and by diffing a running pod and node from the gateway against the
       same objects from the stock apiserver (identical; 13 and 10 lines
-      apart before). Left: `Quantity` is not canonicalized (`0.1` stays
-      `0.1`, the apiserver shows `100m`); a patch still goes through a
-      `serde_json::Value`, which is now most of its cost.
+      apart before). A `Quantity` is written in Go's canonical form
+      (`0.1` is `100m`) since 2026-11-15 (`k8s_static/quantity.rs`, 2,800
+      cases from Go). Left: a patch still goes through a
+      `serde_json::Value`, which is now most of its cost; a non-canonical
+      quantity in a protobuf body is kept as written.
 
 ## 4. Node lifecycle
 

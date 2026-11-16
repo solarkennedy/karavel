@@ -79,8 +79,15 @@ stock kubelet v1.37.1 with the following known holes (`phase0/kubelet`,
   Until then a dynamic conversion kept numeric zeros and `false` and
   dropped every empty string, so a reader saw `hostNetwork: false`,
   `generation: 0` and no `lastProbeTime: null` (13 lines of a running
-  pod apart from the apiserver's). Two departures remain: a `Quantity` is
-  kept as written where Go canonicalizes it (`0.1` is `100m` there), and
+  pod apart from the apiserver's). A `Quantity` written as JSON is stored
+  in the form Go prints it (`0.1` is `100m`, `1000` is `1k`, `0.5Gi` is
+  `512Mi`) and one Go refuses is refused, since 2026-11-15; the rules,
+  oddities included (`+1` and `01` are kept, `1000E` becomes `1`), are
+  checked against Go on 2,800 quantities
+  (`k8s_static/fixtures/quantities.json`). Departures that remain: a
+  quantity that arrives as protobuf is kept as its client wrote it (a Go
+  client writes the canonical form); a quantity given as a JSON number in
+  exponent notation loses the notation (`1e3` is `1k`, `"1e3"` stays); and
   a time of exactly the Unix epoch reads as unset, as a zero time does.
   A time a Go client left unset (it sends a zero, not nothing: an
   Event's `eventTime`, the `creationTimestamp` of everything a kubelet

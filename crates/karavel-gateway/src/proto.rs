@@ -569,6 +569,7 @@ fn special_from_json(
                 Value::Number(n) => n.to_string(),
                 _ => return Err("Quantity: expected string".into()),
             };
+            let s = crate::k8s_static::quantity::canonical(&s)?.into_owned();
             set_str(&mut msg, "string", s);
             Ok(Some(msg))
         }

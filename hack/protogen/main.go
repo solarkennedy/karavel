@@ -11,6 +11,9 @@
 //	go run . tables   > ../../crates/karavel-gateway/src/k8s_static/tables.rs
 //	go run . fixtures ../../crates/karavel-gateway/src/k8s_static/fixtures
 //
+// fixtures also writes quantities.json: what Go's resource.Quantity makes
+// of some 2,800 strings, for crates/karavel-gateway/src/k8s_static/quantity.rs.
+//
 // hack/protogen/gen.sh runs both.
 package main
 
@@ -340,6 +343,107 @@ func fixtures(dir string) {
 	}
 }
 
+// quantityCases are the quantities written to fixtures/quantities.json
+// with what Go makes of each: the forms a manifest carries, the edges of
+// the parser's two paths (an int64 and a big decimal), and what it refuses.
+var quantityCases = []string{
+	"0", "1", "100m", "0.1", "0.5", "1.5", "1000", "1000m", "1500m", "1024", "32", "256Gi",
+	"64Mi", "0.5Gi", "1.5Gi", "1024Ki", "1024Mi", "1000Ki", "8Ki", "0.5Ki", "1Ei", "8Ei", "9Ei",
+	"1023Ki", "0.001Ki", "1e3", "1E3", "1e-3", "1e0", "12e6", "1.5e3", "5e-10", "1E", "1000E",
+	"1000000E", "1k", "1M", "1G", "1T", "1P", "10k", "100k", "1000k", "0.1k", "1n", "1u",
+	"0.1n", "0.0000000001", "0.9n", "1.0000000001", "+1", "+0.5", "-1", "-0.5", "-0", "+0",
+	"-1.5Gi", "-1024Ki", "-0.1n", "00", "01", "007", "0k", "0Ki", "0.0", "0.000", "1.", "1.k",
+	"1.Ki", ".5", ".", ".Ki", "-", "+", " 1 ", "1 ", "100", "1000000", "1234567",
+	"123456789012345678", "1234567890123456789", "12345678901234567890",
+	"123456789012345678901234567890", "9223372036854775807", "9223372036854775808",
+	"0.123456789012345678", "0.1234567891", "1.000000000000000000001", "100000000000000000000m",
+	"999999999999999999999Ki", "8191Pi", "8192Pi", "7Ei", "0.5Ei", "1.5Ei", "0.3Mi", "2.5Mi",
+	"1100m", "250m", "0.25", "2.50", "3.000", "1.0", "10.0", "100.5", "1e", "e3", "1ki", "1K",
+	"1Kib", "1mi", "1 Gi", "abc", "", "1e+3", "1e-0", "1e03", "1e1", "1e2", "1e18", "1e19",
+	"1e-9", "1e-10", "1.5e-9", "10e-10", "1m", "10m", "1000u", "1000000n", "1500u", "0.5m",
+	"0.0005", "1E3i", "1ee3", "1e3e", "--1", "1..2", "1.2.3", "0x10", "1_000", "１", "NaN", "inf",
+}
+
+// quantities writes what Go's Quantity makes of each case, hand-picked
+// and generated: [input, output], or [input, null] where Go refuses it.
+// The output is the string a decoded Quantity marshals, to protobuf and
+// to JSON alike.
+func quantities(path string) {
+	cases := append([]string{}, quantityCases...)
+	// A fixed generator, so the file only changes when Go's answer does.
+	seed := uint64(0x9e3779b97f4a7c15)
+	rnd := func(n int) int {
+		seed ^= seed << 13
+		seed ^= seed >> 7
+		seed ^= seed << 17
+		return int(seed % uint64(n))
+	}
+	suffixes := []string{"", "", "", "m", "m", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei", "n", "u", "k", "M", "G", "T", "P", "E"}
+	digits := func(max int) string {
+		n := rnd(max)
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = byte('0' + rnd(10))
+			if rnd(3) == 0 {
+				b[i] = '0'
+			}
+		}
+		return string(b)
+	}
+	for i := 0; i < 3000; i++ {
+		s := []string{"", "", "", "", "-", "+"}[rnd(6)]
+		max := []int{4, 4, 8, 22}[rnd(4)]
+		s += digits(max)
+		if rnd(2) == 0 {
+			s += "." + digits([]int{3, 4, 12, 24}[rnd(4)])
+		}
+		if rnd(8) == 0 {
+			s += []string{"e", "E"}[rnd(2)] + []string{"", "", "-", "+"}[rnd(4)] + strconv.Itoa(rnd(24))
+		} else {
+			s += suffixes[rnd(len(suffixes))]
+		}
+		cases = append(cases, s)
+	}
+	seen := map[string]bool{}
+	var buf bytes.Buffer
+	buf.WriteString("[\n")
+	first := true
+	for _, c := range cases {
+		if seen[c] {
+			continue
+		}
+		seen[c] = true
+		in, _ := json.Marshal(c)
+		var q resource.Quantity
+		out := []byte("null")
+		if err := json.Unmarshal(in, &q); err == nil {
+			pb, err := q.Marshal()
+			if err != nil {
+				die("%q: %v", c, err)
+			}
+			var back resource.Quantity
+			if err := back.Unmarshal(pb); err != nil {
+				die("%q: %v", c, err)
+			}
+			js, _ := json.Marshal(q)
+			js2, _ := json.Marshal(back)
+			out, _ = json.Marshal(q.String())
+			if !bytes.Equal(js, out) || !bytes.Equal(js2, out) {
+				die("%q: JSON %s, protobuf %s, back %s", c, js, out, js2)
+			}
+		}
+		if !first {
+			buf.WriteString(",\n")
+		}
+		first = false
+		fmt.Fprintf(&buf, "[%s, %s]", in, out)
+	}
+	buf.WriteString("\n]\n")
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		die("%v", err)
+	}
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		die("usage: protogen tables | fixtures <dir>")
@@ -352,6 +456,7 @@ func main() {
 			die("usage: protogen fixtures <dir>")
 		}
 		fixtures(os.Args[2])
+		quantities(filepath.Join(os.Args[2], "quantities.json"))
 	default:
 		die("unknown command %q", os.Args[1])
 	}
