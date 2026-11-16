@@ -2291,39 +2291,98 @@ impl Store {
         .await
     }
 
+    /// The object a patch makes of `original`. What a client cannot
+    /// change is kept: uid and creation time, and the status unless this
+    /// is the status subresource, which changes nothing else.
+    ///
+    /// The object is patched in place rather than on a copy. That needs
+    /// the patch to say nothing about one part of the object by way of
+    /// another, which holds for a merge patch and for a strategic one
+    /// without a directive at its root; a JSON patch (`copy`, `move`,
+    /// `test` across the object) and a root directive take the copy.
     fn apply_patch(
         kind: &KindInfo,
-        original: Value,
+        mut original: Value,
         content_type: &str,
         patch: &Value,
         status_only: bool,
     ) -> Result<Value, ApiError> {
-        let mut current = original.clone();
-        let saved_status = current["status"].clone();
-        let saved_meta = (
-            current["metadata"]["uid"].clone(),
-            current["metadata"]["creationTimestamp"].clone(),
-        );
-        match content_type {
-            "application/json-patch+json" => {
+        let strategic = content_type.starts_with("application/strategic-merge-patch+json");
+        let apply = |current: &mut Value, patch: &Value| -> Result<(), ApiError> {
+            if content_type == "application/json-patch+json" {
                 let p: json_patch::Patch = serde_json::from_value(patch.clone())
                     .map_err(|e| ApiError::bad_request(format!("invalid json patch: {e}")))?;
-                json_patch::patch(&mut current, &p)
+                json_patch::patch(current, &p)
                     .map_err(|e| ApiError::bad_request(format!("json patch failed: {e}")))?;
+                // A patch may replace the root itself.
+                if !current.is_object() {
+                    return Err(ApiError::bad_request(
+                        "json patch failed: the result is not an object".into(),
+                    ));
+                }
+                Ok(())
+            } else if !patch.is_object() {
+                // A merge patch that is not an object replaces the whole
+                // document with itself (RFC 7386), which is no object.
+                Err(ApiError::bad_request(
+                    "invalid patch: a merge patch must be a JSON object".into(),
+                ))
+            } else if strategic {
+                crate::smp::apply(kind.kind, current, patch)
+                    .map_err(|e| ApiError::bad_request(format!("strategic merge patch: {e}")))
+            } else {
+                json_patch::merge(current, patch);
+                Ok(())
             }
-            ct if ct.starts_with("application/strategic-merge-patch+json") => {
-                crate::smp::apply(kind.kind, &mut current, patch)
-                    .map_err(|e| ApiError::bad_request(format!("strategic merge patch: {e}")))?;
+        };
+        let by_member = content_type != "application/json-patch+json"
+            && original.is_object()
+            && patch
+                .as_object()
+                .is_some_and(|p| !p.keys().any(|k| k.starts_with('$')));
+        let saved_meta = (
+            original["metadata"]["uid"].clone(),
+            original["metadata"]["creationTimestamp"].clone(),
+        );
+        let mut current = if by_member && status_only {
+            // Only the patch's `status` can reach the object's.
+            let mut part = serde_json::Map::new();
+            if let Some(st) = original.as_object_mut().and_then(|o| o.remove("status")) {
+                part.insert("status".into(), st);
             }
-            _ => json_patch::merge(&mut current, patch),
-        }
-        if status_only {
-            let new_status = current["status"].take();
-            current = original;
-            current["status"] = new_status;
-        } else if !saved_status.is_null() {
-            current["status"] = saved_status;
-        }
+            let mut part = Value::Object(part);
+            let mut only = serde_json::Map::new();
+            if let Some(st) = patch.get("status") {
+                only.insert("status".into(), st.clone());
+            }
+            apply(&mut part, &Value::Object(only))?;
+            original["status"] = part["status"].take();
+            original
+        } else if by_member {
+            // The stored status is put back whatever the patch did to it.
+            // (With none stored, the patch's own stands, as it did.)
+            let saved = match original.as_object_mut() {
+                Some(o) if o.get("status").is_some_and(|st| !st.is_null()) => o.remove("status"),
+                _ => None,
+            };
+            apply(&mut original, patch)?;
+            if let Some(st) = saved {
+                original["status"] = st;
+            }
+            original
+        } else {
+            let mut current = original.clone();
+            let saved_status = current["status"].clone();
+            apply(&mut current, patch)?;
+            if status_only {
+                let new_status = current["status"].take();
+                current = original;
+                current["status"] = new_status;
+            } else if !saved_status.is_null() {
+                current["status"] = saved_status;
+            }
+            current
+        };
         current["metadata"]["uid"] = saved_meta.0;
         current["metadata"]["creationTimestamp"] = saved_meta.1;
         current["kind"] = Value::String(kind.kind.to_string());
@@ -4059,6 +4118,194 @@ mod tests {
             .unwrap()
     }
 
+    /// `apply_patch` as it was before it patched in place: on a copy of
+    /// the whole object. The reference the in-place one is held to.
+    fn apply_patch_on_a_copy(
+        kind: &KindInfo,
+        original: Value,
+        content_type: &str,
+        patch: &Value,
+        status_only: bool,
+    ) -> Result<Value, ApiError> {
+        let mut current = original.clone();
+        let saved_status = current["status"].clone();
+        let saved_meta = (
+            current["metadata"]["uid"].clone(),
+            current["metadata"]["creationTimestamp"].clone(),
+        );
+        match content_type {
+            "application/json-patch+json" => {
+                let p: json_patch::Patch = serde_json::from_value(patch.clone())
+                    .map_err(|e| ApiError::bad_request(format!("invalid json patch: {e}")))?;
+                json_patch::patch(&mut current, &p)
+                    .map_err(|e| ApiError::bad_request(format!("json patch failed: {e}")))?;
+            }
+            ct if ct.starts_with("application/strategic-merge-patch+json") => {
+                crate::smp::apply(kind.kind, &mut current, patch)
+                    .map_err(|e| ApiError::bad_request(format!("strategic merge patch: {e}")))?;
+            }
+            _ => json_patch::merge(&mut current, patch),
+        }
+        if status_only {
+            let new_status = current["status"].take();
+            current = original;
+            current["status"] = new_status;
+        } else if !saved_status.is_null() {
+            current["status"] = saved_status;
+        }
+        current["metadata"]["uid"] = saved_meta.0;
+        current["metadata"]["creationTimestamp"] = saved_meta.1;
+        current["kind"] = Value::String(kind.kind.to_string());
+        current["apiVersion"] = Value::String(kind.api_version.to_string());
+        Ok(current)
+    }
+
+    #[test]
+    fn patching_in_place_is_patching_a_copy() {
+        let originals = [
+            json!({"apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": "p", "namespace": "ns", "uid": "u1",
+                    "creationTimestamp": "2026-11-15T00:00:00Z", "labels": {"a": "b"},
+                    "finalizers": ["x", "y"]},
+                "spec": {"nodeName": "n1", "containers": [{"name": "c", "image": "i"}]},
+                "status": {"phase": "Pending", "conditions": [
+                    {"type": "Ready", "status": "False"},
+                    {"type": "PodScheduled", "status": "True"}]}}),
+            json!({"apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": "p", "namespace": "ns", "uid": "u1"},
+                "spec": {"containers": [{"name": "c", "image": "i"}]}}),
+            json!({"apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": "p", "uid": "u1"}, "spec": {}, "status": null}),
+        ];
+        let patches = [
+            json!({}),
+            json!({"status": {"phase": "Running"}}),
+            json!({"status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}}),
+            json!({"status": {"conditions": [{"type": "Ready", "$patch": "delete"}], "podIP": "10.0.0.1"}}),
+            json!({"status": null}),
+            json!({"status": "broken"}),
+            json!({"spec": {"nodeName": "n2"}, "status": {"phase": "Failed"}}),
+            json!({"metadata": {"labels": {"a": null, "c": "d"}, "uid": "other",
+                "creationTimestamp": null}}),
+            json!({"metadata": {"finalizers": ["z"], "$deleteFromPrimitiveList/finalizers": ["x"]}}),
+            json!({"metadata": null, "spec": null}),
+            json!({"kind": "Node", "apiVersion": "v2"}),
+            json!({"$patch": "replace", "metadata": {"name": "q"}, "status": {"phase": "Unknown"}}),
+            json!({"$retainKeys": ["status"], "status": {"phase": "Succeeded"}}),
+            json!({"spec": {"containers": [{"name": "c", "image": "j"}, {"name": "d", "image": "k"}]}}),
+            json!("not an object"),
+            json!(null),
+            json!([{"op": "replace", "path": "/status/phase", "value": "Running"}]),
+            json!([{"op": "copy", "from": "/spec/nodeName", "path": "/status/hostIP"}]),
+            json!([{"op": "move", "from": "/status/phase", "path": "/metadata/labels/phase"}]),
+            json!([{"op": "test", "path": "/spec/nodeName", "value": "nope"}]),
+            json!([{"op": "remove", "path": "/status"}]),
+        ];
+        let kind = &KINDS[POD];
+        let mut compared = 0;
+        for original in &originals {
+            for patch in &patches {
+                for ct in [
+                    "application/merge-patch+json",
+                    "application/strategic-merge-patch+json",
+                    "application/json-patch+json",
+                ] {
+                    if (ct == "application/json-patch+json") != patch.is_array() {
+                        continue;
+                    }
+                    if !patch.is_object() && !patch.is_array() {
+                        // The copy panicked on these; see the next test.
+                        continue;
+                    }
+                    for status_only in [false, true] {
+                        let ours =
+                            Store::apply_patch(kind, original.clone(), ct, patch, status_only);
+                        let copy =
+                            apply_patch_on_a_copy(kind, original.clone(), ct, patch, status_only);
+                        let at = format!("{ct} status_only={status_only}\n {original}\n {patch}");
+                        match (ours, copy) {
+                            (Ok(a), Ok(b)) => assert_eq!(a, b, "{at}"),
+                            (Err(a), Err(b)) => assert_eq!(a.message, b.message, "{at}"),
+                            (a, b) => panic!("{at}\n ours {:?}\n copy {:?}", a.is_ok(), b.is_ok()),
+                        }
+                        compared += 1;
+                    }
+                }
+            }
+        }
+        assert!(compared > 100, "{compared}");
+    }
+
+    /// `cargo test --release -p karavel-gateway --lib patch_costs -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn patch_costs() {
+        let pod = crate::proto::timing::pod_json(2);
+        let kind = &KINDS[POD];
+        let status = json!({"status": {"phase": "Running", "conditions": [
+            {"type": "Ready", "status": "True", "lastTransitionTime": "2026-11-15T00:00:00Z"}]}});
+        let labels = json!({"metadata": {"labels": {"tier": "backend"}}});
+        let n = 20000;
+        let time = |f: &dyn Fn() -> Value| {
+            let t = Instant::now();
+            for _ in 0..n {
+                std::hint::black_box(f());
+            }
+            t.elapsed().as_secs_f64() * 1e6 / n as f64
+        };
+        for (what, ct, patch, status_only) in [
+            (
+                "status, strategic",
+                "application/strategic-merge-patch+json",
+                &status,
+                true,
+            ),
+            (
+                "status, merge",
+                "application/merge-patch+json",
+                &status,
+                true,
+            ),
+            (
+                "labels, merge",
+                "application/merge-patch+json",
+                &labels,
+                false,
+            ),
+        ] {
+            println!(
+                "{what}: clone alone {:.1} µs, on a copy {:.1} µs, in place {:.1} µs",
+                time(&|| pod.clone()),
+                time(&|| apply_patch_on_a_copy(kind, pod.clone(), ct, patch, status_only).unwrap()),
+                time(&|| Store::apply_patch(kind, pod.clone(), ct, patch, status_only).unwrap()),
+            );
+        }
+    }
+
+    /// A patch that would leave something other than an object is a bad
+    /// request. It was a panic in the handler.
+    #[test]
+    fn a_patch_that_is_not_an_object_is_refused() {
+        let pod = json!({"apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "p", "uid": "u1"}, "status": {"phase": "Pending"}});
+        let kind = &KINDS[POD];
+        for (ct, patch) in [
+            ("application/merge-patch+json", json!("a string")),
+            ("application/merge-patch+json", json!(null)),
+            ("application/merge-patch+json", json!([1, 2])),
+            ("application/strategic-merge-patch+json", json!(7)),
+            (
+                "application/json-patch+json",
+                json!([{"op": "replace", "path": "", "value": "x"}]),
+            ),
+        ] {
+            for status_only in [false, true] {
+                let e = Store::apply_patch(kind, pod.clone(), ct, &patch, status_only)
+                    .expect_err(&format!("{ct} {patch}"));
+                assert_eq!(e.code, 400, "{ct} {patch}: {}", e.message);
+            }
+        }
+    }
     #[test]
     fn create_patch_watch() {
         let s = Arc::new(Store::new());

@@ -894,14 +894,14 @@ mod tests {
 }
 
 #[cfg(test)]
-mod timing {
+pub(crate) mod timing {
     //! `cargo test --release -p karavel-gateway timing -- --ignored --nocapture`:
     //! where the dynamic JSON ↔ protobuf conversion spends its time.
     use super::*;
     use prost::Message as _;
     use std::time::Instant;
 
-    fn pod_json(containers: usize) -> Value {
+    pub(crate) fn pod_json(containers: usize) -> Value {
         let cs: Vec<Value> = (0..containers).map(|i| serde_json::json!({
             "name": format!("c{i}"), "image": "registry.k8s.io/pause:3.10",
             "imagePullPolicy": "IfNotPresent", "terminationMessagePath": "/dev/termination-log",
@@ -998,6 +998,16 @@ mod timing {
                 sbytes.len(),
                 time(n, || encode_dynamic("v1", kind, &v).unwrap()),
                 time(n, || decode_object_dynamic("v1", kind, &bytes).unwrap()),
+            );
+            // What a patch pays around the patch itself (`Store::modify`).
+            let text = crate::k8s_static::render(m, "v1", kind, &sbytes, Some(77)).unwrap();
+            let parsed: Value = serde_json::from_slice(&text).unwrap();
+            println!(
+                "  patch stages: text->Value {:.1} µs, proto->Value {:.1} µs, clone {:.1} µs, Value->text {:.1} µs",
+                time(n, || serde_json::from_slice::<Value>(&text).unwrap()),
+                time(n, || crate::k8s_static::decode(m, &sbytes).unwrap()),
+                time(n, || parsed.clone()),
+                time(n, || serde_json::to_vec(&parsed).unwrap()),
             );
             println!(
                 "  static prost: decode+encode {:.1} µs, partial decode {:.1} µs",

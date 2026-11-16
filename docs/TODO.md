@@ -91,9 +91,13 @@ fixes behaviour gets a check that fails first.
       same objects from the stock apiserver (identical; 13 and 10 lines
       apart before). A `Quantity` is written in Go's canonical form
       (`0.1` is `100m`) since 2026-11-15 (`k8s_static/quantity.rs`, 2,800
-      cases from Go). Left: a patch still goes through a
-      `serde_json::Value`, which is now most of its cost; a non-canonical
-      quantity in a protobuf body is kept as written.
+      cases from Go). A patch no longer copies the object it patches
+      (2026-11-15: the patch itself is 4 to 8 times cheaper on a
+      two-container pod). Left: a patch still parses the stored JSON
+      into a `serde_json::Value` and encodes it back, which is now most
+      of its cost (about twice the patch and its encoding together);
+      patching the stored bytes needs a merge over the wire format. A
+      non-canonical quantity in a protobuf body is kept as written.
 
 ## 4. Node lifecycle
 
