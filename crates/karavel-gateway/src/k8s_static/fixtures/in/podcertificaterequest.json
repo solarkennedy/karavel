@@ -1,0 +1,19 @@
+{
+ "apiVersion": "certificates.k8s.io/v1",
+ "kind": "PodCertificateRequest",
+ "metadata": {
+  "name": "r",
+  "namespace": "default"
+ },
+ "spec": {
+  "signerName": "example.com/s",
+  "podName": "p",
+  "podUID": "u",
+  "serviceAccountName": "default",
+  "serviceAccountUID": "su",
+  "nodeName": "n1",
+  "nodeUID": "nu",
+  "maxExpirationSeconds": 86400,
+  "stubPKCS10Request": "AQID"
+ }
+}

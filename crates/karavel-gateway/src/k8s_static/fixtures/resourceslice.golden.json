@@ -1,0 +1,39 @@
+{
+  "apiVersion": "resource.k8s.io/v1",
+  "json": {
+    "kind": "ResourceSlice",
+    "apiVersion": "resource.k8s.io/v1",
+    "metadata": {
+      "name": "rs"
+    },
+    "spec": {
+      "driver": "gpu.example.com",
+      "pool": {
+        "name": "n1",
+        "generation": 1,
+        "resourceSliceCount": 1
+      },
+      "nodeName": "n1",
+      "devices": [
+        {
+          "name": "gpu-0",
+          "attributes": {
+            "index": {
+              "int": 0
+            },
+            "model": {
+              "string": "x"
+            }
+          },
+          "capacity": {
+            "memory": {
+              "value": "16Gi"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "kind": "ResourceSlice",
+  "proto": "ChIKAnJzEgAaACIAKgAyADgAQgASVwoPZ3B1LmV4YW1wbGUuY29tEggKAm4xEAEYARoCbjEyNgoFZ3B1LTASCwoFaW5kZXgSAhAAEgwKBW1vZGVsEgMiAXgaEgoGbWVtb3J5EggKBgoEMTZHaQ=="
+}

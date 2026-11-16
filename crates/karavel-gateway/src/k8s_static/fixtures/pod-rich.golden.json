@@ -1,0 +1,326 @@
+{
+  "apiVersion": "v1",
+  "json": {
+    "kind": "Pod",
+    "apiVersion": "v1",
+    "metadata": {
+      "name": "web-7d9f8c6b5-abcde",
+      "namespace": "default",
+      "uid": "00000000-0000-4000-8000-000000000001",
+      "creationTimestamp": "2026-10-24T16:49:12Z",
+      "labels": {
+        "app": "web",
+        "pod-template-hash": "7d9f8c6b5",
+        "tier": "frontend"
+      },
+      "annotations": {
+        "kubectl.kubernetes.io/restartedAt": "2026-10-24T00:00:00Z"
+      },
+      "ownerReferences": [
+        {
+          "apiVersion": "apps/v1",
+          "kind": "ReplicaSet",
+          "name": "web-7d9f8c6b5",
+          "uid": "u-0",
+          "controller": true,
+          "blockOwnerDeletion": true
+        }
+      ],
+      "managedFields": [
+        {
+          "manager": "kube-controller-manager",
+          "operation": "Update",
+          "apiVersion": "v1",
+          "time": "2026-10-24T16:49:12Z",
+          "fieldsType": "FieldsV1",
+          "fieldsV1": {
+            "f:metadata": {
+              "f:labels": {
+                ".": {},
+                "f:app": {}
+              }
+            }
+          }
+        }
+      ]
+    },
+    "spec": {
+      "volumes": [
+        {
+          "name": "data",
+          "emptyDir": {}
+        },
+        {
+          "name": "cm",
+          "configMap": {
+            "name": "c1",
+            "defaultMode": 420,
+            "optional": true
+          }
+        },
+        {
+          "name": "kube-api-access-x",
+          "projected": {
+            "sources": [
+              {
+                "serviceAccountToken": {
+                  "expirationSeconds": 3607,
+                  "path": "token"
+                }
+              },
+              {
+                "configMap": {
+                  "name": "kube-root-ca.crt",
+                  "items": [
+                    {
+                      "key": "ca.crt",
+                      "path": "ca.crt"
+                    }
+                  ]
+                }
+              }
+            ],
+            "defaultMode": 420
+          }
+        }
+      ],
+      "containers": [
+        {
+          "name": "c0",
+          "image": "registry.k8s.io/pause:3.10",
+          "ports": [
+            {
+              "name": "http",
+              "containerPort": 8080,
+              "protocol": "TCP"
+            }
+          ],
+          "env": [
+            {
+              "name": "A",
+              "value": "1"
+            },
+            {
+              "name": "B",
+              "valueFrom": {
+                "fieldRef": {
+                  "apiVersion": "v1",
+                  "fieldPath": "metadata.name"
+                }
+              }
+            }
+          ],
+          "resources": {
+            "limits": {
+              "cpu": "200m",
+              "memory": "128Mi"
+            },
+            "requests": {
+              "cpu": "100m",
+              "memory": "64Mi"
+            }
+          },
+          "volumeMounts": [
+            {
+              "name": "data",
+              "mountPath": "/data"
+            },
+            {
+              "name": "kube-api-access-x",
+              "readOnly": true,
+              "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount"
+            }
+          ],
+          "livenessProbe": {
+            "httpGet": {
+              "path": "/healthz",
+              "port": 8080
+            },
+            "periodSeconds": 10
+          },
+          "readinessProbe": {
+            "httpGet": {
+              "path": "/ready",
+              "port": "http"
+            }
+          },
+          "terminationMessagePath": "/dev/termination-log",
+          "terminationMessagePolicy": "File",
+          "imagePullPolicy": "IfNotPresent"
+        },
+        {
+          "name": "c1",
+          "image": "registry.k8s.io/pause:3.10",
+          "ports": [
+            {
+              "name": "http",
+              "containerPort": 8080,
+              "protocol": "TCP"
+            }
+          ],
+          "env": [
+            {
+              "name": "A",
+              "value": "1"
+            },
+            {
+              "name": "B",
+              "valueFrom": {
+                "fieldRef": {
+                  "apiVersion": "v1",
+                  "fieldPath": "metadata.name"
+                }
+              }
+            }
+          ],
+          "resources": {
+            "limits": {
+              "cpu": "200m",
+              "memory": "128Mi"
+            },
+            "requests": {
+              "cpu": "100m",
+              "memory": "64Mi"
+            }
+          },
+          "volumeMounts": [
+            {
+              "name": "data",
+              "mountPath": "/data"
+            },
+            {
+              "name": "kube-api-access-x",
+              "readOnly": true,
+              "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount"
+            }
+          ],
+          "livenessProbe": {
+            "httpGet": {
+              "path": "/healthz",
+              "port": 8080
+            },
+            "periodSeconds": 10
+          },
+          "readinessProbe": {
+            "httpGet": {
+              "path": "/ready",
+              "port": "http"
+            }
+          },
+          "terminationMessagePath": "/dev/termination-log",
+          "terminationMessagePolicy": "File",
+          "imagePullPolicy": "IfNotPresent"
+        }
+      ],
+      "restartPolicy": "Always",
+      "terminationGracePeriodSeconds": 30,
+      "dnsPolicy": "ClusterFirst",
+      "serviceAccountName": "default",
+      "nodeName": "kwok-node-12345",
+      "securityContext": {
+        "supplementalGroups": [
+          1000,
+          -2
+        ]
+      },
+      "affinity": {
+        "nodeAffinity": {
+          "requiredDuringSchedulingIgnoredDuringExecution": {
+            "nodeSelectorTerms": [
+              {
+                "matchExpressions": [
+                  {
+                    "key": "zone",
+                    "operator": "In",
+                    "values": [
+                      "a",
+                      "b"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "schedulerName": "default-scheduler",
+      "tolerations": [
+        {
+          "key": "node.kubernetes.io/not-ready",
+          "operator": "Exists",
+          "effect": "NoExecute",
+          "tolerationSeconds": 300
+        },
+        {
+          "key": "node.kubernetes.io/unreachable",
+          "operator": "Exists",
+          "effect": "NoExecute",
+          "tolerationSeconds": 300
+        }
+      ],
+      "priority": 0,
+      "enableServiceLinks": true,
+      "preemptionPolicy": "PreemptLowerPriority"
+    },
+    "status": {
+      "phase": "Running",
+      "conditions": [
+        {
+          "type": "Ready",
+          "status": "True",
+          "lastProbeTime": null,
+          "lastTransitionTime": "2026-10-24T16:49:14Z"
+        },
+        {
+          "type": "PodScheduled",
+          "status": "True",
+          "lastProbeTime": null,
+          "lastTransitionTime": "2026-10-24T16:49:12Z"
+        }
+      ],
+      "hostIP": "10.0.0.41",
+      "podIP": "10.244.1.17",
+      "podIPs": [
+        {
+          "ip": "10.244.1.17"
+        }
+      ],
+      "startTime": "2026-10-24T16:49:13Z",
+      "containerStatuses": [
+        {
+          "name": "c0",
+          "state": {
+            "running": {
+              "startedAt": "2026-10-24T16:49:14Z"
+            }
+          },
+          "lastState": {},
+          "ready": true,
+          "restartCount": 0,
+          "image": "registry.k8s.io/pause:3.10",
+          "imageID": "sha256:abc",
+          "containerID": "fake://123",
+          "started": true
+        },
+        {
+          "name": "c1",
+          "state": {
+            "running": {
+              "startedAt": "2026-10-24T16:49:14Z"
+            }
+          },
+          "lastState": {},
+          "ready": true,
+          "restartCount": 0,
+          "image": "registry.k8s.io/pause:3.10",
+          "imageID": "sha256:abc",
+          "containerID": "fake://123",
+          "started": true
+        }
+      ],
+      "qosClass": "Burstable"
+    }
+  },
+  "kind": "Pod",
+  "proto": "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"
+}

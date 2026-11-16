@@ -1,0 +1,23 @@
+{
+  "apiVersion": "v1",
+  "json": {
+    "kind": "Pod",
+    "apiVersion": "v1",
+    "metadata": {
+      "name": "p",
+      "namespace": "default"
+    },
+    "spec": {
+      "containers": [
+        {
+          "name": "c",
+          "image": "busybox",
+          "resources": {}
+        }
+      ]
+    },
+    "status": {}
+  },
+  "kind": "Pod",
+  "proto": "ChgKAXASABoHZGVmYXVsdCIAKgAyADgAQgASPhIgCgFjEgdidXN5Ym94KgBCAGoAcgCAAQCIAQCQAQCiAQAaADIAQgBKAFIAWABgAGgAggEAigEAmgEAwgEAGhMKABoAIgAqADIASgBaAHIAiAEA"
+}

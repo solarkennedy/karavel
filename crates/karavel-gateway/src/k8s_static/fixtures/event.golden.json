@@ -1,0 +1,33 @@
+{
+  "apiVersion": "v1",
+  "json": {
+    "kind": "Event",
+    "apiVersion": "v1",
+    "metadata": {
+      "name": "p.1",
+      "namespace": "default"
+    },
+    "involvedObject": {
+      "kind": "Pod",
+      "namespace": "default",
+      "name": "p",
+      "uid": "u",
+      "apiVersion": "v1"
+    },
+    "reason": "Scheduled",
+    "message": "Successfully assigned default/p to n1",
+    "source": {
+      "component": "default-scheduler"
+    },
+    "firstTimestamp": "2026-10-24T16:49:12Z",
+    "lastTimestamp": "2026-10-24T16:49:12Z",
+    "count": 1,
+    "type": "Normal",
+    "eventTime": "2026-10-24T16:49:12.000001Z",
+    "action": "Binding",
+    "reportingComponent": "default-scheduler",
+    "reportingInstance": ""
+  },
+  "kind": "Event",
+  "proto": "ChoKA3AuMRIAGgdkZWZhdWx0IgAqADIAOABCABIcCgNQb2QSB2RlZmF1bHQaAXAiAXUqAnYxMgA6ABoJU2NoZWR1bGVkIiVTdWNjZXNzZnVsbHkgYXNzaWduZWQgZGVmYXVsdC9wIHRvIG4xKhUKEWRlZmF1bHQtc2NoZWR1bGVyEgAyCAiIw/PWBhAAOggIiMPz1gYQAEABSgZOb3JtYWxSCQiIw/PWBhDoB2IHQmluZGluZ3IRZGVmYXVsdC1zY2hlZHVsZXJ6AA=="
+}

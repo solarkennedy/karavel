@@ -1,0 +1,44 @@
+{
+  "apiVersion": "v1",
+  "json": {
+    "kind": "Service",
+    "apiVersion": "v1",
+    "metadata": {
+      "name": "s",
+      "namespace": "default"
+    },
+    "spec": {
+      "ports": [
+        {
+          "name": "http",
+          "protocol": "TCP",
+          "port": 80,
+          "targetPort": "http"
+        },
+        {
+          "name": "dns",
+          "protocol": "UDP",
+          "port": 53,
+          "targetPort": 53
+        }
+      ],
+      "selector": {
+        "app": "web"
+      },
+      "clusterIP": "10.96.0.10",
+      "clusterIPs": [
+        "10.96.0.10"
+      ],
+      "type": "ClusterIP",
+      "sessionAffinity": "None",
+      "ipFamilies": [
+        "IPv4"
+      ]
+    },
+    "status": {
+      "loadBalancer": {}
+    }
+  },
+  "kind": "Service",
+  "proto": "ChgKAXMSABoHZGVmYXVsdCIAKgAyADgAQgASfAobCgRodHRwEgNUQ1AYUCIKCAEQABoEaHR0cCgAChYKA2RucxIDVURQGDUiBggAEDUaACgAEgoKA2FwcBIDd2ViGgoxMC45Ni4wLjEwIglDbHVzdGVySVA6BE5vbmVCAFIAWgBgAGgAkgEKMTAuOTYuMC4xMJoBBElQdjQaAgoA"
+}

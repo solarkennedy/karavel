@@ -1,10 +1,13 @@
 //! Kubernetes protobuf request bodies, which is what kubelet sends: the
 //! `runtime.Unknown` envelope behind the `k8s\0` magic, carrying a core or
-//! coordination object. Decoded dynamically from the vendored descriptors
-//! into the same JSON the store keeps, following the Kubernetes JSON
-//! conventions rather than proto3 JSON: `Quantity`, `Time`, `MicroTime` and
-//! `IntOrString` become strings or numbers, `RawExtension`/`FieldsV1` embed
-//! their JSON, int64 stays a number, bytes are base64.
+//! coordination object, and the conversion between the arena's protobuf and
+//! the JSON its readers get. The store's kinds convert through static
+//! tables (`k8s_static`), which render what the apiserver renders; anything
+//! else (options, `Status`, lists) is decoded dynamically from the vendored
+//! descriptors, following the Kubernetes JSON conventions rather than
+//! proto3 JSON: `Quantity`, `Time`, `MicroTime` and `IntOrString` become
+//! strings or numbers, `RawExtension`/`FieldsV1` embed their JSON, int64
+//! stays a number, bytes are base64.
 
 use base64::Engine;
 use prost_reflect::prost::Message as _;
@@ -377,6 +380,17 @@ fn special(msg: &DynamicMessage) -> Option<Value> {
 /// envelope's, the version is the log's and is set on read. Unknown JSON
 /// keys are dropped, as the apiserver's decoder drops them.
 pub fn encode(api_version: &str, kind: &str, v: &Value) -> Result<Vec<u8>, String> {
+    // The store's kinds have static tables (`k8s_static`), which also
+    // write the bytes the apiserver would; the rest (options, Status,
+    // lists) go through the descriptors.
+    if let Some(m) = crate::k8s_static::root(api_version, kind) {
+        return crate::k8s_static::encode(m, v).map_err(|e| format!("{kind}: {e}"));
+    }
+    encode_dynamic(api_version, kind, v)
+}
+
+/// [`encode`] through the descriptors, for any kind they have.
+pub fn encode_dynamic(api_version: &str, kind: &str, v: &Value) -> Result<Vec<u8>, String> {
     let desc = message_for(api_version, kind)
         .ok_or_else(|| format!("no descriptor for {api_version} {kind}"))?;
     let mut msg = from_json(&desc, v)?;
@@ -392,6 +406,17 @@ pub fn encode(api_version: &str, kind: &str, v: &Value) -> Result<Vec<u8>, Strin
 /// Decode a bare message (no envelope), as stored, back to JSON with the
 /// type and version fields set.
 pub fn decode_object(api_version: &str, kind: &str, bytes: &[u8]) -> Result<Value, String> {
+    if let Some(m) = crate::k8s_static::root(api_version, kind) {
+        let mut v = crate::k8s_static::decode(m, bytes).map_err(|e| format!("{kind}: {e}"))?;
+        v["apiVersion"] = Value::String(api_version.to_string());
+        v["kind"] = Value::String(kind.to_string());
+        return Ok(v);
+    }
+    decode_object_dynamic(api_version, kind, bytes)
+}
+
+/// [`decode_object`] through the descriptors.
+pub fn decode_object_dynamic(api_version: &str, kind: &str, bytes: &[u8]) -> Result<Value, String> {
     let desc = message_for(api_version, kind)
         .ok_or_else(|| format!("no descriptor for {api_version} {kind}"))?;
     let msg = DynamicMessage::decode(desc, bytes).map_err(|e| format!("{kind}: {e}"))?;
@@ -759,7 +784,9 @@ mod tests {
         assert_eq!(v["metadata"]["creationTimestamp"], "2023-11-14T22:13:20Z");
         assert_eq!(v["status"]["capacity"]["cpu"], "4");
         assert_eq!(v["status"]["conditions"][0]["type"], "Ready");
-        assert!(v["spec"].is_null());
+        // A struct is never dropped by omitempty: the apiserver shows
+        // `"spec": {}` for a node with no spec.
+        assert_eq!(v["spec"], serde_json::json!({}));
     }
 
     #[test]
@@ -937,7 +964,7 @@ mod timing {
             ("node", "Node", node_json()),
         ] {
             let json = serde_json::to_vec(&v).unwrap();
-            let bytes = encode("v1", kind, &v).unwrap();
+            let bytes = encode_dynamic("v1", kind, &v).unwrap();
             let desc = message_for("v1", kind).unwrap();
             let n = 2000;
             println!("{name}: json {} B, proto {} B", json.len(), bytes.len());
@@ -945,7 +972,7 @@ mod timing {
                 time(n, || serde_json::from_slice::<Value>(&json).unwrap()),
                 time(n, || from_json(&desc, &v).unwrap()),
                 { let m = from_json(&desc, &v).unwrap(); time(n, || m.encode_to_vec()) },
-                time(n, || encode("v1", kind, &serde_json::from_slice::<Value>(&json).unwrap()).unwrap()));
+                time(n, || encode_dynamic("v1", kind, &serde_json::from_slice::<Value>(&json).unwrap()).unwrap()));
             println!(
                 "  proto->JSON: decode {:.1} µs, to_json {:.1} µs, to_vec {:.1} µs, total {:.1} µs",
                 time(n, || DynamicMessage::decode(desc.clone(), &bytes[..])
@@ -956,9 +983,20 @@ mod timing {
                 },
                 time(n, || serde_json::to_vec(&v).unwrap()),
                 time(n, || serde_json::to_vec(
-                    &decode_object("v1", kind, &bytes).unwrap()
+                    &decode_object_dynamic("v1", kind, &bytes).unwrap()
                 )
                 .unwrap())
+            );
+            let m = crate::k8s_static::root("v1", kind).unwrap();
+            let sbytes = crate::k8s_static::encode(m, &v).unwrap();
+            println!(
+                "  static tables: JSON->proto {:.1} µs, proto->JSON {:.1} µs, proto->text {:.1} µs (proto {} B); dynamic: {:.1} / {:.1} µs",
+                time(n, || crate::k8s_static::encode(m, &v).unwrap()),
+                time(n, || crate::k8s_static::decode(m, &sbytes).unwrap()),
+                time(n, || crate::k8s_static::render(m, "v1", kind, &sbytes, Some(77)).unwrap()),
+                sbytes.len(),
+                time(n, || encode_dynamic("v1", kind, &v).unwrap()),
+                time(n, || decode_object_dynamic("v1", kind, &bytes).unwrap()),
             );
             println!(
                 "  static prost: decode+encode {:.1} µs, partial decode {:.1} µs",

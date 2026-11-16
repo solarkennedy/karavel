@@ -1,0 +1,65 @@
+{
+  "apiVersion": "v1",
+  "json": {
+    "kind": "Pod",
+    "apiVersion": "v1",
+    "metadata": {
+      "name": "p",
+      "generateName": "p-",
+      "namespace": "ns",
+      "deletionTimestamp": "2026-10-24T16:50:00Z",
+      "deletionGracePeriodSeconds": 0,
+      "finalizers": [
+        "x/y"
+      ]
+    },
+    "spec": {
+      "containers": [
+        {
+          "name": "c",
+          "image": "busybox",
+          "command": [
+            "sh",
+            "-c",
+            "sleep 1"
+          ],
+          "resources": {},
+          "securityContext": {
+            "privileged": false,
+            "runAsUser": 0
+          }
+        }
+      ],
+      "nodeSelector": {
+        "disk": "ssd"
+      },
+      "topologySpreadConstraints": [
+        {
+          "maxSkew": 1,
+          "topologyKey": "zone",
+          "whenUnsatisfiable": "DoNotSchedule",
+          "labelSelector": {
+            "matchLabels": {
+              "app": "x"
+            }
+          }
+        }
+      ]
+    },
+    "status": {
+      "phase": "Pending",
+      "conditions": [
+        {
+          "type": "PodScheduled",
+          "status": "False",
+          "lastProbeTime": null,
+          "lastTransitionTime": null,
+          "reason": "Unschedulable",
+          "message": "0/3 nodes are available"
+        }
+      ]
+    }
+  },
+  "kind": "Pod",
+  "proto": "CiYKAXASAnAtGgJucyIAKgAyADgAQgBKCAi4w/PWBhAAUAByA3gveRKIARI3CgFjEgdidXN5Ym94GgJzaBoCLWMaB3NsZWVwIDEqAEIAagByAHoEEAAgAIABAIgBAJABAKIBABoAMgA6CwoEZGlzaxIDc3NkQgBKAFIAWABgAGgAggEAigEAmgEAwgEAigIjCAESBHpvbmUaDURvTm90U2NoZWR1bGUiCgoICgNhcHASAXgaXwoHUGVuZGluZxJDCgxQb2RTY2hlZHVsZWQSBUZhbHNlGgAiACoNVW5zY2hlZHVsYWJsZTIXMC8zIG5vZGVzIGFyZSBhdmFpbGFibGU4ABoAIgAqADIASgBaAHIAiAEA"
+}

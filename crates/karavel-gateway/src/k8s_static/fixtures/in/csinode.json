@@ -1,0 +1,21 @@
+{
+ "apiVersion": "storage.k8s.io/v1",
+ "kind": "CSINode",
+ "metadata": {
+  "name": "n1"
+ },
+ "spec": {
+  "drivers": [
+   {
+    "name": "d",
+    "nodeID": "n1",
+    "topologyKeys": [
+     "zone"
+    ],
+    "allocatable": {
+     "count": 10
+    }
+   }
+  ]
+ }
+}

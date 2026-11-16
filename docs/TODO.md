@@ -82,8 +82,16 @@ fixes behaviour gets a check that fails first.
       2026-11-11: the store's own version or 410. Left: paginated
       lists (`limit` / `continue`) at the south door.
 - [x] 3.4 Field selectors: upstream's set per kind. Done 2026-11-11.
-- [ ] 3.5 Static JSON ↔ protobuf for Pod and Node (zero-value fields
-      rendered as the apiserver does).
+- [x] 3.5 Static JSON ↔ protobuf for Pod and Node (zero-value fields
+      rendered as the apiserver does). Done 2026-11-15 for every kind the
+      store keeps (`karavel-gateway/src/k8s_static`, tables and golden
+      fixtures from `hack/protogen/gen.sh`): the bytes are the ones Go
+      marshals and the JSON the one Go renders, checked on 16 fixtures
+      and by diffing a running pod and node from the gateway against the
+      same objects from the stock apiserver (identical; 13 and 10 lines
+      apart before). Left: `Quantity` is not canonicalized (`0.1` stays
+      `0.1`, the apiserver shows `100m`); a patch still goes through a
+      `serde_json::Value`, which is now most of its cost.
 
 ## 4. Node lifecycle
 

@@ -1,0 +1,26 @@
+{
+  "apiVersion": "coordination.k8s.io/v1",
+  "json": {
+    "kind": "Lease",
+    "apiVersion": "coordination.k8s.io/v1",
+    "metadata": {
+      "name": "kwok-node-1",
+      "namespace": "kube-node-lease",
+      "ownerReferences": [
+        {
+          "apiVersion": "v1",
+          "kind": "Node",
+          "name": "kwok-node-1",
+          "uid": "u"
+        }
+      ]
+    },
+    "spec": {
+      "holderIdentity": "kwok-node-1",
+      "leaseDurationSeconds": 40,
+      "renewTime": "2026-10-24T16:49:12.345678Z"
+    }
+  },
+  "kind": "Lease",
+  "proto": "CkYKC2t3b2stbm9kZS0xEgAaD2t1YmUtbm9kZS1sZWFzZSIAKgAyADgAQgBqGgoETm9kZRoLa3dvay1ub2RlLTEiAXUqAnYxEh0KC2t3b2stbm9kZS0xECgiDAiIw/PWBhCwweqkAQ=="
+}

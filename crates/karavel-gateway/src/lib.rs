@@ -10,6 +10,7 @@ pub mod api;
 pub mod defaults;
 pub mod etcd;
 pub mod forward;
+pub mod k8s_static;
 pub mod leader;
 pub mod lifecycle;
 pub mod nodeauth;

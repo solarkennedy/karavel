@@ -62,22 +62,31 @@ stock kubelet v1.37.1 with the following known holes (`phase0/kubelet`,
   does not exist yet (`phase0/durability`).
 - Protobuf clients (kubelet) are served the arena bytes with no
   conversion: creates of Pods and Nodes, gets, lists, watch streams.
-  JSON clients (kwok, kubectl) and patches of any kind go through a
-  dynamic JSON ↔ protobuf conversion, 10–20× the cost of static code
-  (`phase0/gateway-state`). A static converter for Pod and Node is next.
-  An object a Go client created over protobuf carries every scalar field
-  (Go marshals the zero values); rendered as JSON, empty strings are
-  dropped to match the apiserver's `omitempty` output, but numeric zeros
-  and `false` are kept because protobuf cannot distinguish a pointer
-  field deliberately set to zero from a plain field never set
-  (`phase0/stock-comparison`). A JSON reader may therefore see
-  `hostNetwork: false` or `priority: 0` where the apiserver shows
-  nothing or the same; semantics are unaffected. A time a Go client
-  left unset (it sends a zero, not nothing: an Event's `eventTime`, the
-  `creationTimestamp` of everything a kubelet creates) is `null` in JSON
-  and, for a creation time, is set by the store, as the apiserver does;
-  until 2026-11-11 both read as 1970 (`kubectl` showed a kubelet's node
-  as 56 years old).
+  JSON clients (kwok, kubectl) and patches of any kind convert between
+  JSON and protobuf. Since 2026-11-15 every kind the store keeps does so
+  through static tables generated from the Go types of `k8s.io/api`
+  (`karavel-gateway/src/k8s_static`, `hack/protogen`), which know what
+  the protobuf descriptors do not: whether a Go field is a pointer, and
+  its `omitempty` / `omitzero`. The bytes written are the ones Go
+  marshals for the same object (every plain field, zero or not, in
+  field order, map keys sorted), so the arena holds one form whichever
+  client wrote it (about 4–10% larger than before for objects created
+  over JSON), and the JSON served is the apiserver's: `priority: 0` and
+  `"imageID": ""` where Go renders them, nothing where `omitempty` drops
+  a zero, `"status": {}` for an empty struct. Checked on 16 fixtures
+  against Go itself and by diffing a running pod and node from the
+  gateway against the same objects from the stock apiserver: identical.
+  Until then a dynamic conversion kept numeric zeros and `false` and
+  dropped every empty string, so a reader saw `hostNetwork: false`,
+  `generation: 0` and no `lastProbeTime: null` (13 lines of a running
+  pod apart from the apiserver's). Two departures remain: a `Quantity` is
+  kept as written where Go canonicalizes it (`0.1` is `100m` there), and
+  a time of exactly the Unix epoch reads as unset, as a zero time does.
+  A time a Go client left unset (it sends a zero, not nothing: an
+  Event's `eventTime`, the `creationTimestamp` of everything a kubelet
+  creates) is `null` in JSON and, for a creation time, is set by the
+  store, as the apiserver does; until 2026-11-11 both read as 1970
+  (`kubectl` showed a kubelet's node as 56 years old).
 - A watch record whose arena slot was recycled before the cursor read it is
   skipped; the later record for the key carries the current state. Counted
   as `watch_skipped`; it is the §1 "status reports are coalesced" stance

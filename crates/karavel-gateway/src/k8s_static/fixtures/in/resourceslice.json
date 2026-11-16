@@ -1,0 +1,34 @@
+{
+ "apiVersion": "resource.k8s.io/v1",
+ "kind": "ResourceSlice",
+ "metadata": {
+  "name": "rs"
+ },
+ "spec": {
+  "driver": "gpu.example.com",
+  "nodeName": "n1",
+  "pool": {
+   "name": "n1",
+   "generation": 1,
+   "resourceSliceCount": 1
+  },
+  "devices": [
+   {
+    "name": "gpu-0",
+    "attributes": {
+     "model": {
+      "string": "x"
+     },
+     "index": {
+      "int": 0
+     }
+    },
+    "capacity": {
+     "memory": {
+      "value": "16Gi"
+     }
+    }
+   }
+  ]
+ }
+}

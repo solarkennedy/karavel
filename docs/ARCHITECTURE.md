@@ -880,9 +880,12 @@ watches as ring cursors, Leases as gateway soft state; `phase0/gateway-state`).
 Protobuf clients get the arena bytes with no conversion: Pod and Node
 creates are decoded on the generated types and stored as sent, and gets,
 lists and watch streams are the stored message with the version merged in
-and the envelope around it. JSON clients and patches go through a dynamic
-JSON ↔ protobuf conversion, the gateway's remaining per-request cost; a
-static converter for Pod and Node is a later increment. With a data
+and the envelope around it. JSON clients and patches go through a JSON ↔
+protobuf conversion, the gateway's remaining per-request cost; since
+2026-11-15 the store's kinds convert through static tables generated
+from the Go types (`k8s_static`, `hack/protogen`), which write the bytes
+the apiserver writes and render the JSON it renders, and only options,
+`Status` and lists still go through the descriptors. With a data
 directory the store is durable (§4; `phase0/durability`): every batch is
 fsynced before it is applied or acknowledged, snapshots are taken after
 each GiB of log, and a restart recovers acknowledged writes and continues

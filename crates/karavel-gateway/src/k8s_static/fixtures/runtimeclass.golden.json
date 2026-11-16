@@ -1,0 +1,18 @@
+{
+  "apiVersion": "node.k8s.io/v1",
+  "json": {
+    "kind": "RuntimeClass",
+    "apiVersion": "node.k8s.io/v1",
+    "metadata": {
+      "name": "rc"
+    },
+    "handler": "runc",
+    "overhead": {
+      "podFixed": {
+        "cpu": "250m"
+      }
+    }
+  },
+  "kind": "RuntimeClass",
+  "proto": "ChIKAnJjEgAaACIAKgAyADgAQgASBHJ1bmMaDwoNCgNjcHUSBgoEMjUwbQ=="
+}

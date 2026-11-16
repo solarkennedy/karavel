@@ -1,0 +1,20 @@
+{
+  "apiVersion": "v1",
+  "json": {
+    "kind": "ConfigMap",
+    "apiVersion": "v1",
+    "metadata": {
+      "name": "c",
+      "namespace": "default"
+    },
+    "data": {
+      "e": "",
+      "k": "v"
+    },
+    "binaryData": {
+      "bin": "AQID"
+    }
+  },
+  "kind": "ConfigMap",
+  "proto": "ChgKAWMSABoHZGVmYXVsdCIAKgAyADgAQgASBQoBZRIAEgYKAWsSAXYaCgoDYmluEgMBAgM="
+}

@@ -1,0 +1,318 @@
+{
+ "apiVersion": "v1",
+ "kind": "Pod",
+ "metadata": {
+  "name": "web-7d9f8c6b5-abcde",
+  "namespace": "default",
+  "uid": "00000000-0000-4000-8000-000000000001",
+  "resourceVersion": "77",
+  "labels": {
+   "app": "web",
+   "pod-template-hash": "7d9f8c6b5",
+   "tier": "frontend"
+  },
+  "annotations": {
+   "kubectl.kubernetes.io/restartedAt": "2026-10-24T00:00:00Z"
+  },
+  "creationTimestamp": "2026-10-24T16:49:12Z",
+  "ownerReferences": [
+   {
+    "apiVersion": "apps/v1",
+    "kind": "ReplicaSet",
+    "name": "web-7d9f8c6b5",
+    "uid": "u-0",
+    "controller": true,
+    "blockOwnerDeletion": true
+   }
+  ],
+  "managedFields": [
+   {
+    "manager": "kube-controller-manager",
+    "operation": "Update",
+    "apiVersion": "v1",
+    "time": "2026-10-24T16:49:12Z",
+    "fieldsType": "FieldsV1",
+    "fieldsV1": {
+     "f:metadata": {
+      "f:labels": {
+       ".": {},
+       "f:app": {}
+      }
+     }
+    }
+   }
+  ]
+ },
+ "spec": {
+  "nodeName": "kwok-node-12345",
+  "restartPolicy": "Always",
+  "dnsPolicy": "ClusterFirst",
+  "schedulerName": "default-scheduler",
+  "terminationGracePeriodSeconds": 30,
+  "enableServiceLinks": true,
+  "serviceAccountName": "default",
+  "priority": 0,
+  "preemptionPolicy": "PreemptLowerPriority",
+  "securityContext": {
+   "supplementalGroups": [
+    1000,
+    -2
+   ]
+  },
+  "tolerations": [
+   {
+    "key": "node.kubernetes.io/not-ready",
+    "operator": "Exists",
+    "effect": "NoExecute",
+    "tolerationSeconds": 300
+   },
+   {
+    "key": "node.kubernetes.io/unreachable",
+    "operator": "Exists",
+    "effect": "NoExecute",
+    "tolerationSeconds": 300
+   }
+  ],
+  "affinity": {
+   "nodeAffinity": {
+    "requiredDuringSchedulingIgnoredDuringExecution": {
+     "nodeSelectorTerms": [
+      {
+       "matchExpressions": [
+        {
+         "key": "zone",
+         "operator": "In",
+         "values": [
+          "a",
+          "b"
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  "containers": [
+   {
+    "name": "c0",
+    "image": "registry.k8s.io/pause:3.10",
+    "imagePullPolicy": "IfNotPresent",
+    "terminationMessagePath": "/dev/termination-log",
+    "terminationMessagePolicy": "File",
+    "resources": {
+     "requests": {
+      "cpu": "100m",
+      "memory": "64Mi"
+     },
+     "limits": {
+      "cpu": "200m",
+      "memory": "128Mi"
+     }
+    },
+    "ports": [
+     {
+      "containerPort": 8080,
+      "protocol": "TCP",
+      "name": "http"
+     }
+    ],
+    "env": [
+     {
+      "name": "A",
+      "value": "1"
+     },
+     {
+      "name": "B",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.name"
+       }
+      }
+     }
+    ],
+    "volumeMounts": [
+     {
+      "name": "data",
+      "mountPath": "/data"
+     },
+     {
+      "name": "kube-api-access-x",
+      "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+      "readOnly": true
+     }
+    ],
+    "livenessProbe": {
+     "httpGet": {
+      "path": "/healthz",
+      "port": 8080
+     },
+     "periodSeconds": 10
+    },
+    "readinessProbe": {
+     "httpGet": {
+      "path": "/ready",
+      "port": "http"
+     }
+    }
+   },
+   {
+    "name": "c1",
+    "image": "registry.k8s.io/pause:3.10",
+    "imagePullPolicy": "IfNotPresent",
+    "terminationMessagePath": "/dev/termination-log",
+    "terminationMessagePolicy": "File",
+    "resources": {
+     "requests": {
+      "cpu": "100m",
+      "memory": "64Mi"
+     },
+     "limits": {
+      "cpu": "200m",
+      "memory": "128Mi"
+     }
+    },
+    "ports": [
+     {
+      "containerPort": 8080,
+      "protocol": "TCP",
+      "name": "http"
+     }
+    ],
+    "env": [
+     {
+      "name": "A",
+      "value": "1"
+     },
+     {
+      "name": "B",
+      "valueFrom": {
+       "fieldRef": {
+        "apiVersion": "v1",
+        "fieldPath": "metadata.name"
+       }
+      }
+     }
+    ],
+    "volumeMounts": [
+     {
+      "name": "data",
+      "mountPath": "/data"
+     },
+     {
+      "name": "kube-api-access-x",
+      "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+      "readOnly": true
+     }
+    ],
+    "livenessProbe": {
+     "httpGet": {
+      "path": "/healthz",
+      "port": 8080
+     },
+     "periodSeconds": 10
+    },
+    "readinessProbe": {
+     "httpGet": {
+      "path": "/ready",
+      "port": "http"
+     }
+    }
+   }
+  ],
+  "volumes": [
+   {
+    "name": "data",
+    "emptyDir": {}
+   },
+   {
+    "name": "cm",
+    "configMap": {
+     "name": "c1",
+     "optional": true,
+     "defaultMode": 420
+    }
+   },
+   {
+    "name": "kube-api-access-x",
+    "projected": {
+     "defaultMode": 420,
+     "sources": [
+      {
+       "serviceAccountToken": {
+        "expirationSeconds": 3607,
+        "path": "token"
+       }
+      },
+      {
+       "configMap": {
+        "name": "kube-root-ca.crt",
+        "items": [
+         {
+          "key": "ca.crt",
+          "path": "ca.crt"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "status": {
+  "phase": "Running",
+  "podIP": "10.244.1.17",
+  "podIPs": [
+   {
+    "ip": "10.244.1.17"
+   }
+  ],
+  "hostIP": "10.0.0.41",
+  "startTime": "2026-10-24T16:49:13Z",
+  "qosClass": "Burstable",
+  "conditions": [
+   {
+    "type": "Ready",
+    "status": "True",
+    "lastTransitionTime": "2026-10-24T16:49:14.123456Z"
+   },
+   {
+    "type": "PodScheduled",
+    "status": "True",
+    "lastTransitionTime": "2026-10-24T16:49:12Z"
+   }
+  ],
+  "containerStatuses": [
+   {
+    "name": "c0",
+    "ready": true,
+    "restartCount": 0,
+    "started": true,
+    "image": "registry.k8s.io/pause:3.10",
+    "imageID": "sha256:abc",
+    "containerID": "fake://123",
+    "state": {
+     "running": {
+      "startedAt": "2026-10-24T16:49:14Z"
+     }
+    }
+   },
+   {
+    "name": "c1",
+    "ready": true,
+    "restartCount": 0,
+    "started": true,
+    "image": "registry.k8s.io/pause:3.10",
+    "imageID": "sha256:abc",
+    "containerID": "fake://123",
+    "state": {
+     "running": {
+      "startedAt": "2026-10-24T16:49:14Z"
+     }
+    }
+   }
+  ]
+ }
+}

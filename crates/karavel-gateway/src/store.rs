@@ -286,6 +286,13 @@ impl Obj {
                     unreachable!("JSON repr without JSON")
                 };
                 let kind = self.kind();
+                if let Some(m) = crate::k8s_static::root(kind.api_version, kind.kind) {
+                    if let Ok(text) =
+                        crate::k8s_static::render(m, kind.api_version, kind.kind, b, Some(self.rv))
+                    {
+                        return Bytes::from(text);
+                    }
+                }
                 let mut v = proto::decode_object(kind.api_version, kind.kind, b)
                     .unwrap_or_else(|e| json!({"kind": kind.kind, "apiVersion": kind.api_version, "metadata": {"name": self.meta.name, "namespace": self.meta.namespace}, "karavelDecodeError": e}));
                 v["metadata"]["resourceVersion"] = Value::String(self.rv.to_string());

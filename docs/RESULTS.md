@@ -169,7 +169,13 @@ In order of how likely each is to be the thing that fails:
    100k is the dynamic JSON↔protobuf conversion of kwok's status PATCH
    (kwok speaks JSON). At 17k pods/s that is 7 cores, fine on 192; a
    static converter for Pod and Node (COMPATIBILITY §3) is the next 10×
-   if it matters.
+   if it matters. *2026-11-15:* built (`k8s_static`). Per pod object on
+   the laptop, JSON → protobuf 85 → 8 µs and protobuf → JSON text
+   67 → 19.5 µs (node: 34 → 2.6 and 34 → 10 µs); a patch still parses
+   and rebuilds a `serde_json::Value`, so the whole path is 2× rather
+   than 10×: gateway CPU per pod in the laptop cluster run below was
+   573–592 µs against 1,196–1,212 µs for the same build without it on
+   the same day (and 719 µs on 2026-11-08). Not measured on the cloud.
 4. **Memory.** The harness held 5.7 GiB at 100k nodes + 100k pods, so
    ~60 GiB at 1M, against a 512 GiB arena setting and 1.5 TB on the box.
    The index is sized by `--capacity` (2 × (nodes + pods)); whether the

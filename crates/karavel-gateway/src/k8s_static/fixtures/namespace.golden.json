@@ -1,0 +1,23 @@
+{
+  "apiVersion": "v1",
+  "json": {
+    "kind": "Namespace",
+    "apiVersion": "v1",
+    "metadata": {
+      "name": "kube-system",
+      "labels": {
+        "kubernetes.io/metadata.name": "kube-system"
+      }
+    },
+    "spec": {
+      "finalizers": [
+        "kubernetes"
+      ]
+    },
+    "status": {
+      "phase": "Active"
+    }
+  },
+  "kind": "Namespace",
+  "proto": "CkcKC2t1YmUtc3lzdGVtEgAaACIAKgAyADgAQgBaKgoba3ViZXJuZXRlcy5pby9tZXRhZGF0YS5uYW1lEgtrdWJlLXN5c3RlbRIMCgprdWJlcm5ldGVzGggKBkFjdGl2ZQ=="
+}
