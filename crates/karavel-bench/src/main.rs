@@ -1,8 +1,8 @@
 //! Phase 0 measurement 1: the scheduler against a synthetic node table.
 //!
-//! Workload shapes follow upstream `scheduler_perf` templates (see
-//! `research/scheduler_perf benchmark reference.md`) and the k8s-1M run (see
-//! `research/k8s-1m kwok simulator reference.md`). Throughput is reported the
+//! Workload shapes follow upstream `scheduler_perf` templates (upstream
+//! `test/integration/scheduler_perf`) and the k8s-1M run
+//! (https://bchess.github.io/k8s-1m/). Throughput is reported the
 //! way `scheduler_perf` reports it, plus a plain pods/s over the run.
 
 use clap::{Parser, ValueEnum};

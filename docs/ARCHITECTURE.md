@@ -40,7 +40,7 @@ before the rest is built. See §11.
 survive §4's durability decision: with fsync on the commit path, RDMA takes a
 ~2 ms quorum commit to ~1 ms and nothing on the k8s-1M path changes, so
 replication is TCP first and RDMA is an experiment behind the trait, not the
-HA story (`research/Karavel sidecar architecture plan.md`).
+HA story.
 
 ## 2. Non-goals
 
@@ -157,7 +157,7 @@ applier's cores never see TLS. See §6b.
 
 There is no Karavel agent. Worker nodes run unmodified `kubelet`; the 1M-node
 benchmark runs unmodified `kwok` exactly as k8s-1M did (100 controller
-processes, 10k nodes each; see `research/k8s-1m kwok simulator reference.md`
+processes, 10k nodes each; see the [k8s-1M write-up](https://bchess.github.io/k8s-1m/)
 for the node and pod templates and the rates they generate). Both speak the
 Kubernetes API to a gateway (§6b). Worker nodes are explicitly *not* on the
 RDMA fast path.
@@ -1147,8 +1147,7 @@ this order:
    ~30 µs per renewal at 2 GHz, 117k renewals/s on 3.5 cores (`docs/phase0`).
 4. **The replication hop** over TCP vs. SoftRoCE vs. real hardware. Measures
    the *RDMA* delta. Can slip without affecting the goal. Not run: §1's
-   2026-11-08 note says why the delta is bounded by fsync, and
-   `research/Karavel sidecar architecture plan.md` works it through.
+   2026-11-08 note says why the delta is bounded by fsync.
 5. **Determinism across replicas** (added 2026-10-24). Everything above is
    one process on one box, and the whole replication story rests on
    `apply()` being a pure function of the log (§4). That is cheap to test

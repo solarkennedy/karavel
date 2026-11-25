@@ -12,7 +12,7 @@ a cluster, and it cannot run against stock Kubernetes at all. The
 comparison needs one driver that treats both control planes as a black
 box behind `https://host:6443`: `hack/stock/driver` is that, with
 client-go, protobuf on the wire as kubelet and kwok use it, the k8s-1M
-node and pod templates (`research/k8s-1m kwok simulator reference.md`),
+node and pod templates (from the [k8s-1M write-up](https://bchess.github.io/k8s-1m/)),
 and every latency measured from the outside through watches: create →
 Ready for nodes, create → bound (`spec.nodeName` set) and create →
 Running for pods, plus which Leases were renewed within a window.

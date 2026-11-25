@@ -13,8 +13,7 @@ The original thesis, kept for the record:
 The second sentence did not survive Phase 0: under etcd's durability
 guarantee a quorum commit waits on fsync, so RDMA replication would cut
 about 1 ms from a 2 ms commit and nothing on the k8s-1M path.
-Replication was built over TCP (`research/Karavel sidecar architecture
-plan.md`, `docs/phase2/`).
+Replication was built over TCP (`docs/phase2/`).
 
 ## Phase 0, to 2026-11-08: the engine and the climb to 100k nodes
 

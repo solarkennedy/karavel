@@ -11,7 +11,7 @@
 //! `kwok` controllers against it exactly as k8s-1M did (one process per
 //! `kwok-group` label), waits for every node to report Ready, measures the
 //! Lease renewal rate, then binds pods to nodes and measures how fast kwok
-//! reports them Running. See `research/k8s-1m kwok simulator reference.md`.
+//! reports them Running. See the k8s-1M write-up (https://bchess.github.io/k8s-1m/).
 //!
 //! Each kwok process gets the stock stages vendored in `kwok-stages/`
 //! (`hack/vendor-kwok-stages.sh`): kwok <= v0.6.0 embedded them as its

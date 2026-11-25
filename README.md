@@ -154,7 +154,6 @@ crates/karavel-rdma        UCX wrapper behind the Transport trait (not on the de
 sdk/                       Go SDK for controllers that run beside the engine
 hack/                      run scripts, test harnesses, fake CRI, cloud runbook
 docs/                      architecture, compatibility, results, per-phase write-ups
-research/                  RDMA survey, RPC landscape, kwok and scheduler_perf notes
 ```
 
 ## Documents

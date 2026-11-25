@@ -223,7 +223,7 @@ commit waits ~1.2 ms on the disk whichever way the log crosses the wire,
 so RDMA replication would take a ~2.2 ms commit to ~1.2 ms and change
 nothing on the k8s-1M path, where the limits turned out to be watch
 fan-out, conversion cost and the scheduler's node visits. The same holds
-for node traffic (`research/Karavel sidecar architecture plan.md`): the
+for node traffic: the
 costs there are architectural (per-watcher ring scans, relist storms,
 1M TLS connections), and apply-time routing over TCP removes them.
 Replication, when it is built, goes over TCP first behind the `Transport`

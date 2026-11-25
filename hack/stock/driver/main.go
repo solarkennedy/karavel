@@ -178,7 +178,7 @@ func main() {
 func nodeName(i int) string { return fmt.Sprintf("kwok-node-%d", i) }
 func podName(i int) string  { return fmt.Sprintf("res-%d", i) }
 
-// k8s-1M make_nodes template (research/k8s-1m kwok simulator reference.md).
+// k8s-1M make_nodes template (https://bchess.github.io/k8s-1m/).
 func nodeTemplate(i, procs, podsPerNode int) *v1.Node {
 	name := nodeName(i)
 	q := func(s string) resource.Quantity { return resource.MustParse(s) }
