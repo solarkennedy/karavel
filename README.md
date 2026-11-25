@@ -108,7 +108,7 @@ Everything Karavel leaves out, limits or does differently:
 
 Linux x86-64. You need the Rust toolchain (pinned in `rust-toolchain.toml`,
 installed by `rustup`), `protoc`, `clang` with `libclang` for RocksDB
-(set `LIBCLANG_PATH` if bindgen cannot find it), `curl` and `jq`. Go 1.26
+(set `LIBCLANG_PATH` if bindgen cannot find it), `curl`, `jq` and `bc`. Go 1.26
 is needed only for `sdk/` and the test helpers.
 
 ```sh
