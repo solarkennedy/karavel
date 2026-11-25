@@ -169,7 +169,8 @@ docs/                      architecture, compatibility, results, per-phase write
 
 ## License
 
-Apache License 2.0. See [`LICENSE`](LICENSE).
+Apache License 2.0. See [`LICENSE`](LICENSE). Files vendored from other
+projects keep their own licenses: [`THIRD_PARTY.md`](THIRD_PARTY.md).
 
 The name is the caravel, the small fast ship of the age of exploration,
 in keeping with Kubernetes' nautical names.
