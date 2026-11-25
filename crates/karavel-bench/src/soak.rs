@@ -2,7 +2,7 @@
 //! nodes (and any real kubelet pointed at it), pods created and deleted
 //! continuously for hours, invariants checked throughout, the gateway
 //! restarted on a schedule and recovered from its log. Meant to run
-//! unattended on a box that stays on (the Synology, `hack/nas-soak.sh`).
+//! unattended on a box that stays on.
 //!
 //! Checked every `--check-every` seconds, each a counted failure:
 //! - no node holds more pods than its capacity (the scheduler's one

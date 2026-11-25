@@ -111,7 +111,7 @@ fixes behaviour gets a check that fails first.
 - [ ] 5.1 exec / attach / port-forward and logs against a real kubelet
       through the north door, checked end to end. Half done
       2026-11-11: a stock kubelet on the NAS joins the full control
-      plane (`hack/north/nas-node.sh start|check`): registration, pods,
+      plane: registration, pods,
       graceful deletion, the apiserver reaching the kubelet's API with
       its client certificate checked through the control plane, node
       proxy and metrics. Its runtime there is the fake CRI, so exec,

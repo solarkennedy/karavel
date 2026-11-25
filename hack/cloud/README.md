@@ -289,7 +289,7 @@ checkout with `target/release/karavel-bench` and `target/tools`), a
 `hack/cloud/kwok-hosts` file naming the kwok hosts as ssh knows them,
 and a writable `DATA`. For a glibc older than the build machine's, build
 with `cargo zigbuild --release -p karavel-bench --target
-x86_64-unknown-linux-gnu.<glibc>` (as `hack/nas-soak.sh` does). The fleet
+x86_64-unknown-linux-gnu.<glibc>`. The fleet
 alone: `GOMAXPROCS=4 hack/cloud/kwok-fleet.sh start <run-dir> 224
 <hosts...>` (host *h* runs groups `g ≡ h (mod H)`), `stop <hosts>`, `cpu
 <hosts>` (`<hostname> <kwok CPU seconds> <kwok processes>`).

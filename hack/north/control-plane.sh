@@ -38,7 +38,7 @@
 # karavel-volume-scheduler as it is created, and a kube-scheduler runs
 # under that name), GATEWAY_ADVERTISE (127.0.0.1:6443: the address in
 # the gateway's certificate and kubeconfigs, for nodes on other
-# machines; hack/north/nas-node.sh), LEADER (which replica asks to lead,
+# machines), LEADER (which replica asks to lead,
 # default 1; another puts the gateway with the north door and the nodes
 # beside a follower, its Lease calls passed to the leader).
 set -euo pipefail

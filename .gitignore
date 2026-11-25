@@ -5,3 +5,6 @@ hack/*/tidy.log
 hack/*/build.log
 .cargo/config.toml
 research/
+hack/nas-kubelet.sh
+hack/nas-soak.sh
+hack/north/nas-node.sh
