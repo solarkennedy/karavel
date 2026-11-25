@@ -4,6 +4,7 @@ description = "prost types for the Kubernetes API kinds Karavel handles natively
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 prost = { workspace = true }
