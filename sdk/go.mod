@@ -1,4 +1,4 @@
-module karavel/sdk
+module github.com/solarkennedy/karavel/sdk
 
 go 1.26.0
 

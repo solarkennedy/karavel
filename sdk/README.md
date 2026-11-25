@@ -12,10 +12,10 @@ data path; no cgo. Design, the pod comparison and the measurement:
 
 | Package | |
 |---|---|
-| `karavel/sdk` | `Client` (`Dial`, `List`, `Read`, `ReadRing`, `Fetch`, `Batch`), and `Follower` / `Store[T]`: typed stores kept current from the ring, with change handlers and `WaitFor(index)` to read your own writes |
-| `karavel/sdk/kube` | kind codes, stored encodings and keys for Pods, Namespaces, ReplicaSets, Events |
-| `karavel/sdk/replicaset` | the ReplicaSet controller |
-| `karavel/sdk/cmd/karavel-controllers` | runs it: `karavel-controllers --sdk-socket <path> [--burst 2000] [--workers 4] [--events=true]` |
+| `github.com/solarkennedy/karavel/sdk` | `Client` (`Dial`, `List`, `Read`, `ReadRing`, `Fetch`, `Batch`), and `Follower` / `Store[T]`: typed stores kept current from the ring, with change handlers and `WaitFor(index)` to read your own writes |
+| `github.com/solarkennedy/karavel/sdk/kube` | kind codes, stored encodings and keys for Pods, Namespaces, ReplicaSets, Events |
+| `github.com/solarkennedy/karavel/sdk/replicaset` | the ReplicaSet controller |
+| `github.com/solarkennedy/karavel/sdk/cmd/karavel-controllers` | runs it: `karavel-controllers --sdk-socket <path> [--burst 2000] [--workers 4] [--events=true]` |
 
 ```
 cd sdk && go test ./... && go build -o ../target/sdk/karavel-controllers ./cmd/karavel-controllers

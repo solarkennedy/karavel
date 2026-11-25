@@ -12,8 +12,8 @@ import (
 	"os"
 	"time"
 
-	"karavel/sdk"
-	"karavel/sdk/replicaset"
+	"github.com/solarkennedy/karavel/sdk"
+	"github.com/solarkennedy/karavel/sdk/replicaset"
 )
 
 func main() {

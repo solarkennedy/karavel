@@ -33,8 +33,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
 
-	"karavel/sdk"
-	"karavel/sdk/kube"
+	"github.com/solarkennedy/karavel/sdk"
+	"github.com/solarkennedy/karavel/sdk/kube"
 )
 
 type Options struct {

@@ -18,7 +18,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 
-	"karavel/sdk"
+	"github.com/solarkennedy/karavel/sdk"
 )
 
 // Kind codes (crates/karavel-gateway/src/store.rs kind_code: Pod, Node

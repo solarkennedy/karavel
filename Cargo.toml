@@ -13,7 +13,7 @@ members = [
 version = "0.0.0"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/cascade-family/karavel"
+repository = "https://github.com/solarkennedy/karavel"
 
 [workspace.dependencies]
 karavel-k8s-proto = { path = "crates/karavel-k8s-proto" }
