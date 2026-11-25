@@ -150,7 +150,7 @@ crates/karavel-gateway     the kubelet-facing API, the etcd seam, the authentica
 crates/karavel-repl        Raft replication (openraft over TCP, log in RocksDB)
 crates/karavel-k8s-proto   prost types from the vendored Kubernetes protos
 crates/karavel-bench       the binary: gateway, benchmarks, soak, determinism checks
-crates/karavel-rdma        UCX wrapper behind the Transport trait (not on the default path)
+crates/karavel-rdma        placeholder for an RDMA transport (empty; replication uses TCP)
 sdk/                       Go SDK for controllers that run beside the engine
 hack/                      run scripts, test harnesses, fake CRI, cloud runbook
 docs/                      architecture, compatibility, results, per-phase write-ups

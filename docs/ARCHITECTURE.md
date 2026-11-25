@@ -71,6 +71,9 @@ HA story.
   the write path is asking for a latency the system does not offer.
   Admission runs at the north door, a proposer, so it is outside the
   determinism rule for `apply()` (§4) and never on the node path (§6b).
+  *2026-11-25:* as built, the north door is the stock kube-apiserver, whose
+  default admission plugins call webhooks; they are skipped only on the
+  gateway's own paths and the SDK door (COMPATIBILITY §1).
 
 ## 3. Components
 
