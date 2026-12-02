@@ -46,7 +46,34 @@ hosts and every write synced to disk:
 The goal at 1M is 17k pods/s. The 8% shortfall was traced to two
 bottlenecks, both fixed, but the fix has not been measured on the cloud
 machine yet. The whole cloud programme cost about $13. Full write-up:
-[`docs/RESULTS.md`](docs/RESULTS.md).
+[`docs/RESULTS.md`](docs/RESULTS.md). The registration and CPU figures
+were re-confirmed on 2026-12-02 (`docs/RESULTS.md`, last section).
+
+The same three numbers, at 100,000 nodes on one 32-vCPU machine:
+
+```mermaid
+xychart-beta
+    title "Time to 100,000 nodes Ready (seconds, lower is better)"
+    x-axis ["Karavel", "Stock Kubernetes"]
+    y-axis "Seconds" 0 --> 80
+    bar [20, 71]
+```
+
+```mermaid
+xychart-beta
+    title "Pods scheduled and Running (pods/s, higher is better)"
+    x-axis ["Karavel", "Stock Kubernetes"]
+    y-axis "Pods per second" 0 --> 17000
+    bar [16000, 156]
+```
+
+```mermaid
+xychart-beta
+    title "Control-plane CPU at 100k nodes (peak cores, lower is better)"
+    x-axis ["Karavel", "Stock Kubernetes"]
+    y-axis "Peak cores" 0 --> 28
+    bar [2.8, 25.5]
+```
 
 Also measured:
 
