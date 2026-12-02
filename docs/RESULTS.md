@@ -241,6 +241,35 @@ passes it, preemption excepted (`phase1/north-door-2026-11-08.md`,
 per bind, which the pods/s figures above predate
 (`--sched-events=false` reproduces them).
 
+## 2026-12-02 re-run (on-demand fleet, rev 369a8ee)
+
+A cheaper re-run on the quota this account has today. Same
+`c4d-standard-32` core, but the kwok fleet on two `n2-standard-16`
+**on-demand** hosts (the project's preemptible quota is 0), via a new
+`KWOK_SPOT=0` switch in `gcp.sh`. `PROCS=32`, 900 s/phase, durability on.
+
+It re-confirmed the Phase 0 headline on the registration and CPU axes:
+
+| | 2026-12-02 | Phase 0 (2026-10/11) |
+|---|---|---|
+| 100k nodes Ready (cluster harness) | 19.3 s | 18–20 s |
+| 100k nodes Ready (gateway, client-go driver) | 9.1 s | 9.2 s |
+| Lease renewals | 9,922/s of 9,804, gateway 0.40 cores | 9,822/s, 0.42 cores |
+| control-plane peak cores | 3.3 | 2.8 |
+| stock 100k nodes Ready | 74.8 s | 71 s |
+| stock kube-apiserver peak cores | 25.3 | 25.5 |
+| stock pods | 182/s | 156/s |
+
+The pod-throughput axis is **not** representative in this re-run: two
+on-demand hosts cap kwok's Running-status reporting, so the fleet never
+left ~7 of its 32 cores and Karavel sustained only ~1,550 pods/s (and
+committed ~50k of 100k binds before the phase window closed) against
+stock's 182/s. Both are bottlenecked by the small fleet, Karavel still
+~8× stock on identical hardware; the representative pod rate remains
+Phase 0's 15.6k/s on the seven-host fleet. Node registration on the same
+fleet was unaffected (19.3 s), which is why the registration and CPU
+numbers above stand.
+
 ## Reproducing
 
 - Laptop or any Linux box: `cargo build --release -p karavel-bench`

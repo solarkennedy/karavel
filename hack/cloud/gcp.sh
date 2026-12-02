@@ -51,6 +51,7 @@ KWOK_HOSTS=${KWOK_HOSTS:-7}
 CORE_TYPE=${CORE_TYPE:-c4d-highmem-192}
 KWOK_TYPE=${KWOK_TYPE:-c4d-standard-32}
 CORE_SPOT=${CORE_SPOT:-0}
+KWOK_SPOT=${KWOK_SPOT:-1}   # 1: spot load generators (needs PREEMPTIBLE-CPUS quota); 0: on demand
 IMAGE_FAMILY=${IMAGE_FAMILY:-ubuntu-2404-lts-amd64}
 IMAGE_PROJECT=${IMAGE_PROJECT:-ubuntu-os-cloud}
 CORE_BOOT_GB=${CORE_BOOT_GB:-100}
@@ -230,18 +231,20 @@ cmd_up() {
     case "$(status_of "$n")" in
     "") missing+=("$n");;
     TERMINATED|STOPPED) G compute instances start "$n" --zone "$ZONE" --quiet
-       ledger "start\t$n\t$KWOK_TYPE\tSPOT\t$now";;
+       ledger "start\t$n\t$KWOK_TYPE\t$([ "$KWOK_SPOT" = 1 ] && echo SPOT || echo STANDARD)\t$now";;
     *) echo "$n: $(status_of "$n")";;
     esac
   done
   if [ ${#missing[@]} -gt 0 ]; then
-    say "creating ${#missing[@]} spot kwok host(s): ${missing[*]} ($KWOK_TYPE)"
+    local kspot=()
+    [ "$KWOK_SPOT" = 1 ] && kspot=(--provisioning-model=SPOT --instance-termination-action=DELETE)
+    say "creating ${#missing[@]} $([ "$KWOK_SPOT" = 1 ] && echo spot || echo 'on demand') kwok host(s): ${missing[*]} ($KWOK_TYPE)"
     # One call for all of them; a spot capacity error can create some and
     # not others: run `up` again.
     G compute instances create "${missing[@]}" --machine-type="$KWOK_TYPE" --boot-disk-size="${KWOK_BOOT_GB}GB" \
-      --provisioning-model=SPOT --instance-termination-action=DELETE "${common_kwok[@]}" \
+      "${kspot[@]}" "${common_kwok[@]}" \
       || echo "some kwok hosts were not created (spot capacity?); run up again" >&2
-    for n in "${missing[@]}"; do ledger "start\t$n\t$KWOK_TYPE\tSPOT\t$now"; done
+    for n in "${missing[@]}"; do ledger "start\t$n\t$KWOK_TYPE\t$([ "$KWOK_SPOT" = 1 ] && echo SPOT || echo STANDARD)\t$now"; done
   fi
   have=$(list_instances)
   ledger_reconcile "$(awk '{print $1}' <<<"$have")"
