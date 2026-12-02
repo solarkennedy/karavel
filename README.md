@@ -75,10 +75,20 @@ xychart-beta
     bar [2.8, 25.5]
 ```
 
-The middle bar in the pod-throughput chart is
-[k8s-1M](https://bchess.github.io/k8s-1m/) itself: about the same rate as
-Karavel, but reached at 1M nodes on ~8,700 cores, against Karavel's 100k
-nodes on 32.
+```mermaid
+xychart-beta
+    title "Scheduling efficiency (pods/s per core, higher is better)"
+    x-axis ["Karavel", "Stock Kubernetes", "k8s-1M"]
+    y-axis "Pods/s per core" 0 --> 6000
+    bar [5714, 6, 1.5]
+```
+
+The k8s-1M bars are [bchess's original run](https://bchess.github.io/k8s-1m/):
+about the same pod rate as Karavel, but from a ~9,646-core control plane
+(five apiservers, 289 scheduler replicas, etcd) at 1M nodes. Per core,
+Karavel schedules ~5,700 pods/s against stock's ~6 and k8s-1M's ~1.5.
+Karavel and stock are measured at 100k nodes, k8s-1M at 1M, where its
+sharding overhead is highest.
 
 Also measured:
 
