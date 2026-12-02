@@ -62,9 +62,9 @@ xychart-beta
 ```mermaid
 xychart-beta
     title "Pods scheduled and Running (pods/s, higher is better)"
-    x-axis ["Karavel", "Stock Kubernetes"]
+    x-axis ["Karavel", "k8s-1M", "Stock Kubernetes"]
     y-axis "Pods per second" 0 --> 17000
-    bar [16000, 156]
+    bar [16000, 14000, 156]
 ```
 
 ```mermaid
@@ -74,6 +74,11 @@ xychart-beta
     y-axis "Peak cores" 0 --> 28
     bar [2.8, 25.5]
 ```
+
+The middle bar in the pod-throughput chart is
+[k8s-1M](https://bchess.github.io/k8s-1m/) itself: about the same rate as
+Karavel, but reached at 1M nodes on ~8,700 cores, against Karavel's 100k
+nodes on 32.
 
 Also measured:
 
