@@ -31,7 +31,7 @@ kwok; `hack/run-kubelet.sh`, `hack/nas-kubelet.sh`;
 The gateway serves all of that from the state machine (arena, copy-on-write
 index, watch ring, single applier), which on its own sustains 100k
 updates/s of 10 KB pods with flat memory (`cargo run --release -p
-karavel-bench -- state`). See [`docs/phase0/`](docs/phase0/) for results.
+karavel-bench -- state`). See [`docs/phase0/`](phase0/) for results.
 Two replicas fed one log with different batching and reader timing stay
 identical over 2M operations, and a third that writes the log to disk
 and is rebuilt from a snapshot plus the log at every comparison stays
@@ -77,19 +77,19 @@ conformance suite (the 203 tests of the SIGs fake nodes can answer) passes
 every test here that it passes on a stock control plane with the same kwok
 nodes; the four preemption tests were the difference until 2026-11-11,
 when the scheduler learned priority and preemption and they passed
-([`docs/phase1/`](docs/phase1/), `hack/north/e2e.sh`). No Go was written:
+([`docs/phase1/`](phase1/), `hack/north/e2e.sh`). No Go was written:
 the apiserver is the north door, the seam is the one k3s uses.
 
 ## Phase 1b, 2026-11-10: the SDK door
 
  A co-located Go process maps the
 arena and the watch ring read-only and writes in batches through a
-staging region (`karavel-bench gateway --sdk-socket`, [`sdk/`](sdk/)); no
+staging region (`karavel-bench gateway --sdk-socket`, [`sdk/`](../sdk/)); no
 HTTP, no watch stream, no cgo. The ReplicaSet controller is ported onto
 it and writes pods equal field for field to the stock controller's.
 20,000 pods from one ReplicaSet on an 8-core machine: 27 s through
 `kube-controller-manager` and the apiserver, 2 s through the door, at a
-tenth of the CPU ([`docs/phase1b/`](docs/phase1b/), `hack/sdk/bench.sh`).
+tenth of the CPU ([`docs/phase1b/`](phase1b/), `hack/sdk/bench.sh`).
 A write through the door goes around what the apiserver enforces (quota,
 limit ranges, policy admission): `docs/COMPATIBILITY.md` §4.
 
@@ -97,13 +97,13 @@ limit ranges, policy admission): `docs/COMPATIBILITY.md` §4.
 
  The store runs as
 a Raft cluster (`karavel-bench gateway --raft-id ...`,
-[`crates/karavel-repl`](crates/karavel-repl/): openraft over TCP, the log
+[`crates/karavel-repl`](../crates/karavel-repl/): openraft over TCP, the log
 in RocksDB). A write is acknowledged once a quorum has it on disk; every
 replica takes writes and serves reads; Leases and the scheduler follow
 the leader. With three gateways and the leader killed twice under load,
 no acknowledged write was lost and the replicas ended identical, 1.6 s
 without a leader each time (`hack/repl/kill-test.sh`,
-[`docs/phase2/`](docs/phase2/)). Reads are linearizable on every replica,
+[`docs/phase2/`](phase2/)). Reads are linearizable on every replica,
 checked under pauses, kills and loss of quorum (`hack/repl/lincheck.sh`).
 Replicas compare a checksum of their whole state through the log while
 running, and one that differs from the leader stops itself
@@ -115,5 +115,5 @@ mutual TLS when given certificates. A single-node store's directory
 started as a replica is taken over in place, versions kept
 (`hack/repl/import-test.sh`). Not yet: anything measured on more than
 one machine;
-[`docs/TODO.md`](docs/TODO.md) is the work list towards a drop-in
+[`docs/TODO.md`](TODO.md) is the work list towards a drop-in
 replacement.
