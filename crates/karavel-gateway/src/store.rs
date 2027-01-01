@@ -3216,9 +3216,11 @@ impl Store {
             logged.map_err(|e| Self::api_err(&KINDS[LEASE], &key.name, e))?;
             // Otherwise this replica stopped leading and leads again, with a
             // map it rebuilt from a log that has this transition, and may
-            // have later ones of the same Lease.
-            if map < leases.first.load(SeqCst) {
-                return Err(ApiError::unavailable("leader changed".into()));
+            // have later ones of the same Lease. This one was made all the
+            // same; its version is one from before all that are in the map.
+            let first = leases.first.load(SeqCst);
+            if map < first {
+                return Ok(build(first));
             }
             Ok(Self::lease_publish(
                 &leases, &stats, &mut shard, &skey, ty, build,
@@ -5854,14 +5856,21 @@ mod tests {
             let v = taken_over(&s.lease_get("default", "take").unwrap(), "b");
             put_lease(&s, "take", &v, "b").await.unwrap();
 
-            // A create is logged, and its request hears of it only after
-            // the map was rebuilt with the Lease and that one deleted.
+            // A create and a takeover are logged, and their requests hear of
+            // it only after the map was rebuilt with both, and the created
+            // Lease deleted. Both happened, and say so, at a version that
+            // no Lease has now.
             let late = s.create_as(LEASE, "default", held_lease("late", "a"), None);
-            let mut late = std::pin::pin!(late);
+            let v = taken_over(&s.lease_get("default", "take").unwrap(), "c");
+            let take = put_lease(&s, "take", &v, "c");
+            let (mut late, mut take) = (std::pin::pin!(late), std::pin::pin!(take));
             assert!(futures_util::poll!(late.as_mut()).is_pending());
+            assert!(futures_util::poll!(take.as_mut()).is_pending());
             std::thread::scope(|scope| {
                 scope.spawn(|| {
-                    while logged_lease(&s, "late").is_none() {
+                    while logged_lease(&s, "late").is_none()
+                        || logged_lease(&s, "take").unwrap()["spec"]["holderIdentity"] != "c"
+                    {
                         std::thread::yield_now();
                     }
                     s.leases
@@ -5871,8 +5880,27 @@ mod tests {
                         .unwrap();
                 });
             });
-            assert_eq!(late.await.expect_err("into a later map").code, 503);
+            let (late, take) = (late.await.unwrap(), take.await.unwrap());
             assert!(s.lease_get("default", "late").is_none());
+            let now = s.lease_get("default", "take").unwrap();
+            assert!(late.rv < now.rv && take.rv < now.rv);
+            let stale = put_lease(&s, "take", &taken_over(&take, "d"), "d").await;
+            assert_eq!(stale.expect_err("at a version that is gone").code, 409);
+            put_lease(&s, "take", &taken_over(&now, "d"), "d")
+                .await
+                .unwrap();
+
+            // The next map waits for what the applier took from this one.
+            s.leases.proposing.store(true, SeqCst);
+            s.leading.store(false, Relaxed);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!s.leading(), "rebuilt with a change on its way to the log");
+            s.leases.proposing.store(false, SeqCst);
+            let t0 = Instant::now();
+            while !s.leading() {
+                assert!(t0.elapsed() < Duration::from_secs(20), "no leader");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         });
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
