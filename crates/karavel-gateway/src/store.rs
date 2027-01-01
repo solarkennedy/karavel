@@ -3146,18 +3146,19 @@ impl Store {
                     expected_rv: Some(0),
                     bytes,
                 };
-                self.enqueue(op, Some(map))
+                self.enqueue(op, Some(map)).map(|logged| (logged, map))
             }
-        }
-        .map_err(|e| Self::api_err(&KINDS[LEASE], &key.name, e))?;
-        self.lease_finish(&key, logged, None, EventType::Added, |rv| {
+        };
+        let (logged, map) = logged.map_err(|e| Self::api_err(&KINDS[LEASE], &key.name, e))?;
+        self.lease_finish(&key, logged, map, None, EventType::Added, |rv| {
             Self::encode_obj(LEASE, v, rv, writer, None)
         })
         .await
     }
 
     /// Wait for a transition of a Lease to be logged, then put it in the
-    /// map. `old`: the Lease it changes, marked as being logged.
+    /// map. `map`: a version from the map it was checked against. `old`: the
+    /// Lease it changes, marked as being logged.
     ///
     /// On a task of its own: a client that goes away drops its request,
     /// and what is in the log by then has to be in the map too.
@@ -3165,6 +3166,7 @@ impl Store {
         &self,
         key: &Key,
         logged: Logged,
+        map: u64,
         old: Option<Arc<Obj>>,
         ty: EventType,
         build: impl FnOnce(u64) -> Arc<Obj> + Send + 'static,
@@ -3180,10 +3182,10 @@ impl Store {
                 old.logging.store(false, Relaxed);
             }
             logged.map_err(|e| Self::api_err(&KINDS[LEASE], &key.name, e))?;
-            // Another one in its place only if this replica stopped
-            // leading and leads again, with a map it rebuilt from a log
-            // that has this transition.
-            if shard.get(&skey).map(Arc::as_ptr) != old.as_ref().map(Arc::as_ptr) {
+            // Otherwise this replica stopped leading and leads again, with a
+            // map it rebuilt from a log that has this transition, and may
+            // have later ones of the same Lease.
+            if map < leases.first.load(SeqCst) {
                 return Err(ApiError::unavailable("leader changed".into()));
             }
             Ok(Self::lease_publish(
@@ -3350,7 +3352,7 @@ impl Store {
             Ok(transition) => transition,
             Err(renewed) => return Ok(renewed),
         };
-        self.lease_finish(&key, logged, Some(old), EventType::Modified, |rv| {
+        self.lease_finish(&key, logged, old.rv, Some(old), EventType::Modified, |rv| {
             Self::encode_obj(LEASE, next, rv, writer, None)
         })
         .await
@@ -3402,9 +3404,15 @@ impl Store {
         });
         let (logged, old) = taken.await?;
         let gone = old.clone();
-        self.lease_finish(&key, logged, Some(old), EventType::Deleted, move |rv| {
-            gone.with_rv(rv, gone.writer.clone())
-        })
+        let map = old.rv;
+        self.lease_finish(
+            &key,
+            logged,
+            map,
+            Some(old),
+            EventType::Deleted,
+            move |rv| gone.with_rv(rv, gone.writer.clone()),
+        )
         .await
     }
 
@@ -5711,6 +5719,26 @@ mod tests {
             }
             let v = taken_over(&s.lease_get("default", "take").unwrap(), "b");
             put_lease(&s, "take", &v, "b").await.unwrap();
+
+            // A create is logged, and its request hears of it only after
+            // the map was rebuilt with the Lease and that one deleted.
+            let late = s.create_as(LEASE, "default", held_lease("late", "a"), None);
+            let mut late = std::pin::pin!(late);
+            assert!(futures_util::poll!(late.as_mut()).is_pending());
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while logged_lease(&s, "late").is_none() {
+                        std::thread::yield_now();
+                    }
+                    s.leases
+                        .retire_map(s.leases.rv.load(Relaxed) >> LEASE_TERM_SHIFT);
+                    Store::reload_leases(&s.reader, &s.leases);
+                    rt().block_on(s.delete(LEASE, "default", "late", None))
+                        .unwrap();
+                });
+            });
+            assert_eq!(late.await.expect_err("into a later map").code, 503);
+            assert!(s.lease_get("default", "late").is_none());
         });
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
