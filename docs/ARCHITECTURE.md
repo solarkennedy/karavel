@@ -202,23 +202,26 @@ than evaluating time themselves.
 k8s-1M's largest write source is Lease renewal: 1M nodes every 10 s is 100k
 writes/s, and that one number sets upstream's cluster size limit. Nodes still
 send them — stock kubelet and kwok PUT a Lease every 10 s — but the gateway
-(§6b) turns the PUT into a heartbeat: renewals are **never log entries**. The
-leader keeps liveness in a timer wheel over 1M nodes, outside the arena. Followers do
-not need it: on leader change the new leader starts a fresh grace period for
-every node, which is also what makes failover deterministic.
+(§6b) turns a PUT that changes only `renewTime` into a heartbeat: renewals
+are **never log entries**. The leader keeps liveness in a timer wheel over
+1M nodes, outside the arena. Followers do not need it: on leader change the
+new leader starts a fresh grace period for every node, which is also what
+makes failover deterministic.
 
 The `coordination.v1.Lease` object is **virtual**: synthesized on read from
 soft state so `kubectl get lease`, kubelet's own get-then-update, and
 node-lifecycle logic still work, with `resourceVersion` equal to the index of
 the last logged transition. The PUT returns the synthesized object with a
 fresh `resourceVersion`, which is all the client checks. The Lease's
-*creation and deletion* are transitions and are logged, so the object
-survives a restart with its last logged contents and a stale `renewTime`,
-exactly as after an apiserver restart; only the renewals between are
-soft. (Found the hard way, 2026-10-25: with the whole Lease soft, every
-one vanished at a gateway restart, and kwok, which creates its Lease once
-and only ever updates it, got 404 on every renewal for the rest of its
-life; `phase0/soak`.)
+creation, its deletion and every write that changes *more than
+`renewTime`* are transitions and are logged, so the object survives a
+restart or a failover with its holder and a stale `renewTime`; only the
+renewals between are soft. The holder matters beyond nodes: leader
+election is a Lease changing hands, and one that went back to its
+previous holder takes the lead from a healthy one. (Found the hard way,
+2026-10-25: with the whole Lease soft, every one vanished at a gateway
+restart, and kwok, which creates its Lease once and only ever updates it,
+got 404 on every renewal for the rest of its life; `phase0/soak`.)
 
 Delivery of renewals is **routed, not filtered**. Every kwok process
 watches all Leases with no selector, so a renewal delivered to every
@@ -229,7 +232,7 @@ gateway instead keeps a queue per node identity and sends each renewal
 to its holder's queue only, under the lock that assigns the version, so
 each queue is in version order; a watch from a non-node identity gets the
 whole stream from a separate channel that costs nothing while nobody
-listens. The holder is persisted with the Lease's creation as an unknown
+listens. The holder is persisted with each transition as an unknown
 protobuf field in the logged bytes, invisible to clients, so after a
 restart each kwok process's watch at `resourceVersion=0` (what client-go
 sends after a dropped connection, expecting the full state) replays
@@ -812,7 +815,7 @@ Served natively by the gateway, in both protobuf and JSON content types:
 
 | Kind | Verbs a node uses | Rate at 1M nodes | Handling |
 |---|---|---|---|
-| `Lease` (`kube-node-lease`) | create, get, update; list, watch (kwok only) | 100k/s | **heartbeat**: never a log entry; updates the leader's timer wheel (§4). Lease is virtual; get synthesizes it. kwok's Lease informer has no selector, so a renewal event is delivered only to the principal that last wrote the Lease; creates and deletes to all (implemented; 8 kwok processes: 8.3 → 1.3 events per renewal, `docs/phase0/kwok-2026-10-22.md`) |
+| `Lease` (`kube-node-lease`) | create, get, update; list, watch (kwok only) | 100k/s | **heartbeat**: a renewal is never a log entry; it updates the leader's timer wheel (§4). Lease is virtual; get synthesizes it. kwok's Lease informer has no selector, so a renewal event is delivered only to the principal that last wrote the Lease; creates and deletes to all (implemented; 8 kwok processes: 8.3 → 1.3 events per renewal, `docs/phase0/kwok-2026-10-22.md`) |
 | `Node` | create, get, watch (own), patch/update status | status ~1.65k/s (kwok), on change (kubelet) | log entry; `status.images` to the slow-path blob |
 | `Pod` | list, watch (`spec.nodeName=` field selector), get, create/delete (mirror pods), patch status | status: one per transition; watch: per binding | status patches coalesced by the applier; watch served from the `spec.nodeName` index as a log cursor |
 | `ServiceAccount` token subresource | create | one per pod with a projected token (kubelet only; kwok never) | proxied to the north door initially; it is a JWT signature and moves into the gateway if the proxy rate matters |
