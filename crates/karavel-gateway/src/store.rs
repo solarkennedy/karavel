@@ -217,6 +217,9 @@ pub struct Obj {
     /// the log, and no other write of it is taken until that is done.
     /// Set and read under the Lease's shard lock.
     logging: AtomicBool,
+    /// Leases only: where `json` has the version, if it is the text of a
+    /// renewal as its client sent it. 0 if it is not.
+    version_at: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -242,10 +245,18 @@ impl Obj {
             created: Instant::now(),
             writer: None,
             logging: AtomicBool::new(false),
+            version_at: 0,
         })
     }
 
-    fn new_json(kind: usize, rv: u64, meta: Meta, json: Bytes, writer: Writer) -> Arc<Obj> {
+    fn new_json(
+        kind: usize,
+        rv: u64,
+        meta: Meta,
+        json: Bytes,
+        writer: Writer,
+        version_at: usize,
+    ) -> Arc<Obj> {
         let cell = OnceLock::new();
         let _ = cell.set(json);
         Arc::new(Obj {
@@ -257,6 +268,7 @@ impl Obj {
             created: Instant::now(),
             writer,
             logging: AtomicBool::new(false),
+            version_at,
         })
     }
 
@@ -280,6 +292,7 @@ impl Obj {
             created: self.created,
             writer,
             logging: AtomicBool::new(false),
+            version_at: 0,
         })
     }
 
@@ -608,6 +621,19 @@ fn find(b: &[u8], what: &[u8]) -> Option<usize> {
         .windows(what.len())
         .position(|w| w[0] == what[0] && w == what)?;
     Some(at + what.len())
+}
+
+/// Whether the version at `body[rv]` is the Lease's own: with another one
+/// there, `body` would say what it says now, which is `sent`, but for
+/// `metadata.resourceVersion`.
+fn is_version_at(body: &[u8], rv: std::ops::Range<usize>, sent: &Value) -> bool {
+    let (mut other, mut want) = (body.to_vec(), sent.clone());
+    other.splice(rv, *b"0");
+    let Some(own) = want.pointer_mut("/metadata/resourceVersion") else {
+        return false;
+    };
+    *own = Value::from("0");
+    serde_json::from_slice::<Value>(&other).is_ok_and(|other| other == want)
 }
 
 /// [`is_renewal`] without decoding anything, for a client that writes the
@@ -1498,7 +1524,7 @@ impl Store {
         let meta = serde_json::from_slice::<Value>(&json)
             .map(|v| Self::extract_meta(&KINDS[LEASE], &v))
             .unwrap_or_default();
-        Obj::new_json(LEASE, rv, meta, json, writer)
+        Obj::new_json(LEASE, rv, meta, json, writer, 0)
     }
 
     /// The last resort behind the forwarding at the doors: a Lease call
@@ -1659,7 +1685,7 @@ impl Store {
         let json = Bytes::from(serde_json::to_vec(&v).expect("json encode"));
         match bytes {
             Some(b) => Obj::new_proto(k, rv, meta, b, Some(json)),
-            None => Obj::new_json(k, rv, meta, json, writer),
+            None => Obj::new_json(k, rv, meta, json, writer, 0),
         }
     }
 
@@ -3478,21 +3504,27 @@ impl Store {
         let Some(old) = shard.get(&skey).cloned() else {
             return Some(Err(ApiError::not_found(&format!("leases \"{name}\""))));
         };
-        if sent != old.rv {
-            self.stats.conflicts.fetch_add(1, Relaxed);
-            self.lease_resync(&old, &writer);
-            return Some(Err(ApiError::conflict(format!(
-                "Operation cannot be fulfilled on leases \"{name}\": the object has been modified; please apply your changes to the latest version and try again"
-            ))));
-        }
-        if old.logging.load(Relaxed) {
-            return None;
-        }
         let stored = old.json();
-        if !is_renewal_text(&stored, body, p..end) {
-            let mut current: Value = serde_json::from_slice(&stored).expect("stored json");
-            let sent: Value = serde_json::from_slice(body).ok()?;
-            sent.as_object()?;
+        let same = sent == old.rv && p == old.version_at;
+        if !(same && !old.logging.load(Relaxed) && is_renewal_text(&stored, body, p..end)) {
+            let decoded: Value = serde_json::from_slice(body).ok()?;
+            if !is_version_at(body, p..end, &decoded) {
+                return None;
+            }
+            if sent != old.rv {
+                self.stats.conflicts.fetch_add(1, Relaxed);
+                self.lease_resync(&old, &writer);
+                return Some(Err(ApiError::conflict(format!(
+                "Operation cannot be fulfilled on leases \"{name}\": the object has been modified; please apply your changes to the latest version and try again"
+                ))));
+            }
+            if old.logging.load(Relaxed) {
+                return None;
+            }
+            let (sent, mut current) = (
+                decoded,
+                serde_json::from_slice(&stored).expect("stored json"),
+            );
             // The body is kept as it came, and what it says of the Lease's
             // identity would be logged with the next transition.
             self.lease_identity(ns, name, &mut current);
@@ -3520,7 +3552,7 @@ impl Store {
                 out.extend_from_slice(&body[..p]);
                 out.extend_from_slice(rv_s.as_bytes());
                 out.extend_from_slice(&body[end..]);
-                Obj::new_json(LEASE, rv, old.meta.clone(), Bytes::from(out), writer)
+                Obj::new_json(LEASE, rv, old.meta.clone(), Bytes::from(out), writer, p)
             },
         );
         Some(Ok(obj))
@@ -5650,6 +5682,78 @@ mod tests {
             }
             let o = s.lease_get("default", "l").unwrap();
             put_lease(&s, "l", &taken_over(&o, "b"), "b").await.unwrap();
+        });
+    }
+
+    /// The text of a renewal is kept with the new version written over
+    /// the one it was sent with, so that has to be the Lease's own: not
+    /// one in an annotation, or in metadata that a second one replaces.
+    #[test]
+    fn a_renewal_has_its_version_where_a_lease_has_it() {
+        let s = Store::new();
+        rt().block_on(async {
+            let text = |o: &Obj| String::from_utf8(o.json().to_vec()).unwrap();
+            type Edit = fn(&str, &Value) -> String;
+            let cases: [(&str, Edit); 6] = [
+                ("5", |t, _| t.into()),
+                ("5", |t, v| {
+                    let rv = &v["metadata"]["resourceVersion"];
+                    t.replacen(
+                        r#""resourceVersion":"5""#,
+                        &format!(r#""resourceVersion":{rv}"#),
+                        1,
+                    )
+                }),
+                ("1\"q", |t, v| {
+                    let rv = v["metadata"]["resourceVersion"].as_str().unwrap();
+                    t.replacen(r#":"1\"q""#, &format!(r#":"{rv}"q""#), 1)
+                }),
+                ("", |_, v| {
+                    let (rv, spec) = (&v["metadata"]["resourceVersion"], &v["spec"]);
+                    format!(r#"{{"metadata":[{{"resourceVersion":{rv}}}],"spec":{spec}}}"#)
+                }),
+                ("", |_, v| {
+                    let (rv, spec) = (&v["metadata"]["resourceVersion"], &v["spec"]);
+                    format!(
+                        r#"{{"metadata":{{"resourceVersion":{rv}}},"metadata":5,"spec":{spec}}}"#
+                    )
+                }),
+                ("", |_, v| {
+                    let (md, spec) = (&v["metadata"], &v["spec"]);
+                    format!(r#"{{"metadata":{md},"metadata":{md},"spec":{spec}}}"#)
+                }),
+            ];
+            for (i, (annotation, body)) in cases.into_iter().enumerate() {
+                let name = format!("l{i}");
+                let mut v = held_lease(&name, "a");
+                if !annotation.is_empty() {
+                    v["metadata"]["annotations"] = json!({"resourceVersion": annotation});
+                }
+                let o = s.create_as(LEASE, "default", v, None).await.unwrap();
+                let v = serde_json::from_slice(&o.json()).unwrap();
+                let body = body(&text(&o), &v);
+                // As the server takes a PUT: the short path, then the other.
+                let r = match s.renew_lease("default", &name, body.as_bytes()) {
+                    Some(r) => r,
+                    None => match serde_json::from_str(&body) {
+                        Ok(v) => put_lease(&s, &name, &v, "a").await,
+                        Err(e) => Err(ApiError::bad_request(e.to_string())),
+                    },
+                };
+                if i == 0 {
+                    r.expect("a renewal as the Lease was read");
+                }
+                let now = s.lease_get("default", &name).unwrap();
+                let v: Value = serde_json::from_slice(&now.json()).expect(&body);
+                assert_eq!(v["metadata"]["name"], *name, "{body}");
+                assert_eq!(
+                    v["metadata"]["resourceVersion"],
+                    now.rv.to_string(),
+                    "{body}"
+                );
+                let taken = taken_over(&now, "b");
+                put_lease(&s, &name, &taken, "b").await.unwrap();
+            }
         });
     }
 
