@@ -2552,6 +2552,12 @@ impl Store {
             }
             current
         };
+        let md = current.get("metadata");
+        if md.is_some_and(|md| !md.is_object() && !md.is_null()) {
+            return Err(ApiError::bad_request(
+                "invalid patch: metadata is not an object".into(),
+            ));
+        }
         current["metadata"]["uid"] = saved_meta.0;
         current["metadata"]["creationTimestamp"] = saved_meta.1;
         current["kind"] = Value::String(kind.kind.to_string());
@@ -5620,6 +5626,30 @@ mod tests {
             let taken = taken_over(&o, "b");
             put_lease(&s, "l", &taken, "b").await.unwrap();
             assert_eq!(logged_lease(&s, "l").unwrap()["metadata"]["uid"], own);
+        });
+    }
+
+    /// A patch whose result has no metadata to speak of is refused, and
+    /// does not take the Lease's shard down with it.
+    #[test]
+    fn a_patch_leaves_an_object_its_metadata() {
+        let s = Store::new();
+        rt().block_on(async {
+            s.create_as(LEASE, "default", held_lease("l", "a"), None)
+                .await
+                .unwrap();
+            let merge = "application/merge-patch+json";
+            let json = "application/json-patch+json";
+            for (kind, patch) in [
+                (merge, r#"{"metadata":5}"#),
+                (merge, r#"{"metadata":[1]}"#),
+                (json, r#"[{"op":"replace","path":"/metadata","value":"s"}]"#),
+            ] {
+                let r = s.patch(LEASE, "default", "l", kind, patch.as_bytes(), false);
+                assert_eq!(r.await.expect_err(patch).code, 400);
+            }
+            let o = s.lease_get("default", "l").unwrap();
+            put_lease(&s, "l", &taken_over(&o, "b"), "b").await.unwrap();
         });
     }
 
