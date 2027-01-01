@@ -32,7 +32,10 @@ use prost::Message;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Relaxed, SeqCst},
+};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{broadcast, oneshot, watch};
@@ -677,6 +680,10 @@ struct Leases {
     shards: Vec<Mutex<HashMap<String, Arc<Obj>>>>,
     publish: Mutex<LeasePub>,
     rv: AtomicU64,
+    /// The lowest version of the map as it was last rebuilt.
+    first: AtomicU64,
+    /// The applier has changes checked against the map and not logged.
+    proposing: AtomicBool,
     /// On a replica that is not leading: the highest Lease version it
     /// has seen come back from the leader, which is what it knows of
     /// the Lease version space.
@@ -703,6 +710,8 @@ impl Leases {
                 compacted_rv: 0,
             }),
             rv: AtomicU64::new(rv),
+            first: AtomicU64::new(0),
+            proposing: AtomicBool::new(false),
             seen: AtomicU64::new(0),
         }
     }
@@ -715,6 +724,18 @@ impl Leases {
     /// million nodes).
     fn enter_term(&self, term: u64) {
         self.rv.fetch_max(term << LEASE_TERM_SHIFT, Relaxed);
+    }
+
+    /// Before a leader rebuilds its map: nothing checked against the one
+    /// it has is proposed from here on. False while the applier still has
+    /// some on their way to the log.
+    fn retire_map(&self, term: u64) -> bool {
+        self.enter_term(term);
+        let first = self.rv.fetch_add(1, Relaxed) + 1;
+        // The applier sets `proposing` and then reads `first`: one of the
+        // two sees what the other wrote.
+        self.first.store(first, SeqCst);
+        !self.proposing.load(SeqCst)
     }
 
     /// Let go of every Lease watcher: their streams end and they come
@@ -832,11 +853,12 @@ type Logged = oneshot::Receiver<Result<u64, ApplyError>>;
 
 struct Pending {
     op: Op,
-    /// For a Lease's op: the term of the Lease map it was checked against
-    /// (`lease_term`). A replica proposes it in that term, as the leader,
-    /// or not at all: any other leader has a map of its own, which would
-    /// not learn of it.
-    term: Option<u64>,
+    /// For a Lease's op: a version from the Lease map it was checked
+    /// against. A replica proposes it as the leader, in the term of that
+    /// map and while that is its map, or not at all: any other map, a
+    /// later leader's or one this leader has rebuilt, would not learn of
+    /// it.
+    map: Option<u64>,
     reply: oneshot::Sender<Result<u64, ApplyError>>,
 }
 
@@ -1041,28 +1063,33 @@ fn applier(
 /// replicated state machine that logs and applies it, here and on every
 /// other replica. A batch that found no leader, or whose leader changed
 /// under it, answers every waiter `Unavailable`. So does a Lease's op if
-/// this replica does not lead, or leads in another term than it did when
-/// it took it (`Pending::term`); the rest of its batch goes on.
-fn applier_repl(node: Arc<karavel_repl::Node>, rx: mpsc::Receiver<Pending>, batch: usize) {
+/// this replica does not lead, or its Lease map is no longer the one it
+/// was checked against (`Pending::map`); the rest of its batch goes on.
+fn applier_repl(
+    node: Arc<karavel_repl::Node>,
+    leases: Arc<Leases>,
+    rx: mpsc::Receiver<Pending>,
+    batch: usize,
+) {
     use karavel_repl::ProposeError;
     type Reply = (oneshot::Sender<Result<u64, ApplyError>>, Option<u64>);
     let mut ops = Vec::with_capacity(batch);
     let mut replies = Vec::with_capacity(batch);
     while let Ok(p) = rx.recv() {
         ops.push(p.op);
-        replies.push((p.reply, p.term));
+        replies.push((p.reply, p.map));
         while ops.len() < batch {
             match rx.try_recv() {
                 Ok(p) => {
                     ops.push(p.op);
-                    replies.push((p.reply, p.term));
+                    replies.push((p.reply, p.map));
                 }
                 Err(_) => break,
             }
         }
-        let refuse = |ops: &mut Vec<Op>, replies: &mut Vec<Reply>, stays: Option<u64>| {
+        let refuse = |ops: &mut Vec<Op>, replies: &mut Vec<Reply>, stays: &dyn Fn(u64) -> bool| {
             for i in (0..ops.len()).rev() {
-                if replies[i].1.is_some() && replies[i].1 != stays {
+                if replies[i].1.is_some_and(|rv| !stays(rv)) {
                     ops.remove(i);
                     let why = ApplyError::Unavailable("leader changed");
                     let _ = replies.remove(i).0.send(Err(why));
@@ -1070,12 +1097,18 @@ fn applier_repl(node: Arc<karavel_repl::Node>, rx: mpsc::Receiver<Pending>, batc
             }
         };
         let mut r = Err(ProposeError::NotLeading);
-        if replies.iter().any(|(_, term)| term.is_some()) {
-            refuse(&mut ops, &mut replies, Some(node.status().term));
+        if replies.iter().any(|(_, map)| map.is_some()) {
+            leases.proposing.store(true, SeqCst);
+            let first = leases.first.load(SeqCst);
+            let term = node.status().term;
+            refuse(&mut ops, &mut replies, &|rv| {
+                rv >= first && rv >> LEASE_TERM_SHIFT == term
+            });
             r = node.propose_here(&ops);
+            leases.proposing.store(false, SeqCst);
         }
         if matches!(r, Err(ProposeError::NotLeading)) {
-            refuse(&mut ops, &mut replies, None);
+            refuse(&mut ops, &mut replies, &|_| false);
             r = node.propose(&ops);
         }
         match r {
@@ -1156,9 +1189,11 @@ fn leadership(
             }
         } else if is && !leading.load(Relaxed) {
             let term = node.status().term;
-            if node.propose(&[]).is_ok() && node.is_leader() {
+            // What the applier is proposing from the map there was has to
+            // be in the log before the next one is built from it.
+            let settled = leases.retire_map(term);
+            if settled && node.propose(&[]).is_ok() && node.is_leader() {
                 led = term;
-                leases.enter_term(term);
                 Store::reload_leases(&reader, &leases);
                 confirmed = Instant::now();
                 leading.store(true, Relaxed);
@@ -1307,17 +1342,18 @@ impl Store {
     ) -> Store {
         let (tx, rx) = mpsc::channel();
         let batch = o.batch.max(1);
-        let n = node.clone();
+        let leases = Arc::new(Leases::empty(epoch_ms));
+        let (n, l) = (node.clone(), leases.clone());
         let applier = std::thread::Builder::new()
             .name("applier".into())
-            .spawn(move || applier_repl(n, rx, batch))
+            .spawn(move || applier_repl(n, l, rx, batch))
             .expect("applier thread");
         Self::assemble(Parts {
             reader,
             tx,
             applier,
             applied: node.applied(),
-            leases: Arc::new(Leases::empty(epoch_ms)),
+            leases,
             node: Some(node),
             unsafe_local_reads: o.unsafe_local_reads,
             stats,
@@ -1692,9 +1728,9 @@ impl Store {
 
     /// Put `op` in the applier's queue, which keeps the order of the
     /// calls. The answer comes once it is logged and applied, or not.
-    fn enqueue(&self, op: Op, term: Option<u64>) -> Result<Logged, ApplyError> {
+    fn enqueue(&self, op: Op, map: Option<u64>) -> Result<Logged, ApplyError> {
         let (reply, rx) = oneshot::channel();
-        match self.queue().send(Pending { op, term, reply }) {
+        match self.queue().send(Pending { op, map, reply }) {
             Ok(()) => Ok(rx),
             Err(_) => Err(ApplyError::Decode("applier stopped")),
         }
@@ -1983,7 +2019,7 @@ impl Store {
                         .queue()
                         .send(Pending {
                             op,
-                            term: None,
+                            map: None,
                             reply,
                         })
                         .is_err()
@@ -2054,7 +2090,7 @@ impl Store {
                 .queue()
                 .send(Pending {
                     op,
-                    term: None,
+                    map: None,
                     reply,
                 })
                 .is_err()
@@ -2125,7 +2161,7 @@ impl Store {
                 .queue()
                 .send(Pending {
                     op,
-                    term: None,
+                    map: None,
                     reply,
                 })
                 .is_err()
@@ -3098,9 +3134,9 @@ impl Store {
         let logged = {
             // Looked at again as it is queued: behind another create and
             // that one's delete, its answer would find the Lease still
-            // there. The term first, so that it is not a later map's.
+            // there. The version first, so that it is not a later map's.
             let shard = self.leases.shard(&skey).lock().unwrap();
-            let term = self.leases.rv.load(Relaxed) >> LEASE_TERM_SHIFT;
+            let map = self.leases.rv.load(Relaxed);
             self.lease_gate()?;
             if shard.contains_key(&skey) {
                 Err(ApplyError::AlreadyExists { current: 0 })
@@ -3110,7 +3146,7 @@ impl Store {
                     expected_rv: Some(0),
                     bytes,
                 };
-                self.enqueue(op, Some(term))
+                self.enqueue(op, Some(map))
             }
         }
         .map_err(|e| Self::api_err(&KINDS[LEASE], &key.name, e))?;
@@ -3192,7 +3228,7 @@ impl Store {
             self.reader.entry(&Self::key(LEASE, ns, name)).map(|e| e.rv)
         };
         let logged = self
-            .enqueue(op(rv.or(Some(0))), Some(old.rv >> LEASE_TERM_SHIFT))
+            .enqueue(op(rv.or(Some(0))), Some(old.rv))
             .map_err(|e| Self::api_err(&KINDS[LEASE], name, e))?;
         old.logging.store(true, Relaxed);
         Ok(logged)
@@ -4055,7 +4091,7 @@ impl Store {
                 .queue()
                 .send(Pending {
                     op,
-                    term: None,
+                    map: None,
                     reply,
                 })
                 .is_ok();
@@ -5608,6 +5644,78 @@ mod tests {
         });
     }
 
+    /// A leader that could not reach the others for a second rebuilds its
+    /// map, in the same term if nobody else was elected. A change checked
+    /// against the map before that, and still queued, must not be logged:
+    /// the new map would not learn of it.
+    #[test]
+    fn a_rebuilt_map_gets_no_changes_from_the_old_one() {
+        let dir = std::env::temp_dir().join(format!("karavel-rebuilt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listen.local_addr().unwrap().to_string();
+        drop(listen);
+        let s = Store::with_opts(StoreOpts {
+            capacity: 4096,
+            arena_chunk_bytes: 1 << 22,
+            arena_chunks: 16,
+            ring_capacity: 1 << 10,
+            data_dir: Some(dir.clone()),
+            fsync: false,
+            repl: Some(Replica {
+                id: 1,
+                listen: addr.clone(),
+                peers: BTreeMap::from([(1, addr)]),
+                keep_entries: None,
+                check_ms: None,
+                join: false,
+                tls: None,
+            }),
+            ..StoreOpts::default()
+        });
+        let t0 = Instant::now();
+        while !s.leading() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "no leader");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        rt().block_on(async {
+            for n in ["take", "delete"] {
+                s.create_as(LEASE, "default", held_lease(n, "a"), None)
+                    .await
+                    .unwrap();
+            }
+            let v = taken_over(&s.lease_get("default", "take").unwrap(), "b");
+            // What the leadership thread does first. From here on the map
+            // is the old one.
+            let old = s.leases.rv.load(Relaxed);
+            s.leases.retire_map(old >> LEASE_TERM_SHIFT);
+            let take = put_lease(&s, "take", &v, "b").await;
+            let delete = s.delete(LEASE, "default", "delete", None).await;
+            for r in [take, delete] {
+                assert_eq!(r.expect_err("from the old map").code, 503);
+            }
+            let create = Op::Put {
+                key: Store::key(LEASE, "default", "create"),
+                expected_rv: Some(0),
+                bytes: Store::to_bytes(&KINDS[LEASE], &held_lease("create", "b")).unwrap(),
+            };
+            let create = s.enqueue(create, Some(old)).unwrap().await.unwrap();
+            assert!(matches!(create, Err(ApplyError::Unavailable(_))));
+            Store::reload_leases(&s.reader, &s.leases);
+            let holder = |v: Option<Value>| v.map(|v| v["spec"]["holderIdentity"].clone());
+            for n in ["take", "delete", "create"] {
+                let seen = s
+                    .lease_get("default", n)
+                    .map(|o| serde_json::from_slice(&o.json()).unwrap());
+                assert_eq!(holder(seen), holder(logged_lease(&s, n)), "{n}");
+            }
+            let v = taken_over(&s.lease_get("default", "take").unwrap(), "b");
+            put_lease(&s, "take", &v, "b").await.unwrap();
+        });
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// For up to a second a leader that was replaced goes on answering
     /// for Leases. What it sends to the log must not arrive there: the
     /// new leader would log it and not know, and its Lease would have one
@@ -5671,9 +5779,17 @@ mod tests {
             }
             // `old` as it is in that second: a map from when it led, and
             // the belief that it does.
-            Store::reload_leases(&old.reader, &old.leases);
-            let v = taken_over(&old.lease_get("default", "take").unwrap(), "b");
-            for what in 0..3 {
+            let term = old.node.as_ref().unwrap().status().term;
+            // From an earlier term, and then from this one, which a
+            // replica can be in and not lead.
+            for (term, what) in [term - 1, term]
+                .into_iter()
+                .flat_map(|t| (0..3).map(move |w| (t, w)))
+            {
+                let first = term << LEASE_TERM_SHIFT;
+                old.leases.rv.store(first, Relaxed);
+                Store::reload_leases(&old.reader, &old.leases);
+                let v = taken_over(&old.lease_get("default", "take").unwrap(), "b");
                 old.leading.store(true, Relaxed);
                 let r = match what {
                     0 => put_lease(old, "take", &v, "b").await,
