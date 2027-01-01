@@ -506,6 +506,8 @@ pub fn kind_index(code: u8) -> Option<usize> {
 /// opened: identified watchers resume from their own keys and never see
 /// 410. At 100k renewals/s this is 2.6 s of events.
 const HISTORY: usize = 1 << 18;
+/// What the store gives a Lease as it is created, and keeps.
+const LEASE_IDENTITY: [&str; 2] = ["uid", "creationTimestamp"];
 /// A replica's Lease versions have its term above this bit.
 const LEASE_TERM_SHIFT: u32 = 44;
 /// Shards of the lease map. The long walks (a list, the lifecycle sweep,
@@ -620,8 +622,9 @@ fn is_renewal_text(stored: &[u8], body: &[u8], rv: std::ops::Range<usize>) -> bo
         let spec = find(now, b"\"spec\":{")?;
         let at = spec + find(&now[spec..], b"\"renewTime\":\"")?;
         let (was, now) = (was.strip_prefix(&now[..at])?, &now[at..]);
-        let (time, rest) = now.split_at(quote(now)?);
-        Some(time.iter().all(|c| b"0123456789-T:.Z+".contains(c)) && was[quote(was)?..] == *rest)
+        let ((old, was), (new, now)) = (was.split_at(quote(was)?), now.split_at(quote(now)?));
+        let plain = |t: &[u8]| t.iter().all(|c| b"0123456789-T:.Z+".contains(c));
+        Some(plain(old) && plain(new) && was == now)
     };
     same().unwrap_or(false)
 }
@@ -3321,7 +3324,7 @@ impl Store {
     /// it out (its body is kept as it came): a transition must not log the
     /// Lease without its namespace, or under another uid than it has.
     fn lease_identity(&self, ns: &str, name: &str, v: &mut Value) {
-        const FIELDS: [&str; 2] = ["uid", "creationTimestamp"];
+        const FIELDS: [&str; 2] = LEASE_IDENTITY;
         let md = &v["metadata"];
         if md["name"] == name && md["namespace"] == ns && FIELDS.iter().all(|f| !md[f].is_null()) {
             return;
@@ -3437,9 +3440,19 @@ impl Store {
         }
         let stored = old.json();
         if !is_renewal_text(&stored, body, p..end) {
-            let current: Value = serde_json::from_slice(&stored).expect("stored json");
+            let mut current: Value = serde_json::from_slice(&stored).expect("stored json");
             let sent: Value = serde_json::from_slice(body).ok()?;
             sent.as_object()?;
+            // The body is kept as it came, and what it says of the Lease's
+            // identity would be logged with the next transition.
+            self.lease_identity(ns, name, &mut current);
+            let other = |f: &&str| {
+                let sent = &sent["metadata"][*f];
+                !sent.is_null() && *sent != current["metadata"][*f]
+            };
+            if LEASE_IDENTITY.iter().any(other) {
+                return None;
+            }
             let next = Self::merge_update(&KINDS[LEASE], current.clone(), &sent, false).ok()?;
             if !is_renewal(&current, &next) {
                 return None;
@@ -5491,6 +5504,78 @@ mod tests {
                 assert_eq!(v["metadata"]["namespace"], "default");
                 assert_eq!(v["spec"]["holderIdentity"], "b");
             }
+        });
+    }
+
+    /// Nor does one patched to another's name take that one's place.
+    #[test]
+    fn a_lease_patched_to_a_taken_name_is_not_that_lease() {
+        let s = Store::new();
+        rt().block_on(async {
+            for (name, holder) in [("one", "a"), ("two", "b")] {
+                s.create_as(LEASE, "default", held_lease(name, holder), None)
+                    .await
+                    .unwrap();
+            }
+            let p = json!({"metadata": {"name": "two"}, "spec": {"holderIdentity": "c"}});
+            let merge = "application/merge-patch+json";
+            s.patch(
+                LEASE,
+                "default",
+                "one",
+                merge,
+                p.to_string().as_bytes(),
+                false,
+            )
+            .await
+            .unwrap();
+            Store::reload_leases(&s.reader, &s.leases);
+            for (name, holder) in [("one", "c"), ("two", "b")] {
+                let o = s.lease_get("default", name).expect(name);
+                let v: Value = serde_json::from_slice(&o.json()).unwrap();
+                assert_eq!(v["spec"]["holderIdentity"], holder, "{name}");
+            }
+        });
+    }
+
+    /// A renewal is kept as its client sent it, so what is taken as one
+    /// must be JSON, whatever `renewTime` the Lease had before, and must
+    /// not bring another uid into the next change that is logged.
+    #[test]
+    fn a_renewal_leaves_a_lease_whole() {
+        let s = Store::new();
+        rt().block_on(async {
+            let o = s
+                .create_as(LEASE, "default", held_lease("l", "a"), None)
+                .await
+                .unwrap();
+            let uid = |o: &Obj| -> Value {
+                serde_json::from_slice::<Value>(&o.json()).unwrap()["metadata"]["uid"].clone()
+            };
+            let own = uid(&o);
+
+            let mut v: Value = serde_json::from_slice(&o.json()).unwrap();
+            v["spec"]["renewTime"] = json!("x\"y");
+            let o = s
+                .renew_lease("default", "l", v.to_string().as_bytes())
+                .unwrap()
+                .unwrap();
+            let body = String::from_utf8(o.json().to_vec()).unwrap();
+            let body = body.replacen("x\\\"y", "2027\"y", 1);
+            assert!(serde_json::from_str::<Value>(&body).is_err(), "{body}");
+            assert!(s.renew_lease("default", "l", body.as_bytes()).is_none());
+
+            let o = s.lease_get("default", "l").unwrap();
+            let mut v: Value = serde_json::from_slice(&o.json()).unwrap();
+            v["spec"]["renewTime"] = json!("2027-01-01T00:00:00.000000Z");
+            v["metadata"]["uid"] = json!("another");
+            let o = match s.renew_lease("default", "l", v.to_string().as_bytes()) {
+                Some(r) => r.unwrap(),
+                None => put_lease(&s, "l", &v, "a").await.unwrap(),
+            };
+            let taken = taken_over(&o, "b");
+            put_lease(&s, "l", &taken, "b").await.unwrap();
+            assert_eq!(logged_lease(&s, "l").unwrap()["metadata"]["uid"], own);
         });
     }
 
