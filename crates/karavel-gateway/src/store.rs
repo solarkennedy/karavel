@@ -3285,7 +3285,9 @@ impl Store {
             }
             let mut current: Value = serde_json::from_slice(&old.json()).expect("stored json");
             self.lease_identity(ns, name, &mut current);
-            let next = f(current.clone())?;
+            let mut next = f(current.clone())?;
+            // A patch may have taken its name, or given it another.
+            self.lease_identity(ns, name, &mut next);
             if is_renewal(&current, &next) {
                 return Ok(Err(Self::lease_publish(
                     &self.leases,
@@ -5447,6 +5449,47 @@ mod tests {
                 d.unwrap();
                 assert!(logged_lease(&s, "l").is_some());
                 assert!(s.lease_get("default", "l").is_some(), "created again");
+            }
+        });
+    }
+
+    /// A patch does not take a Lease's name from it, or give it another:
+    /// it is logged under the name it is asked for by, and comes back
+    /// under the one it has.
+    #[test]
+    fn a_patched_lease_keeps_its_name() {
+        let s = Store::new();
+        rt().block_on(async {
+            for (name, patch) in [
+                ("gone", json!({"metadata": null})),
+                (
+                    "other",
+                    json!({"metadata": {"name": "x", "namespace": "y", "labels": {"a": "b"}}}),
+                ),
+            ] {
+                s.create_as(LEASE, "default", held_lease(name, "a"), None)
+                    .await
+                    .unwrap();
+                let merge = "application/merge-patch+json";
+                let take = json!({"spec": {"holderIdentity": "b"}});
+                for p in [patch, take] {
+                    s.patch(
+                        LEASE,
+                        "default",
+                        name,
+                        merge,
+                        p.to_string().as_bytes(),
+                        false,
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: {p}: {}", e.message));
+                }
+                Store::reload_leases(&s.reader, &s.leases);
+                let o = s.lease_get("default", name).expect(name);
+                let v: Value = serde_json::from_slice(&o.json()).unwrap();
+                assert_eq!(v["metadata"]["name"], name);
+                assert_eq!(v["metadata"]["namespace"], "default");
+                assert_eq!(v["spec"]["holderIdentity"], "b");
             }
         });
     }
