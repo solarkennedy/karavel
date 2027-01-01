@@ -506,6 +506,8 @@ pub fn kind_index(code: u8) -> Option<usize> {
 /// opened: identified watchers resume from their own keys and never see
 /// 410. At 100k renewals/s this is 2.6 s of events.
 const HISTORY: usize = 1 << 18;
+/// A replica's Lease versions have its term above this bit.
+const LEASE_TERM_SHIFT: u32 = 44;
 /// Shards of the lease map. The long walks (a list, the lifecycle sweep,
 /// a resume) hold one shard at a time while renewals on the others go on.
 const LEASE_SHARDS: usize = 64;
@@ -618,7 +620,8 @@ fn is_renewal_text(stored: &[u8], body: &[u8], rv: std::ops::Range<usize>) -> bo
         let spec = find(now, b"\"spec\":{")?;
         let at = spec + find(&now[spec..], b"\"renewTime\":\"")?;
         let (was, now) = (was.strip_prefix(&now[..at])?, &now[at..]);
-        Some(was[quote(was)?..] == now[quote(now)?..])
+        let (time, rest) = now.split_at(quote(now)?);
+        Some(time.iter().all(|c| b"0123456789-T:.Z+".contains(c)) && was[quote(was)?..] == *rest)
     };
     same().unwrap_or(false)
 }
@@ -708,7 +711,7 @@ impl Leases {
     /// comes to lead (2^44 versions a term: years of renewals from a
     /// million nodes).
     fn enter_term(&self, term: u64) {
-        self.rv.fetch_max(term << 44, Relaxed);
+        self.rv.fetch_max(term << LEASE_TERM_SHIFT, Relaxed);
     }
 
     /// Let go of every Lease watcher: their streams end and they come
@@ -821,8 +824,16 @@ impl Default for StoreOpts {
     }
 }
 
+/// The applier's answer to an op.
+type Logged = oneshot::Receiver<Result<u64, ApplyError>>;
+
 struct Pending {
     op: Op,
+    /// For a Lease's op: the term of the Lease map it was checked against
+    /// (`lease_term`). A replica proposes it in that term, as the leader,
+    /// or not at all: any other leader has a map of its own, which would
+    /// not learn of it.
+    term: Option<u64>,
     reply: oneshot::Sender<Result<u64, ApplyError>>,
 }
 
@@ -1026,39 +1037,60 @@ fn applier(
 /// proposed to the cluster (`karavel_repl::Node::propose`) and it is the
 /// replicated state machine that logs and applies it, here and on every
 /// other replica. A batch that found no leader, or whose leader changed
-/// under it, answers every waiter `Unavailable`.
+/// under it, answers every waiter `Unavailable`. So does a Lease's op if
+/// this replica does not lead, or leads in another term than it did when
+/// it took it (`Pending::term`); the rest of its batch goes on.
 fn applier_repl(node: Arc<karavel_repl::Node>, rx: mpsc::Receiver<Pending>, batch: usize) {
     use karavel_repl::ProposeError;
+    type Reply = (oneshot::Sender<Result<u64, ApplyError>>, Option<u64>);
     let mut ops = Vec::with_capacity(batch);
     let mut replies = Vec::with_capacity(batch);
     while let Ok(p) = rx.recv() {
         ops.push(p.op);
-        replies.push(p.reply);
+        replies.push((p.reply, p.term));
         while ops.len() < batch {
             match rx.try_recv() {
                 Ok(p) => {
                     ops.push(p.op);
-                    replies.push(p.reply);
+                    replies.push((p.reply, p.term));
                 }
                 Err(_) => break,
             }
         }
-        match node.propose(&ops) {
+        let refuse = |ops: &mut Vec<Op>, replies: &mut Vec<Reply>, stays: Option<u64>| {
+            for i in (0..ops.len()).rev() {
+                if replies[i].1.is_some() && replies[i].1 != stays {
+                    ops.remove(i);
+                    let why = ApplyError::Unavailable("leader changed");
+                    let _ = replies.remove(i).0.send(Err(why));
+                }
+            }
+        };
+        let mut r = Err(ProposeError::NotLeading);
+        if replies.iter().any(|(_, term)| term.is_some()) {
+            refuse(&mut ops, &mut replies, Some(node.status().term));
+            r = node.propose_here(&ops);
+        }
+        if matches!(r, Err(ProposeError::NotLeading)) {
+            refuse(&mut ops, &mut replies, None);
+            r = node.propose(&ops);
+        }
+        match r {
             Ok(results) => {
-                for (r, reply) in results.into_iter().zip(replies.drain(..)) {
+                for (r, (reply, _)) in results.into_iter().zip(replies.drain(..)) {
                     let _ = reply.send(r);
                 }
             }
             Err(e) => {
                 let why = match e {
-                    ProposeError::NoLeader => "no leader",
+                    ProposeError::NoLeader | ProposeError::NotLeading => "no leader",
                     ProposeError::Unknown(_) => "leader changed",
                     ProposeError::Fatal(m) => {
                         eprintln!("replication stopped: {m}");
                         "replication stopped"
                     }
                 };
-                for reply in replies.drain(..) {
+                for (reply, _) in replies.drain(..) {
                     let _ = reply.send(Err(ApplyError::Unavailable(why)));
                 }
             }
@@ -1080,6 +1112,7 @@ fn leadership(
     stopping: Arc<AtomicBool>,
 ) {
     let mut confirmed = Instant::now();
+    let mut led = 0;
     while !stopping.load(Relaxed) {
         // A replica whose state is not the leader's has stopped applying
         // and voting (`karavel_repl::Divergence`), but its machine is
@@ -1095,6 +1128,12 @@ fn leadership(
             std::process::exit(70);
         }
         let is = node.is_leader();
+        if is && leading.load(Relaxed) && node.status().term != led {
+            // It lost the lead and has it again, and another replica may
+            // have led between: its map is from before that.
+            leading.store(false, Relaxed);
+            leases.disconnect();
+        }
         if is && leading.load(Relaxed) {
             // A leader that was paused, or cut off from the others, goes
             // on believing it leads until it hears otherwise. What it
@@ -1115,6 +1154,7 @@ fn leadership(
         } else if is && !leading.load(Relaxed) {
             let term = node.status().term;
             if node.propose(&[]).is_ok() && node.is_leader() {
+                led = term;
                 leases.enter_term(term);
                 Store::reload_leases(&reader, &leases);
                 confirmed = Instant::now();
@@ -1649,27 +1689,24 @@ impl Store {
 
     /// Put `op` in the applier's queue, which keeps the order of the
     /// calls. The answer comes once it is logged and applied, or not.
-    fn enqueue(&self, op: Op) -> Result<oneshot::Receiver<Result<u64, ApplyError>>, ApplyError> {
+    fn enqueue(&self, op: Op, term: Option<u64>) -> Result<Logged, ApplyError> {
         let (reply, rx) = oneshot::channel();
-        match self.queue().send(Pending { op, reply }) {
+        match self.queue().send(Pending { op, term, reply }) {
             Ok(()) => Ok(rx),
             Err(_) => Err(ApplyError::Decode("applier stopped")),
         }
     }
 
     async fn submit(&self, op: Op) -> Result<u64, ApplyError> {
-        self.enqueue(op)?
+        self.enqueue(op, None)?
             .await
             .unwrap_or(Err(ApplyError::Decode("applier stopped")))
     }
 
     /// For callers outside the runtime (harnesses writing directly).
     fn submit_blocking(&self, op: Op) -> Result<u64, ApplyError> {
-        let (reply, rx) = oneshot::channel();
-        if self.queue().send(Pending { op, reply }).is_err() {
-            return Err(ApplyError::Decode("applier stopped"));
-        }
-        rx.blocking_recv()
+        self.enqueue(op, None)?
+            .blocking_recv()
             .unwrap_or(Err(ApplyError::Decode("applier stopped")))
     }
 
@@ -1939,7 +1976,15 @@ impl Store {
                         expected_rv: Some(0),
                         bytes: bytes.clone(),
                     };
-                    if self.queue().send(Pending { op, reply }).is_err() {
+                    if self
+                        .queue()
+                        .send(Pending {
+                            op,
+                            term: None,
+                            reply,
+                        })
+                        .is_err()
+                    {
                         Q::Failed(ApiError::internal("applier stopped".into()))
                     } else {
                         Q::Sent(key, v, bytes, rx)
@@ -2002,7 +2047,15 @@ impl Store {
                 expected_rv: Some(rv),
                 bytes: pod.encode_to_vec().into(),
             };
-            if self.queue().send(Pending { op, reply }).is_err() {
+            if self
+                .queue()
+                .send(Pending {
+                    op,
+                    term: None,
+                    reply,
+                })
+                .is_err()
+            {
                 queued.push(Err(ApplyError::Decode("applier stopped")));
             } else {
                 queued.push(Ok(rx));
@@ -2065,7 +2118,15 @@ impl Store {
                 expected_rv: Some(rv),
                 bytes: pod.encode_to_vec().into(),
             };
-            if self.queue().send(Pending { op, reply }).is_err() {
+            if self
+                .queue()
+                .send(Pending {
+                    op,
+                    term: None,
+                    reply,
+                })
+                .is_err()
+            {
                 queued.push(Err(ApplyError::Decode("applier stopped")));
             } else {
                 queued.push(Ok(rx));
@@ -2473,7 +2534,7 @@ impl Store {
         grace: Option<i64>,
     ) -> Result<Arc<Obj>, ApiError> {
         if k == LEASE {
-            return self.lease_delete(ns, name).await;
+            return self.lease_delete(ns, name, None).await;
         }
         let kind = &KINDS[k];
         if k == POD && grace != Some(0) {
@@ -3030,15 +3091,108 @@ impl Store {
         writer: Writer,
     ) -> Result<Arc<Obj>, ApiError> {
         let (key, v, bytes) = self.lease_prepare(ns, v, &writer)?;
-        let op = Op::Put {
-            key: key.clone(),
-            expected_rv: Some(0),
-            bytes,
-        };
-        match self.submit(op).await {
-            Ok(_) => Ok(self.lease_commit(&key, v, writer)),
-            Err(e) => Err(Self::api_err(&KINDS[LEASE], &key.name, e)),
+        let skey = Self::lease_key(&key.ns, &key.name);
+        let logged = {
+            // Looked at again as it is queued: behind another create and
+            // that one's delete, its answer would find the Lease still
+            // there. The term first, so that it is not a later map's.
+            let shard = self.leases.shard(&skey).lock().unwrap();
+            let term = self.leases.rv.load(Relaxed) >> LEASE_TERM_SHIFT;
+            self.lease_gate()?;
+            if shard.contains_key(&skey) {
+                Err(ApplyError::AlreadyExists { current: 0 })
+            } else {
+                let op = Op::Put {
+                    key: key.clone(),
+                    expected_rv: Some(0),
+                    bytes,
+                };
+                self.enqueue(op, Some(term))
+            }
         }
+        .map_err(|e| Self::api_err(&KINDS[LEASE], &key.name, e))?;
+        self.lease_finish(&key, logged, None, EventType::Added, |rv| {
+            Self::encode_obj(LEASE, v, rv, writer, None)
+        })
+        .await
+    }
+
+    /// Wait for a transition of a Lease to be logged, then put it in the
+    /// map. `old`: the Lease it changes, marked as being logged.
+    ///
+    /// On a task of its own: a client that goes away drops its request,
+    /// and what is in the log by then has to be in the map too.
+    async fn lease_finish(
+        &self,
+        key: &Key,
+        logged: Logged,
+        old: Option<Arc<Obj>>,
+        ty: EventType,
+        build: impl FnOnce(u64) -> Arc<Obj> + Send + 'static,
+    ) -> Result<Arc<Obj>, ApiError> {
+        let (leases, stats, key) = (self.leases.clone(), self.stats.clone(), key.clone());
+        tokio::spawn(async move {
+            let logged = logged
+                .await
+                .unwrap_or(Err(ApplyError::Decode("applier stopped")));
+            let skey = Self::lease_key(&key.ns, &key.name);
+            let mut shard = leases.shard(&skey).lock().unwrap();
+            if let Some(old) = &old {
+                old.logging.store(false, Relaxed);
+            }
+            logged.map_err(|e| Self::api_err(&KINDS[LEASE], &key.name, e))?;
+            // Another one in its place only if this replica stopped
+            // leading and leads again, with a map it rebuilt from a log
+            // that has this transition.
+            if shard.get(&skey).map(Arc::as_ptr) != old.as_ref().map(Arc::as_ptr) {
+                return Err(ApiError::unavailable("leader changed".into()));
+            }
+            Ok(Self::lease_publish(
+                &leases, &stats, &mut shard, &skey, ty, build,
+            ))
+        })
+        .await
+        .unwrap_or_else(|e| Err(ApiError::internal(format!("lease write: {e}"))))
+    }
+
+    /// Do `f` to a Lease under its shard's lock, once no transition of it
+    /// is being logged.
+    async fn lease_settled<T>(
+        &self,
+        ns: &str,
+        name: &str,
+        mut f: impl FnMut(&mut HashMap<String, Arc<Obj>>, Arc<Obj>) -> Result<T, ApiError>,
+    ) -> Result<T, ApiError> {
+        let skey = Self::lease_key(ns, name);
+        loop {
+            {
+                let mut shard = self.leases.shard(&skey).lock().unwrap();
+                self.lease_gate()?;
+                let old = shard
+                    .get(&skey)
+                    .cloned()
+                    .ok_or_else(|| ApiError::not_found(&format!("leases \"{name}\"")))?;
+                if !old.logging.load(Relaxed) {
+                    return f(&mut shard, old);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Send a transition of `old` to the log, as the leader whose map `old`
+    /// is in, and at the version the log has of it. Under its shard's lock.
+    fn lease_log(&self, old: &Obj, op: impl FnOnce(Option<u64>) -> Op) -> Result<Logged, ApiError> {
+        let (ns, name) = (&old.meta.namespace, &old.meta.name);
+        let rv = {
+            let _g = self.reader.pin();
+            self.reader.entry(&Self::key(LEASE, ns, name)).map(|e| e.rv)
+        };
+        let logged = self
+            .enqueue(op(rv.or(Some(0))), Some(old.rv >> LEASE_TERM_SHIFT))
+            .map_err(|e| Self::api_err(&KINDS[LEASE], name, e))?;
+        old.logging.store(true, Relaxed);
+        Ok(logged)
     }
 
     /// Node Leases (`kube-node-lease`) with the time since each was last
@@ -3087,6 +3241,9 @@ impl Store {
         status_only: bool,
         writer: Writer,
     ) -> Result<Arc<Obj>, ApiError> {
+        if !body.is_object() {
+            return Err(ApiError::bad_request("a Lease is an object".into()));
+        }
         let sent = Self::sent_rv(&body)?;
         self.lease_modify(ns, name, sent, Some(writer), |cur| {
             Self::merge_update(&KINDS[LEASE], cur, &body, status_only)
@@ -3114,81 +3271,48 @@ impl Store {
     ) -> Result<Arc<Obj>, ApiError> {
         let kind = &KINDS[LEASE];
         let skey = Self::lease_key(ns, name);
-        let (old, next, writer, logged) = loop {
-            self.lease_gate()?;
-            {
-                let mut shard = self.leases.shard(&skey).lock().unwrap();
-                let old = shard
-                    .get(&skey)
-                    .cloned()
-                    .ok_or_else(|| ApiError::not_found(&format!("{} \"{}\"", kind.plural, name)))?;
-                if !old.logging.load(Relaxed) {
-                    let writer = writer.clone().unwrap_or_else(|| old.writer.clone());
-                    if sent.is_some_and(|rv| rv != old.rv) {
-                        self.stats.conflicts.fetch_add(1, Relaxed);
-                        self.lease_resync(&old, &writer);
-                        return Err(Self::api_err(
-                            kind,
-                            name,
-                            ApplyError::Conflict { current: old.rv },
-                        ));
-                    }
-                    let mut current: Value =
-                        serde_json::from_slice(&old.json()).expect("stored json");
-                    self.lease_identity(ns, name, &mut current);
-                    let next = f(current.clone())?;
-                    if is_renewal(&current, &next) {
-                        return Ok(Self::lease_publish(
-                            &self.leases,
-                            &self.stats,
-                            &mut shard,
-                            &skey,
-                            EventType::Modified,
-                            |rv| Self::encode_obj(LEASE, next, rv, writer, None),
-                        ));
-                    }
-                    let key = Self::key(LEASE, ns, name);
-                    let op = Op::Put {
-                        // The logged version, so that a transition that
-                        // another leader logged meanwhile is not undone.
-                        expected_rv: Some(self.reader.entry(&key).map_or(0, |e| e.rv)),
-                        bytes: lease_bytes_with_writer(Self::to_bytes(kind, &next)?, &writer),
-                        key,
-                    };
-                    let logged = self.enqueue(op).map_err(|e| Self::api_err(kind, name, e))?;
-                    old.logging.store(true, Relaxed);
-                    break (old, next, writer, logged);
-                }
+        let key = Self::key(LEASE, ns, name);
+        let taken = self.lease_settled(ns, name, |shard, old| {
+            let writer = writer.clone().unwrap_or_else(|| old.writer.clone());
+            if sent.is_some_and(|rv| rv != old.rv) {
+                self.stats.conflicts.fetch_add(1, Relaxed);
+                self.lease_resync(&old, &writer);
+                return Err(Self::api_err(
+                    kind,
+                    name,
+                    ApplyError::Conflict { current: old.rv },
+                ));
             }
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            let mut current: Value = serde_json::from_slice(&old.json()).expect("stored json");
+            self.lease_identity(ns, name, &mut current);
+            let next = f(current.clone())?;
+            if is_renewal(&current, &next) {
+                return Ok(Err(Self::lease_publish(
+                    &self.leases,
+                    &self.stats,
+                    shard,
+                    &skey,
+                    EventType::Modified,
+                    |rv| Self::encode_obj(LEASE, next, rv, writer, None),
+                )));
+            }
+            let bytes = lease_bytes_with_writer(Self::to_bytes(kind, &next)?, &writer);
+            let key = key.clone();
+            let logged = self.lease_log(&old, |expected_rv| Op::Put {
+                key,
+                expected_rv,
+                bytes,
+            })?;
+            Ok(Ok((logged, old, next, writer)))
+        });
+        let (logged, old, next, writer) = match taken.await? {
+            Ok(transition) => transition,
+            Err(renewed) => return Ok(renewed),
         };
-        // On a task of its own: a client that goes away drops this future,
-        // and what is in the log by then has to be in the map too.
-        let (leases, stats, name) = (self.leases.clone(), self.stats.clone(), name.to_string());
-        tokio::spawn(async move {
-            let logged = logged
-                .await
-                .unwrap_or(Err(ApplyError::Decode("applier stopped")));
-            let mut shard = leases.shard(&skey).lock().unwrap();
-            old.logging.store(false, Relaxed);
-            logged.map_err(|e| Self::api_err(kind, &name, e))?;
-            // Gone from the map only if this replica stopped leading and
-            // leads again, with a map it rebuilt: from before this write
-            // or after it, as after any leader change.
-            if !shard.get(&skey).is_some_and(|o| Arc::ptr_eq(o, &old)) {
-                return Err(ApiError::unavailable("leader changed".into()));
-            }
-            Ok(Self::lease_publish(
-                &leases,
-                &stats,
-                &mut shard,
-                &skey,
-                EventType::Modified,
-                |rv| Self::encode_obj(LEASE, next, rv, writer, None),
-            ))
+        self.lease_finish(&key, logged, Some(old), EventType::Modified, |rv| {
+            Self::encode_obj(LEASE, next, rv, writer, None)
         })
         .await
-        .unwrap_or_else(|e| Err(ApiError::internal(format!("lease write: {e}"))))
     }
 
     /// Put back what makes a Lease the one it is, if its last renewal left
@@ -3217,45 +3341,30 @@ impl Store {
         }
     }
 
-    async fn lease_delete(&self, ns: &str, name: &str) -> Result<Arc<Obj>, ApiError> {
-        let kind = &KINDS[LEASE];
-        let skey = Self::lease_key(ns, name);
-        // Out of the map first, so renewals in flight get 404 rather than
-        // resurrecting it while the delete is being logged.
-        let old = loop {
-            self.lease_gate()?;
-            {
-                let mut shard = self.leases.shard(&skey).lock().unwrap();
-                match shard.get(&skey) {
-                    Some(o) if o.logging.load(Relaxed) => {}
-                    Some(_) => break shard.remove(&skey).expect("under the lock"),
-                    None => {
-                        return Err(ApiError::not_found(&format!(
-                            "{} \"{}\"",
-                            kind.plural, name
-                        )))
-                    }
-                }
+    /// The Lease stays, and its writers wait, until the delete is logged.
+    /// `expected`: the version to delete, looked at as the Lease is taken.
+    async fn lease_delete(
+        &self,
+        ns: &str,
+        name: &str,
+        expected: Option<u64>,
+    ) -> Result<Arc<Obj>, ApiError> {
+        let key = Self::key(LEASE, ns, name);
+        let taken = self.lease_settled(ns, name, |_, old| {
+            if expected.is_some_and(|rv| rv != old.rv) {
+                let e = ApplyError::Conflict { current: old.rv };
+                return Err(Self::api_err(&KINDS[LEASE], name, e));
             }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        };
-        let op = Op::Delete {
-            key: Self::key(LEASE, ns, name),
-            expected_rv: None,
-        };
-        if let Err(e) = self.submit(op).await {
-            return Err(Self::api_err(kind, name, e));
-        }
-        let mut shard = self.leases.shard(&skey).lock().unwrap();
-        let writer = old.writer.clone();
-        Ok(Self::lease_publish(
-            &self.leases,
-            &self.stats,
-            &mut shard,
-            &skey,
-            EventType::Deleted,
-            |rv| old.with_rv(rv, writer),
-        ))
+            let key = key.clone();
+            let logged = self.lease_log(&old, |expected_rv| Op::Delete { key, expected_rv })?;
+            Ok((logged, old))
+        });
+        let (logged, old) = taken.await?;
+        let gone = old.clone();
+        self.lease_finish(&key, logged, Some(old), EventType::Deleted, move |rv| {
+            gone.with_rv(rv, gone.writer.clone())
+        })
+        .await
     }
 
     /// A renewal that conflicted: the client's copy is stale, so hand the
@@ -3328,6 +3437,7 @@ impl Store {
         if !is_renewal_text(&stored, body, p..end) {
             let current: Value = serde_json::from_slice(&stored).expect("stored json");
             let sent: Value = serde_json::from_slice(body).ok()?;
+            sent.as_object()?;
             let next = Self::merge_update(&KINDS[LEASE], current.clone(), &sent, false).ok()?;
             if !is_renewal(&current, &next) {
                 return None;
@@ -3871,14 +3981,8 @@ impl Store {
         expected: Option<u64>,
     ) -> Result<u64, ApplyError> {
         if k == LEASE {
-            if let Some(e) = expected {
-                let cur = self.lease_get(ns, name).ok_or(ApplyError::NotFound)?.rv;
-                if cur != e {
-                    return Err(ApplyError::Conflict { current: cur });
-                }
-            }
             return self
-                .lease_delete(ns, name)
+                .lease_delete(ns, name, expected)
                 .await
                 .map(|o| o.rv)
                 .map_err(|e| self.lease_apply_err(ns, name, e));
@@ -3932,7 +4036,14 @@ impl Store {
                 }
             };
             let (reply, rx) = oneshot::channel();
-            let sent = self.queue().send(Pending { op, reply }).is_ok();
+            let sent = self
+                .queue()
+                .send(Pending {
+                    op,
+                    term: None,
+                    reply,
+                })
+                .is_ok();
             waits.push((skey, sent.then_some(rx)));
         }
         waits
@@ -5288,6 +5399,175 @@ mod tests {
                 assert_eq!(v["spec"]["holderIdentity"], holder);
             }
         });
+    }
+
+    /// What the log holds of a Lease, decoded.
+    fn logged_lease(s: &Store, name: &str) -> Option<Value> {
+        let b = {
+            let _g = s.reader.pin();
+            let e = s.reader.entry(&Store::key(LEASE, "default", name))?;
+            s.reader.copy(&e)?
+        };
+        Some(proto::decode_object("coordination.k8s.io/v1", "Lease", &b).unwrap())
+    }
+
+    /// A delete or a create whose client goes away is finished all the
+    /// same, and a Lease deleted and created again at once is there.
+    #[test]
+    fn a_lease_in_the_log_is_in_the_map() {
+        let s = Store::new();
+        let rt = rt();
+        rt.block_on(async {
+            let create = || s.create_as(LEASE, "default", held_lease("l", "a"), None);
+            {
+                let mut f = Box::pin(create());
+                let _ = futures_util::poll!(f.as_mut());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(s.lease_get("default", "l").is_some(), "created");
+            {
+                let mut f = Box::pin(s.delete(LEASE, "default", "l", None));
+                let _ = futures_util::poll!(f.as_mut());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(logged_lease(&s, "l").is_none());
+            create().await.unwrap();
+            for _ in 0..200 {
+                // The create is asked for before the delete is answered,
+                // and answered first.
+                let del = s.delete(LEASE, "default", "l", None);
+                let again = async {
+                    tokio::task::yield_now().await;
+                    while let Err(e) = create().await {
+                        assert_eq!(e.code, 409);
+                        tokio::task::yield_now().await;
+                    }
+                };
+                let (_, d) = futures_util::future::join(again, del).await;
+                d.unwrap();
+                assert!(logged_lease(&s, "l").is_some());
+                assert!(s.lease_get("default", "l").is_some(), "created again");
+            }
+        });
+    }
+
+    /// The seam's delete names the version it deletes: a Lease taken over
+    /// while the delete was on its way is another version, and stays.
+    #[test]
+    fn a_conditional_delete_spares_a_lease_taken_over() {
+        let s = Store::new();
+        rt().block_on(async {
+            let o = s
+                .create_as(LEASE, "default", held_lease("l", "a"), None)
+                .await
+                .unwrap();
+            let v = taken_over(&o, "b");
+            let mut take = Box::pin(put_lease(&s, "l", &v, "b"));
+            // b's takeover is at the log when the delete comes.
+            assert!(futures_util::poll!(take.as_mut()).is_pending());
+            let (took, gone) =
+                futures_util::future::join(take, s.raw_delete(LEASE, "default", "l", Some(o.rv)))
+                    .await;
+            took.unwrap();
+            assert!(
+                matches!(gone, Err(ApplyError::Conflict { .. })),
+                "deleted at a version that was gone: {gone:?}"
+            );
+            assert_eq!(
+                logged_lease(&s, "l").unwrap()["spec"]["holderIdentity"],
+                "b"
+            );
+        });
+    }
+
+    /// For up to a second a leader that was replaced goes on answering
+    /// for Leases. What it sends to the log must not arrive there: the
+    /// new leader would log it and not know, and its Lease would have one
+    /// holder in the log and another in its answers.
+    #[test]
+    fn a_deposed_leader_changes_no_lease() {
+        let dir = std::env::temp_dir().join(format!("karavel-deposed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let addrs: Vec<String> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect::<Vec<_>>()
+            .iter()
+            .map(|l| l.local_addr().unwrap().to_string())
+            .collect();
+        let peers: BTreeMap<u64, String> = (1..=3).zip(addrs.iter().cloned()).collect();
+        let stores: Vec<Store> = peers
+            .iter()
+            .map(|(id, listen)| {
+                Store::with_opts(StoreOpts {
+                    capacity: 4096,
+                    arena_chunk_bytes: 1 << 22,
+                    arena_chunks: 16,
+                    ring_capacity: 1 << 10,
+                    data_dir: Some(dir.join(id.to_string())),
+                    fsync: false,
+                    repl: Some(Replica {
+                        id: *id,
+                        listen: listen.clone(),
+                        peers: peers.clone(),
+                        keep_entries: None,
+                        check_ms: None,
+                        join: false,
+                        tls: None,
+                    }),
+                    ..StoreOpts::default()
+                })
+            })
+            .collect();
+        // One that has led for a second: the first elections, while the
+        // replicas are still starting, can go to one and then another.
+        let (t0, mut leader, mut since) = (Instant::now(), None, Instant::now());
+        while leader.is_none() || since.elapsed() < Duration::from_secs(1) {
+            let now = stores.iter().position(|s| s.leading());
+            if now != leader {
+                (leader, since) = (now, Instant::now());
+            }
+            assert!(t0.elapsed() < Duration::from_secs(20), "no leader");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let leader = leader.unwrap();
+        let (lead, old) = (&stores[leader], &stores[(leader + 1) % 3]);
+        let rt = rt();
+        rt.block_on(async {
+            for n in ["take", "delete"] {
+                lead.create_as(LEASE, "default", held_lease(n, "a"), None)
+                    .await
+                    .unwrap();
+            }
+            while logged_lease(old, "delete").is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // `old` as it is in that second: a map from when it led, and
+            // the belief that it does.
+            Store::reload_leases(&old.reader, &old.leases);
+            let v = taken_over(&old.lease_get("default", "take").unwrap(), "b");
+            for what in 0..3 {
+                old.leading.store(true, Relaxed);
+                let r = match what {
+                    0 => put_lease(old, "take", &v, "b").await,
+                    1 => old.delete(LEASE, "default", "delete", None).await,
+                    _ => {
+                        old.create_as(LEASE, "default", held_lease("create", "b"), None)
+                            .await
+                    }
+                };
+                assert_eq!(r.expect_err("not this replica's to do").code, 503);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let holder = |v: Option<Value>| v.map(|v| v["spec"]["holderIdentity"].clone());
+            for n in ["take", "delete", "create"] {
+                let seen = lead
+                    .lease_get("default", n)
+                    .map(|o| serde_json::from_slice(&o.json()).unwrap());
+                assert_eq!(holder(seen), holder(logged_lease(lead, n)), "{n}");
+            }
+        });
+        drop(stores);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Lease watch with an identity receives the Leases that identity

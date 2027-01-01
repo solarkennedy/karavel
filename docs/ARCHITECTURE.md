@@ -218,7 +218,10 @@ creation, its deletion and every write that changes *more than
 restart or a failover with its holder and a stale `renewTime`; only the
 renewals between are soft. The holder matters beyond nodes: leader
 election is a Lease changing hands, and one that went back to its
-previous holder takes the lead from a healthy one. (Found the hard way,
+previous holder takes the lead from a healthy one. A transition is proposed
+by the leader whose map it was checked against, in the term of that map, or
+refused: a leader that was replaced and has not noticed would otherwise
+forward it to one whose map never learns of it. (Found the hard way,
 2026-10-25: with the whole Lease soft, every one vanished at a gateway
 restart, and kwok, which creates its Lease once and only ever updates it,
 got 404 on every renewal for the rest of its life; `phase0/soak`.)
