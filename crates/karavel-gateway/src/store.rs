@@ -615,6 +615,16 @@ fn is_renewal(current: &Value, next: &Value) -> bool {
         && same_but(current, next, &["spec", "metadata"])
 }
 
+/// Make a field of the metadata what it was before a write, if it was.
+fn put_back(v: &mut Value, field: &str, was: Value) {
+    let md = &mut v["metadata"];
+    if !was.is_null() {
+        md[field] = was;
+    } else if let Some(md) = md.as_object_mut() {
+        md.remove(field);
+    }
+}
+
 /// Where `what` ends in `b`.
 fn find(b: &[u8], what: &[u8]) -> Option<usize> {
     let at = b
@@ -2409,9 +2419,7 @@ impl Store {
         next["metadata"]["uid"] = uid;
         next["metadata"]["creationTimestamp"] = ts;
         next["metadata"]["name"] = name;
-        if !namespace.is_null() {
-            next["metadata"]["namespace"] = namespace;
-        }
+        put_back(&mut next, "namespace", namespace);
         Ok(next)
     }
 
@@ -2487,8 +2495,9 @@ impl Store {
     }
 
     /// The object a patch makes of `original`. What a client cannot
-    /// change is kept: uid and creation time, and the status unless this
-    /// is the status subresource, which changes nothing else.
+    /// change is kept: name and namespace, uid and creation time, and the
+    /// status unless this is the status subresource, which changes nothing
+    /// else.
     ///
     /// The object is patched in place rather than on a copy. That needs
     /// the patch to say nothing about one part of the object by way of
@@ -2535,10 +2544,8 @@ impl Store {
             && patch
                 .as_object()
                 .is_some_and(|p| !p.keys().any(|k| k.starts_with('$')));
-        let saved_meta = (
-            original["metadata"]["uid"].clone(),
-            original["metadata"]["creationTimestamp"].clone(),
-        );
+        let saved_meta = ["name", "namespace", "uid", "creationTimestamp"]
+            .map(|f| (f, original["metadata"][f].clone()));
         let mut current = if by_member && status_only {
             // Only the patch's `status` can reach the object's.
             let mut part = serde_json::Map::new();
@@ -2584,8 +2591,9 @@ impl Store {
                 "invalid patch: metadata is not an object".into(),
             ));
         }
-        current["metadata"]["uid"] = saved_meta.0;
-        current["metadata"]["creationTimestamp"] = saved_meta.1;
+        for (f, is) in saved_meta {
+            put_back(&mut current, f, is);
+        }
         current["kind"] = Value::String(kind.kind.to_string());
         current["apiVersion"] = Value::String(kind.api_version.to_string());
         Ok(current)
@@ -4518,10 +4526,8 @@ mod tests {
     ) -> Result<Value, ApiError> {
         let mut current = original.clone();
         let saved_status = current["status"].clone();
-        let saved_meta = (
-            current["metadata"]["uid"].clone(),
-            current["metadata"]["creationTimestamp"].clone(),
-        );
+        let saved_meta = ["name", "namespace", "uid", "creationTimestamp"]
+            .map(|f| (f, current["metadata"][f].clone()));
         match content_type {
             "application/json-patch+json" => {
                 let p: json_patch::Patch = serde_json::from_value(patch.clone())
@@ -4542,8 +4548,9 @@ mod tests {
         } else if !saved_status.is_null() {
             current["status"] = saved_status;
         }
-        current["metadata"]["uid"] = saved_meta.0;
-        current["metadata"]["creationTimestamp"] = saved_meta.1;
+        for (f, is) in saved_meta {
+            put_back(&mut current, f, is);
+        }
         current["kind"] = Value::String(kind.kind.to_string());
         current["apiVersion"] = Value::String(kind.api_version.to_string());
         Ok(current)
@@ -5755,6 +5762,45 @@ mod tests {
                 );
                 let taken = taken_over(&now, "b");
                 put_lease(&s, &name, &taken, "b").await.unwrap();
+            }
+        });
+    }
+
+    /// Whatever a patch does to the metadata, the object is the one that
+    /// was patched: its key says so, and a list goes by its own word.
+    #[test]
+    fn a_patched_object_keeps_its_name() {
+        let s = Store::new();
+        let (merge, json) = (
+            "application/merge-patch+json",
+            "application/json-patch+json",
+        );
+        rt().block_on(async {
+            for (k, ns) in [(CONFIGMAP, "default"), (NODE, ""), (LEASE, "default")] {
+                let v = json!({"metadata": {"name": "o", "labels": {"a": "b"}}});
+                let o = s.create_as(k, ns, v, None).await.unwrap();
+                let is: Value = serde_json::from_slice(&o.json()).unwrap();
+                let mut v = is.clone();
+                v["metadata"]["namespace"] = json!(5);
+                let o = s.update_as(k, ns, "o", v, false, None).await.unwrap();
+                assert_eq!(o.meta.namespace, ns);
+                for (kind, patch) in [
+                    (merge, r#"{"metadata":null}"#),
+                    (merge, r#"{"metadata":{"name":"p","namespace":"q"}}"#),
+                    (json, r#"[{"op":"remove","path":"/metadata"}]"#),
+                    (json, r#"[{"op":"replace","path":"/metadata","value":{}}]"#),
+                    (json, r#"[{"op":"replace","path":"","value":{}}]"#),
+                ] {
+                    s.patch(k, ns, "o", kind, patch.as_bytes(), false)
+                        .await
+                        .expect(patch);
+                    let of = (!ns.is_empty()).then_some(ns);
+                    let (_, all) = s.list(k, of, &Filter::default());
+                    let v: Value = serde_json::from_slice(&all[0].json()).unwrap();
+                    for f in ["name", "namespace", "uid", "creationTimestamp"] {
+                        assert_eq!(v["metadata"][f], is["metadata"][f], "{f}: {patch}");
+                    }
+                }
             }
         });
     }
