@@ -437,6 +437,10 @@ impl ApiError {
 /// exhausted half the time).
 const UNCONDITIONAL_RETRY: Duration = Duration::from_secs(10);
 
+/// The biggest Lease, in bytes, that is decoded with its shard locked. A
+/// kubelet's is under 1 KiB. A bigger one goes the general path each time.
+const LEASE_IN_PLACE: usize = 64 << 10;
+
 /// One binding for `Store::bind_pods`.
 #[derive(Debug, Clone)]
 pub struct Bind {
@@ -3373,42 +3377,54 @@ impl Store {
         let kind = &KINDS[LEASE];
         let skey = Self::lease_key(ns, name);
         let key = Self::key(LEASE, ns, name);
-        let taken = self.lease_settled(ns, name, |shard, old| {
-            let writer = writer.clone().unwrap_or_else(|| old.writer.clone());
-            if sent.is_some_and(|rv| rv != old.rv) {
-                self.stats.conflicts.fetch_add(1, Relaxed);
-                self.lease_resync(&old, &writer);
-                return Err(Self::api_err(
-                    kind,
-                    name,
-                    ApplyError::Conflict { current: old.rv },
-                ));
-            }
+        let give_up = Instant::now() + UNCONDITIONAL_RETRY;
+        let (logged, old, next, writer) = loop {
+            // What the write makes of the Lease is worked out with its
+            // shard free, which other Leases are in too.
+            let found = self.lease_settled(ns, name, |_, old| {
+                let writer = writer.clone().unwrap_or_else(|| old.writer.clone());
+                if sent.is_some_and(|rv| rv != old.rv) {
+                    self.stats.conflicts.fetch_add(1, Relaxed);
+                    self.lease_resync(&old, &writer);
+                    let e = ApplyError::Conflict { current: old.rv };
+                    return Err(Self::api_err(kind, name, e));
+                }
+                Ok((old, writer))
+            });
+            let (old, writer) = found.await?;
             let mut current: Value = serde_json::from_slice(&old.json()).expect("stored json");
             self.lease_identity(ns, name, &mut current);
             let (next, bytes) = Self::lease_as_logged(&f(current.clone())?)?;
-            if is_renewal(&current, &next) {
-                return Ok(Err(Self::lease_publish(
-                    &self.leases,
-                    &self.stats,
-                    shard,
-                    &skey,
-                    EventType::Modified,
-                    |rv| Self::encode_obj(LEASE, next, rv, writer, None),
-                )));
-            }
+            let renewal = is_renewal(&current, &next);
             let bytes = lease_bytes_with_writer(bytes, &writer);
-            let key = key.clone();
-            let logged = self.lease_log(&old, |expected_rv| Op::Put {
-                key,
-                expected_rv,
-                bytes,
-            })?;
-            Ok(Ok((logged, old, next, writer)))
-        });
-        let (logged, old, next, writer) = match taken.await? {
-            Ok(transition) => transition,
-            Err(renewed) => return Ok(renewed),
+            let took = self.lease_settled(ns, name, |shard, now| {
+                if !Arc::ptr_eq(&now, &old) {
+                    return Ok(None);
+                }
+                if renewal {
+                    let (next, writer) = (next.clone(), writer.clone());
+                    let build = |rv| Self::encode_obj(LEASE, next, rv, writer, None);
+                    let (leases, ty) = (&self.leases, EventType::Modified);
+                    let o = Self::lease_publish(leases, &self.stats, shard, &skey, ty, build);
+                    return Ok(Some(Err(o)));
+                }
+                let logged = self.lease_log(&old, |expected_rv| Op::Put {
+                    key: key.clone(),
+                    expected_rv,
+                    bytes: bytes.clone(),
+                })?;
+                Ok(Some(Ok(logged)))
+            });
+            match took.await? {
+                Some(Ok(logged)) => break (logged, old, next, writer),
+                Some(Err(renewed)) => return Ok(renewed),
+                // Another write was first: a conflict, or once more.
+                None if sent.is_some() || Instant::now() < give_up => {}
+                None => {
+                    let e = ApplyError::Conflict { current: old.rv };
+                    return Err(Self::api_err(kind, name, e));
+                }
+            }
         };
         self.lease_finish(&key, logged, old.rv, Some(old), EventType::Modified, |rv| {
             Self::encode_obj(LEASE, next, rv, writer, None)
@@ -3477,7 +3493,8 @@ impl Store {
     /// A renewal that conflicted: the client's copy is stale, so hand the
     /// current version to that client's own watch queues (a GET it did not
     /// have to make; nobody else sees anything). client-go retries from
-    /// its cache on the next tick.
+    /// its cache on the next tick. Called with the Lease's shard locked, or
+    /// a later event of it could be in the queue before this one.
     fn lease_resync(&self, current: &Arc<Obj>, writer: &Writer) {
         let Some(w) = writer else {
             return;
@@ -3500,8 +3517,8 @@ impl Store {
     /// check still applies, since kwok and kubelet both send the version
     /// they last saw. Returns `None` if the body has no resourceVersion to
     /// splice or is not a renewal (or not yet known to be one: a transition
-    /// is being logged), in which case the caller falls back to the general
-    /// path.
+    /// is being logged), or is too big to look at with its shard locked; the
+    /// caller then falls back to the general path.
     pub fn renew_lease(
         &self,
         ns: &str,
@@ -3533,6 +3550,9 @@ impl Store {
         let stored = old.json();
         let same = sent == old.rv && p == old.version_at;
         if !(same && !old.logging.load(Relaxed) && is_renewal_text(&stored, body, p..end)) {
+            if body.len().max(stored.len()) > LEASE_IN_PLACE {
+                return None;
+            }
             let decoded: Value = serde_json::from_slice(body).ok()?;
             if !is_version_at(body, p..end, &decoded) {
                 return None;
@@ -5880,6 +5900,93 @@ mod tests {
                     .await
                     .unwrap();
             }
+        });
+    }
+
+    /// What a write makes of a Lease is worked out with its shard free:
+    /// a big patch takes its time, and others are in that shard.
+    #[test]
+    fn a_lease_write_holds_no_lock_as_it_works() {
+        let s = Store::new();
+        rt().block_on(async {
+            let v = held_lease("l", "a");
+            s.create_as(LEASE, "default", v, None).await.unwrap();
+            let tries = AtomicU64::new(0);
+            let write = s.lease_modify("default", "l", None, None, |mut v| {
+                // Another write gets in between, once.
+                if tries.fetch_add(1, Relaxed) == 0 {
+                    let shard = s.leases.shard("default/l").try_lock();
+                    drop(shard.expect("the shard is locked"));
+                    let o = s.lease_get("default", "l").unwrap();
+                    s.renew_lease("default", "l", &o.json()).unwrap().unwrap();
+                }
+                v["spec"]["holderIdentity"] = json!("b");
+                Ok(v)
+            });
+            let o = write.await.unwrap();
+            assert_eq!(tries.load(Relaxed), 2);
+            let v: Value = serde_json::from_slice(&o.json()).unwrap();
+            assert_eq!(v["spec"]["holderIdentity"], "b");
+        });
+    }
+    /// A writer whose copy is stale is sent the Lease as it is, never as
+    /// it was before an event that it has.
+    #[test]
+    fn a_conflict_sends_no_older_lease() {
+        let s = Store::new();
+        let who: Writer = Some(Arc::from("w"));
+        let v = held_lease("l", "a");
+        rt().block_on(s.create_as(LEASE, "default", v.clone(), who.clone()))
+            .unwrap();
+        let watch = || s.lease_watch_from(None, &Filter::default(), None, who.clone());
+        let mut stale = v;
+        stale["metadata"]["resourceVersion"] = json!("1");
+        let done = AtomicBool::new(false);
+        std::thread::scope(|t| {
+            t.spawn(|| {
+                while !done.load(Relaxed) {
+                    let (v, who) = (stale.clone(), who.clone());
+                    let r = rt().block_on(s.update_as(LEASE, "default", "l", v, false, who));
+                    assert_eq!(r.unwrap_err().code, 409);
+                }
+            });
+            let mut rx = watch().unwrap().1;
+            let mut last = 0;
+            for _ in 0..40_000 {
+                let o = s.lease_get("default", "l").unwrap();
+                let r = s.renew_lease_as("default", "l", &o.json(), who.clone());
+                r.unwrap().unwrap();
+                let WatchRx::Queue(q) = &mut rx else {
+                    panic!("not a queue")
+                };
+                while let Ok(e) = q.try_recv() {
+                    if e.rv < last {
+                        done.store(true, Relaxed);
+                        panic!("{} after {last}", e.rv);
+                    }
+                    last = e.rv;
+                }
+                if q.is_closed() {
+                    rx = watch().unwrap().1;
+                }
+            }
+            done.store(true, Relaxed);
+        });
+    }
+
+    /// A big Lease is decoded with its shard free.
+    #[test]
+    fn a_big_lease_is_not_decoded_under_the_lock() {
+        let s = Store::new();
+        let mut v = held_lease("l", "a");
+        v["metadata"]["annotations"] = json!({"a": "a".repeat(LEASE_IN_PLACE)});
+        rt().block_on(async {
+            let o = s.create_as(LEASE, "default", v, None).await.unwrap();
+            let mut v: Value = serde_json::from_slice(&o.json()).unwrap();
+            v["spec"]["renewTime"] = json!("2026-10-25T00:00:10.000000Z");
+            let body = format!(" {v}");
+            assert!(s.renew_lease("default", "l", body.as_bytes()).is_none());
+            s.update(LEASE, "default", "l", v, false).unwrap();
         });
     }
 
