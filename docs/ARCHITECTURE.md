@@ -1081,7 +1081,7 @@ Honesty matters more than the slogan here:
 | Any write | JSON → struct → protobuf → arena (once) |
 | Log replication | arena → log ring → peer ring |
 | Pod watch event to a kubelet | arena → gateway → socket, bytes already protobuf |
-| Lease PUT from a kubelet | socket → gateway → core timer wheel; never touches the arena or log |
+| Lease renewal from a kubelet | socket → gateway → core timer wheel; never touches the arena or log |
 | Columnar index | scheduling fields duplicated, deliberately (§5) |
 
 Most copies that motivated this project were never network copies — they were

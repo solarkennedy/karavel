@@ -217,6 +217,8 @@ pub struct Obj {
     /// the log, and no other write of it is taken until that is done.
     /// Set and read under the Lease's shard lock.
     logging: AtomicBool,
+    /// Leases only: the version it was created at, 0 if before this map.
+    made_rv: AtomicU64,
     /// Leases only: where `json` has the version, if it is the text of a
     /// renewal as its client sent it. 0 if it is not.
     version_at: usize,
@@ -245,6 +247,7 @@ impl Obj {
             created: Instant::now(),
             writer: None,
             logging: AtomicBool::new(false),
+            made_rv: AtomicU64::new(0),
             version_at: 0,
         })
     }
@@ -268,6 +271,7 @@ impl Obj {
             created: Instant::now(),
             writer,
             logging: AtomicBool::new(false),
+            made_rv: AtomicU64::new(0),
             version_at,
         })
     }
@@ -292,6 +296,7 @@ impl Obj {
             created: self.created,
             writer,
             logging: AtomicBool::new(false),
+            made_rv: AtomicU64::new(0),
             version_at: 0,
         })
     }
@@ -525,10 +530,11 @@ pub fn kind_index(code: u8) -> Option<usize> {
     }
 }
 
-/// Lease events kept for the anonymous stream's watch resumption; older
-/// versions get `410 Gone`. Kept only once an anonymous watch has been
-/// opened: identified watchers resume from their own keys and never see
-/// 410. At 100k renewals/s this is 2.6 s of events.
+/// Lease events kept for the anonymous stream's watch resumption; from
+/// an older version it gets each Lease that changed as it is now, or `410
+/// Gone`. Kept only once an anonymous watch has been opened: identified
+/// watchers resume from their own keys and never see 410. At 100k
+/// renewals/s this is 2.6 s of events.
 const HISTORY: usize = 1 << 18;
 /// What the store gives a Lease as it is created, and keeps.
 const LEASE_IDENTITY: [&str; 2] = ["uid", "creationTimestamp"];
@@ -721,12 +727,16 @@ struct LeasePub {
     /// from then on.
     anon: bool,
     history: VecDeque<Arc<Event>>,
+    /// `history` has every event after this version. What changed before
+    /// it, the map shows,
+    kept_rv: u64,
+    /// but not a delete: no watch starts from before this version.
     compacted_rv: u64,
 }
 
 /// Leases: gateway soft state. Renewals never reach the log; creation,
-/// deletion and every other change do (§4). Lock order: a shard, then
-/// `publish`; never a shard under `publish`.
+/// deletion and every other change do (§4). Lock order: a shard, or all of
+/// them in order, then `publish`; never a shard under `publish`.
 struct Leases {
     shards: Vec<Mutex<HashMap<String, Arc<Obj>>>>,
     publish: Mutex<LeasePub>,
@@ -758,6 +768,7 @@ impl Leases {
                 firehose: broadcast::channel(1 << 16).0,
                 anon: false,
                 history: VecDeque::new(),
+                kept_rv: 0,
                 compacted_rv: 0,
             }),
             rv: AtomicU64::new(rv),
@@ -1498,6 +1509,8 @@ impl Store {
             pp.keys.clear();
         }
         p.holders.clear();
+        // Nobody here knows what was deleted before this map.
+        p.compacted_rv = leases.rv.load(Relaxed);
         for (w, skey) in held {
             if let Some(node) = skey.strip_prefix("kube-node-lease/") {
                 p.holders.insert(node.to_string(), w.clone());
@@ -3050,7 +3063,10 @@ impl Store {
         let mut p = leases.publish.lock().unwrap();
         let rv = leases.rv.fetch_add(1, Relaxed) + 1;
         let obj = build(rv);
-        let before = shard.get(skey).and_then(|o| o.writer.clone());
+        let old = shard.get(skey);
+        let made_rv = old.map_or(rv, |o| o.made_rv.load(Relaxed));
+        obj.made_rv.store(made_rv, Relaxed);
+        let before = old.and_then(|o| o.writer.clone());
         let after = match ty {
             EventType::Deleted => {
                 shard.remove(skey);
@@ -3115,11 +3131,16 @@ impl Store {
         if p.anon {
             if p.history.len() >= HISTORY {
                 if let Some(old) = p.history.pop_front() {
-                    p.compacted_rv = old.rv;
+                    p.kept_rv = old.rv;
+                    if old.ty == EventType::Deleted {
+                        p.compacted_rv = old.rv;
+                    }
                 }
             }
             p.history.push_back(ev.clone());
             let _ = p.firehose.send(ev);
+        } else if ty == EventType::Deleted {
+            p.compacted_rv = rv;
         }
         obj
     }
@@ -3632,8 +3653,10 @@ impl Store {
     /// `from_rv` (all of them at 0) read from the shards after the queue
     /// is registered, so nothing in between is lost; the same version may
     /// then arrive twice, which is harmless, and it never gets `410`.
-    /// Without: the firehose, with the history for resumption, as the
-    /// API's full view.
+    /// Without: the firehose, as the API's full view. What changed since
+    /// `from_rv` is replayed from the history, or if that doesn't go so
+    /// far back, each Lease once as it is now; but it is `410` if a Lease
+    /// may have been deleted that neither shows.
     fn lease_watch(
         &self,
         ns: Option<&str>,
@@ -3672,13 +3695,12 @@ impl Store {
                 })),
             ));
         }
-        self.lease_gate()?;
-        let from_rv = from_rv.unwrap_or_else(|| self.lease_rv());
         let matches = |o: &Obj| ns.is_none_or(|n| o.meta.namespace == n) && f.matches_obj(o);
         let event = |o: &Arc<Obj>| {
+            let made_rv = o.made_rv.load(Relaxed);
             Arc::new(Event {
                 rv: o.rv,
-                ty: if from_rv == 0 {
+                ty: if from_rv.is_some_and(|from| from == 0 || made_rv > from) {
                     EventType::Added
                 } else {
                     EventType::Modified
@@ -3686,10 +3708,19 @@ impl Store {
                 obj: o.clone(),
             })
         };
+        // Under `publish`, so that a replica that stops leading either is
+        // seen here or lets go of this watch (`disconnect`), and so that no
+        // Lease changes between "now" and the first event.
+        let begin = || {
+            self.lease_gate()?;
+            Ok(from_rv.unwrap_or_else(|| self.leases.rv.load(Relaxed)))
+        };
         if let Some(who) = principal {
             let (tx, rx) = tokio::sync::mpsc::channel(LEASE_QUEUE);
+            let from;
             let keys: Vec<String> = {
                 let mut p = self.leases.publish.lock().unwrap();
+                from = begin()?;
                 let pp = p.principals.entry(who).or_default();
                 pp.subs.push(tx);
                 pp.keys.iter().cloned().collect()
@@ -3698,7 +3729,7 @@ impl Store {
             for k in &keys {
                 let shard = self.leases.shard(k).lock().unwrap();
                 if let Some(o) = shard.get(k) {
-                    if o.rv > from_rv && matches(o) {
+                    if o.rv > from && matches(o) {
                         replay.push(event(o));
                     }
                 }
@@ -3706,30 +3737,43 @@ impl Store {
             replay.sort_by_key(|e| e.rv);
             return Ok((replay, WatchRx::Queue(rx)));
         }
-        let rx = {
-            let mut p = self.leases.publish.lock().unwrap();
+        // The map as it is at the version the watch goes on from.
+        let shards = self.leases.shards.iter().map(|s| s.lock().unwrap());
+        let shards: Vec<_> = shards.collect();
+        let mut p = self.leases.publish.lock().unwrap();
+        let from = begin()?;
+        // Also if it is refused: then its client lists again, and what is
+        // deleted meanwhile has to be kept for it.
+        if !p.anon {
             p.anon = true;
-            if from_rv != 0 {
-                if from_rv < p.compacted_rv {
-                    return Err(ApiError::gone(format!(
-                        "too old resource version: {} ({})",
-                        from_rv, p.compacted_rv
-                    )));
-                }
-                let replay = p
-                    .history
-                    .iter()
-                    .filter(|e| e.rv > from_rv && matches(&e.obj))
-                    .cloned()
-                    .collect();
-                return Ok((replay, WatchRx::Lease(p.firehose.subscribe())));
-            }
-            p.firehose.subscribe()
+            p.kept_rv = self.leases.rv.load(Relaxed);
+        }
+        if from != 0 && from < p.compacted_rv {
+            return Err(ApiError::gone(format!(
+                "too old resource version: {} ({})",
+                from, p.compacted_rv
+            )));
+        }
+        let rx = WatchRx::Lease(p.firehose.subscribe());
+        let mut replay: Vec<Arc<Event>> = if from != 0 && from >= p.kept_rv {
+            let seen = p.history.partition_point(|e| e.rv <= from);
+            let events = p.history.range(seen..);
+            events.filter(|e| matches(&e.obj)).cloned().collect()
+        } else {
+            let leases = shards.iter().flat_map(|s| s.values());
+            // The map doesn't show a delete, but one that is kept.
+            let gone = p.history.iter().filter(|e| {
+                from != 0 && e.ty == EventType::Deleted && e.rv > from && matches(&e.obj)
+            });
+            leases
+                .filter(|o| o.rv > from && matches(o))
+                .map(event)
+                .chain(gone.cloned())
+                .collect()
         };
-        let (_, items) = self.lease_list(ns, f);
-        let mut replay: Vec<Arc<Event>> = items.iter().map(event).collect();
+        drop((p, shards));
         replay.sort_by_key(|e| e.rv);
-        Ok((replay, WatchRx::Lease(rx)))
+        Ok((replay, rx))
     }
 }
 
@@ -6334,6 +6378,155 @@ mod tests {
         });
         drop(stores);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a watch of all Leases starts with is the map at one moment: an
+    /// event that comes later is newer than all of it.
+    #[test]
+    fn a_lease_watch_starts_from_one_moment() {
+        let s = Store::new();
+        let names: Vec<String> = (0..64).map(|n| format!("l{n}")).collect();
+        for n in &names {
+            s.create(LEASE, "default", held_lease(n, "a")).unwrap();
+        }
+        let done = AtomicBool::new(false);
+        std::thread::scope(|t| {
+            t.spawn(|| {
+                while !done.load(Relaxed) {
+                    for n in &names {
+                        let o = s.lease_get("default", n).unwrap();
+                        s.renew_lease("default", n, &o.json()).unwrap().unwrap();
+                    }
+                }
+            });
+            let late = (0..300).find_map(|_| {
+                let watch = s.lease_watch_from(None, &Filter::default(), Some(0), None);
+                let (replay, mut rx) = watch.unwrap();
+                let newest = replay.iter().map(|e| e.rv).max().unwrap();
+                let WatchRx::Lease(rx) = &mut rx else {
+                    panic!("not the firehose")
+                };
+                let first = loop {
+                    if let Ok(e) = rx.try_recv() {
+                        break e.rv;
+                    }
+                };
+                (first <= newest).then_some((first, newest))
+            });
+            done.store(true, Relaxed);
+            assert_eq!(late, None, "an event is older than what came before");
+        });
+    }
+
+    /// A watch begins while this replica leads, and at the version there is
+    /// as it begins: what changes before it has the lock is not missed.
+    #[test]
+    fn a_lease_watch_begins_under_the_lock() {
+        let s = Arc::new(Store::new());
+        let during = |from, who: Writer, f: &dyn Fn()| {
+            let p = s.leases.publish.lock().unwrap();
+            let s2 = s.clone();
+            let t = std::thread::spawn(move || {
+                let all = Filter::default();
+                s2.lease_watch_from(None, &all, from, who).map(|_| ())
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            f();
+            drop(p);
+            t.join().unwrap()
+        };
+        during(None, None, &|| {
+            s.leases.rv.fetch_add(5, Relaxed);
+        })
+        .expect("from now");
+        for who in [None, Some(Arc::from("w"))] {
+            let r = during(Some(1), who, &|| s.leading.store(false, Relaxed));
+            assert_eq!(r.expect_err("not leading").code, 503);
+            s.leading.store(true, Relaxed);
+        }
+    }
+
+    /// A watch of all Leases that starts where nothing was kept of what
+    /// has changed since is told so, and its client lists again.
+    #[test]
+    fn a_lease_watch_misses_nothing_unsaid() {
+        let s = Arc::new(Store::new());
+        let renew = |t: u32| {
+            let o = s.get(LEASE, "default", "l").unwrap();
+            let body = String::from_utf8(o.json().to_vec()).unwrap();
+            let at = body.find("renewTime\":\"").unwrap() + 12;
+            let body = format!(
+                "{}2026-10-26T00:00:{t:02}.000000Z{}",
+                &body[..at],
+                &body[at + 27..]
+            );
+            s.renew_lease("default", "l", body.as_bytes())
+                .unwrap()
+                .unwrap()
+                .rv
+        };
+        let watch = |rv| {
+            s.watch(LEASE, None, &Filter::default(), rv)
+                .map(|(r, rx)| (r.len(), rx))
+        };
+        s.create(LEASE, "default", held_lease("k", "a")).unwrap();
+        let listed = s.list(LEASE, None, &Filter::default()).0;
+        s.create(LEASE, "default", held_lease("l", "a")).unwrap();
+        renew(0);
+        let (made, _) = s
+            .watch(LEASE, None, &Filter::default(), listed)
+            .expect("nothing was deleted");
+        assert_eq!(made.len(), 1);
+        assert_eq!(made[0].ty, EventType::Added, "l is new to this watch");
+        s.leases.disconnect();
+        let listed = s.list(LEASE, None, &Filter::default()).0;
+        renew(1);
+        // Nobody watched, so that event was not kept; the Lease is there.
+        assert_eq!(watch(listed).unwrap().0, 1);
+        let listed = s.list(LEASE, None, &Filter::default()).0;
+        renew(2);
+        renew(3);
+        assert_eq!(watch(listed).unwrap().0, 2);
+        s.leases.disconnect();
+        assert_eq!(watch(listed).unwrap().0, 1);
+        // A delete that nobody watched can't be told from the map.
+        s.leases.disconnect();
+        s.create(LEASE, "default", held_lease("m", "a")).unwrap();
+        rt().block_on(s.delete(LEASE, "default", "m", None))
+            .unwrap();
+        assert_eq!(watch(listed).err().expect("a delete").code, 410);
+        let listed = s.list(LEASE, None, &Filter::default()).0;
+        assert_eq!(watch(listed).unwrap().0, 0);
+        // One that somebody watched is in the history.
+        s.leases.disconnect();
+        s.create(LEASE, "default", held_lease("m", "a")).unwrap();
+        let listed = s.list(LEASE, None, &Filter::default()).0;
+        renew(4);
+        let now = s.list(LEASE, None, &Filter::default()).0;
+        let _watching = watch(now).unwrap();
+        rt().block_on(s.delete(LEASE, "default", "m", None))
+            .unwrap();
+        let (missed, _) = s.watch(LEASE, None, &Filter::default(), listed).unwrap();
+        let types: Vec<EventType> = missed.iter().map(|e| e.ty).collect();
+        assert_eq!(types, [EventType::Modified, EventType::Deleted]);
+        // Who lists again gets there, whatever is deleted meanwhile.
+        s.leases.disconnect();
+        let refused = [(); 2].map(|()| {
+            s.create(LEASE, "default", held_lease("m", "a")).unwrap();
+            let listed = s.list(LEASE, None, &Filter::default()).0;
+            rt().block_on(s.delete(LEASE, "default", "m", None))
+                .unwrap();
+            watch(listed).is_err()
+        });
+        assert_eq!(refused, [true, false]);
+        // What a replica does when it stops leading and leads again.
+        s.leases.disconnect();
+        s.leases
+            .retire_map(s.leases.rv.load(Relaxed) >> LEASE_TERM_SHIFT);
+        Store::reload_leases(&s.reader, &s.leases);
+        assert_eq!(watch(listed).err().expect("from another map").code, 410);
+        let listed = s.list(LEASE, None, &Filter::default()).0;
+        assert_eq!(watch(listed).unwrap().0, 0);
     }
 
     /// A Lease watch with an identity receives the Leases that identity
