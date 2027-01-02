@@ -441,6 +441,10 @@ const UNCONDITIONAL_RETRY: Duration = Duration::from_secs(10);
 /// kubelet's is under 1 KiB. A bigger one goes the general path each time.
 const LEASE_IN_PLACE: usize = 64 << 10;
 
+/// Why a write is unavailable that reached a leader and was not answered,
+/// as etcd says it: it may be in the log, or get there yet.
+const OUTCOME_UNKNOWN: &str = "leader changed";
+
 /// One binding for `Store::bind_pods`.
 #[derive(Debug, Clone)]
 pub struct Bind {
@@ -1138,7 +1142,8 @@ fn applier_repl(
             for i in (0..ops.len()).rev() {
                 if replies[i].1.is_some_and(|rv| !stays(rv)) {
                     ops.remove(i);
-                    let why = ApplyError::Unavailable("leader changed");
+                    // Not proposed, and will not be.
+                    let why = ApplyError::Unavailable("no leader");
                     let _ = replies.remove(i).0.send(Err(why));
                 }
             }
@@ -1167,10 +1172,10 @@ fn applier_repl(
             Err(e) => {
                 let why = match e {
                     ProposeError::NoLeader | ProposeError::NotLeading => "no leader",
-                    ProposeError::Unknown(_) => "leader changed",
+                    ProposeError::Unknown(_) => OUTCOME_UNKNOWN,
                     ProposeError::Fatal(m) => {
                         eprintln!("replication stopped: {m}");
-                        "replication stopped"
+                        OUTCOME_UNKNOWN
                     }
                 };
                 for (reply, _) in replies.drain(..) {
@@ -3240,7 +3245,16 @@ impl Store {
                 .unwrap_or(Err(ApplyError::Decode("applier stopped")));
             let skey = Self::lease_key(&key.ns, &key.name);
             let mut shard = leases.shard(&skey).lock().unwrap();
-            if let Some(old) = &old {
+            let first = leases.first.load(SeqCst);
+            // In a map that was given up, a Lease that has changed since is
+            // nobody's to renew: it stays marked, and its writers wait for
+            // the next map. So it does if nobody can say whether it has:
+            // then another replica leads, and this one is about to hear.
+            let stays = match &logged {
+                Ok(_) => map >= first,
+                Err(e) => *e != ApplyError::Unavailable(OUTCOME_UNKNOWN),
+            };
+            if let Some(old) = old.filter(|_| stays) {
                 old.logging.store(false, Relaxed);
             }
             logged.map_err(|e| Self::api_err(&KINDS[LEASE], &key.name, e))?;
@@ -3248,7 +3262,6 @@ impl Store {
             // map it rebuilt from a log that has this transition, and may
             // have later ones of the same Lease. This one was made all the
             // same; its version is one from before all that are in the map.
-            let first = leases.first.load(SeqCst);
             if map < first {
                 return Ok(build(first));
             }
@@ -4095,7 +4108,10 @@ impl Store {
             "AlreadyExists" => ApplyError::AlreadyExists { current },
             "Conflict" => ApplyError::Conflict { current },
             "NotFound" => ApplyError::NotFound,
-            "ServiceUnavailable" => ApplyError::Unavailable("lease not logged"),
+            "ServiceUnavailable" if e.message == OUTCOME_UNKNOWN => {
+                ApplyError::Unavailable(OUTCOME_UNKNOWN)
+            }
+            "ServiceUnavailable" => ApplyError::Unavailable("no leader"),
             _ => ApplyError::Decode("lease"),
         }
     }
@@ -5903,6 +5919,35 @@ mod tests {
         });
     }
 
+    /// A change whose fate is not known may be in the log: the Lease is
+    /// not its old holder's to renew. One that surely isn't there leaves
+    /// the Lease as it was.
+    #[test]
+    fn a_change_that_may_be_logged_keeps_the_lease() {
+        let s = Store::new();
+        rt().block_on(async {
+            let key = Store::key(LEASE, "default", "l");
+            let v = held_lease("l", "a");
+            let old = s.create_as(LEASE, "default", v, None).await.unwrap();
+            for (why, stays) in [("no leader", true), (OUTCOME_UNKNOWN, false)] {
+                let (reply, logged) = oneshot::channel();
+                old.logging.store(true, Relaxed);
+                reply.send(Err(ApplyError::Unavailable(why))).unwrap();
+                let (gone, map) = (Some(old.clone()), old.rv);
+                let r = s.lease_finish(&key, logged, map, gone, EventType::Modified, |_| {
+                    unreachable!("not made")
+                });
+                assert_eq!(r.await.expect_err(why).code, 503);
+                assert_eq!(!old.logging.load(Relaxed), stays, "{why}");
+            }
+            // The etcd door says which of the two it was.
+            old.logging.store(false, Relaxed);
+            s.leading.store(false, SeqCst);
+            let r = s.raw_delete(LEASE, "default", "l", None).await;
+            assert_eq!(r, Err(ApplyError::Unavailable("no leader")));
+        });
+    }
+
     /// What a write makes of a Lease is worked out with its shard free:
     /// a big patch takes its time, and others are in that shard.
     #[test]
@@ -6159,6 +6204,23 @@ mod tests {
             put_lease(&s, "take", &taken_over(&now, "d"), "d")
                 .await
                 .unwrap();
+
+            // Nor is the Lease its old holder's again on the map that was
+            // given up, for as long as that is the one there is.
+            let old = s.lease_get("default", "take").unwrap();
+            let v = taken_over(&old, "e");
+            let take = put_lease(&s, "take", &v, "e");
+            let mut take = std::pin::pin!(take);
+            assert!(futures_util::poll!(take.as_mut()).is_pending());
+            // Not letting its request hear of it yet.
+            while logged_lease(&s, "take").unwrap()["spec"]["holderIdentity"] != "e" {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            s.leases
+                .retire_map(s.leases.rv.load(Relaxed) >> LEASE_TERM_SHIFT);
+            take.await.unwrap();
+            let renewed = s.renew_lease("default", "take", &old.json());
+            assert!(renewed.is_none(), "{:?}", renewed.unwrap().map(|o| o.rv));
 
             // The next map waits for what the applier took from this one.
             s.leases.proposing.store(true, SeqCst);
