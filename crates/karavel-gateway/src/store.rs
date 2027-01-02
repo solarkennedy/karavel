@@ -329,6 +329,15 @@ impl Obj {
             .clone()
     }
 
+    /// That JSON, decoded. An error, not a panic, if it can't be: writes
+    /// ask for it under a lock that others need.
+    fn value(&self) -> Result<Value, ApiError> {
+        serde_json::from_slice(&self.json()).map_err(|e| {
+            let (kind, name) = (self.kind().plural, &self.meta.name);
+            ApiError::internal(format!("{kind} \"{name}\" can't be read: {e}"))
+        })
+    }
+
     /// The stored message with `resourceVersion` merged in, ready for the
     /// envelope; `None` for JSON-only objects.
     pub fn proto(&self) -> Option<Bytes> {
@@ -627,6 +636,62 @@ fn is_renewal(current: &Value, next: &Value) -> bool {
             &["resourceVersion", "managedFields"],
         )
         && same_but(current, next, &["spec", "metadata"])
+}
+
+/// How deep an object may be nested: as deep as `serde_json` reads.
+const MAX_DEPTH: usize = 127;
+
+/// How much one JSON patch may copy and move, in bytes of JSON.
+const MAX_COPIED: usize = 3 << 20;
+
+/// How deep `v` is nested, and about how long it is as JSON.
+fn extent(v: &Value) -> (usize, usize) {
+    let (mut depth, mut len) = (0, 2);
+    let mut add = |key: usize, v: &Value| {
+        let (d, l) = extent(v);
+        depth = depth.max(d);
+        len += key + l + 1;
+    };
+    match v {
+        Value::Array(a) => a.iter().for_each(|v| add(0, v)),
+        Value::Object(o) => o.iter().for_each(|(k, v)| add(k.len() + 3, v)),
+        Value::String(s) => return (0, s.len() + 2),
+        _ => return (0, 4),
+    }
+    (depth + 1, len)
+}
+
+/// Apply a JSON patch. It can copy a part of `doc` into that part, which
+/// makes it twice as deep and twice as big each time: a few dozen such
+/// operations are more than the stack or the memory hold, so each one is
+/// looked at before it is done. They are applied one by one, because
+/// `json_patch` panics if it can't undo those before one that fails.
+fn json_patch_in_bounds(doc: &mut Value, patch: &json_patch::Patch) -> Result<(), ApiError> {
+    use json_patch::PatchOperation as Op;
+    let failed = |why: String| ApiError::bad_request(format!("json patch failed: {why}"));
+    let mut copied = 0;
+    for (i, op) in patch.iter().enumerate() {
+        let (value, from) = match op {
+            Op::Add(o) => (Some(&o.value), None),
+            Op::Replace(o) => (Some(&o.value), None),
+            Op::Copy(o) => (None, doc.pointer(o.from.as_str())),
+            Op::Move(o) => (None, doc.pointer(o.from.as_str())),
+            Op::Remove(_) | Op::Test(_) => (None, None),
+        };
+        let (depth, len) = value.or(from).map(extent).unwrap_or_default();
+        copied += from.map_or(0, |_| len);
+        if op.path().count() + depth > MAX_DEPTH {
+            return Err(failed(format!("operation '/{i}' nests too deep")));
+        }
+        if copied > MAX_COPIED {
+            return Err(failed(format!("operation '/{i}' copies too much")));
+        }
+        json_patch::patch(doc, std::slice::from_ref(op)).map_err(|mut e| {
+            e.operation = i;
+            failed(e.to_string())
+        })?;
+    }
+    Ok(())
 }
 
 /// Make a field of the metadata what it was before a write, if it was.
@@ -1765,6 +1830,10 @@ impl Store {
     }
 
     fn to_bytes(kind: &KindInfo, v: &Value) -> Result<Bytes, ApiError> {
+        if extent(v).0 > MAX_DEPTH {
+            let why = format!("{} nests too deep", kind.kind);
+            return Err(ApiError::bad_request(why));
+        }
         proto::encode(kind.api_version, kind.kind, v)
             .map(Bytes::from)
             .map_err(|e| ApiError::bad_request(format!("encode {}: {e}", kind.kind)))
@@ -1981,6 +2050,13 @@ impl Store {
                 )))
             }
         };
+        // JSON inside may nest too deep, but only if there is enough of it.
+        let opens = |b: &&u8| matches!(**b, b'[' | b'{');
+        if bytes.iter().filter(opens).count() > MAX_DEPTH / 2 {
+            let v = proto::decode_object(kind.api_version, kind.kind, &bytes)
+                .map_err(|e| ApiError::bad_request(format!("decode {}: {e}", kind.kind)))?;
+            Self::to_bytes(kind, &v)?;
+        }
         let meta = Self::meta_from_proto(k, &bytes)?;
         let key = Self::key(k, &meta.namespace, &meta.name);
         let op = Op::Put {
@@ -2348,8 +2424,7 @@ impl Store {
                     ));
                 }
             }
-            let current: Value = serde_json::from_slice(&old.json()).expect("stored json");
-            let next = f(current)?;
+            let next = f(old.value()?)?;
             if deletion_due(&next) {
                 // The last finalizer of a terminating object was cleared:
                 // the update removes it, as upstream's registry does.
@@ -2545,8 +2620,7 @@ impl Store {
             if content_type == "application/json-patch+json" {
                 let p: json_patch::Patch = serde_json::from_value(patch.clone())
                     .map_err(|e| ApiError::bad_request(format!("invalid json patch: {e}")))?;
-                json_patch::patch(current, &p)
-                    .map_err(|e| ApiError::bad_request(format!("json patch failed: {e}")))?;
+                json_patch_in_bounds(current, &p)?;
                 // A patch may replace the root itself.
                 if !current.is_object() {
                     return Err(ApiError::bad_request(
@@ -2654,7 +2728,7 @@ impl Store {
                 // this one: nothing to write (upstream's BeforeDelete),
                 // or a client that deletes on every event it sees of a
                 // terminating pod writes it in a loop.
-                let cur: Value = serde_json::from_slice(&old.json()).expect("stored json");
+                let cur = old.value()?;
                 let period = grace
                     .or_else(|| cur["spec"]["terminationGracePeriodSeconds"].as_i64())
                     .unwrap_or(30);
@@ -2691,8 +2765,8 @@ impl Store {
         let old = self
             .get(k, ns, name)
             .ok_or_else(|| ApiError::not_found(&format!("{} \"{}\"", kind.plural, name)))?;
-        if has_finalizers(&old) {
-            let cur: Value = serde_json::from_slice(&old.json()).expect("stored json");
+        if has_finalizers(&old)? {
+            let cur = old.value()?;
             if !cur["metadata"]["deletionTimestamp"].is_null()
                 && cur["metadata"]["deletionGracePeriodSeconds"].as_i64() == Some(0)
             {
@@ -3426,7 +3500,7 @@ impl Store {
                 Ok((old, writer))
             });
             let (old, writer) = found.await?;
-            let mut current: Value = serde_json::from_slice(&old.json()).expect("stored json");
+            let mut current = old.value()?;
             self.lease_identity(ns, name, &mut current);
             let (next, bytes) = Self::lease_as_logged(&f(current.clone())?)?;
             let renewal = is_renewal(&current, &next);
@@ -3601,10 +3675,7 @@ impl Store {
             if old.logging.load(Relaxed) {
                 return None;
             }
-            let (sent, mut current) = (
-                decoded,
-                serde_json::from_slice(&stored).expect("stored json"),
-            );
+            let (sent, mut current) = (decoded, old.value().ok()?);
             self.lease_identity(ns, name, &mut current);
             let next = Self::merge_update(&KINDS[LEASE], current.clone(), &sent, false).ok()?;
             let (logged, _) = Self::lease_as_logged(&next).ok()?;
@@ -4348,15 +4419,9 @@ pub(crate) fn set_pod_scheduled(pod: &mut core::Pod, scheduled: bool, reason: &s
 }
 
 /// Whether the stored object carries finalizers.
-fn has_finalizers(obj: &Obj) -> bool {
-    serde_json::from_slice::<Value>(&obj.json())
-        .ok()
-        .and_then(|v| {
-            v["metadata"]["finalizers"]
-                .as_array()
-                .map(|a| !a.is_empty())
-        })
-        .unwrap_or(false)
+fn has_finalizers(obj: &Obj) -> Result<bool, ApiError> {
+    let finalizers = obj.value()?["metadata"]["finalizers"].take();
+    Ok(finalizers.as_array().is_some_and(|a| !a.is_empty()))
 }
 
 /// Upstream's rule for removing an object on update: it is terminating,
@@ -6115,6 +6180,112 @@ mod tests {
                     }
                 }
             }
+        });
+    }
+
+    /// JSON inside a protobuf message is read from its own start, so an
+    /// object can nest deeper than it may. It is refused as it comes, and
+    /// one that is there all the same is not taken for what it isn't.
+    #[test]
+    fn a_protobuf_object_nests_no_deeper_than_json() {
+        let s = Store::new();
+        let deep = (0..125).fold(json!([]), |v, _| json!([v]));
+        let object = |kind: &str| {
+            let meta = json!({"name": "o", "finalizers": ["a/b"],
+                "managedFields": [{"manager": "m", "fieldsV1": deep}]});
+            let v =
+                json!({"metadata": meta, "spec": {"containers": [{"name": "c", "image": "i"}]}});
+            proto::encode("v1", kind, &v).unwrap()
+        };
+        rt().block_on(async {
+            let pod = object("Pod");
+            let r = s.create_proto(POD, "default", &pod).await;
+            assert_eq!(r.expect_err("a Pod").code, 400);
+            let map = object("ConfigMap");
+            let v = proto::decode_object("v1", "ConfigMap", &map).unwrap();
+            let r = s.create_as(CONFIGMAP, "default", v, None).await;
+            assert_eq!(r.expect_err("a ConfigMap").code, 400);
+            // The apiserver's own, which it has looked at.
+            let put = s.raw_put(CONFIGMAP, "default", "o", map.into(), Some(0));
+            put.await.unwrap();
+            let r = s.delete(CONFIGMAP, "default", "o", None).await;
+            assert_eq!(r.expect_err("it has a finalizer").code, 500);
+            assert!(s.get(CONFIGMAP, "default", "o").is_some());
+        });
+    }
+
+    /// A JSON patch can copy a part of an object into itself, over and
+    /// over. What it makes has to be an object that can be read again.
+    #[test]
+    fn a_json_patch_makes_nothing_too_deep_or_too_big() {
+        let s = Store::new();
+        let json = "application/json-patch+json";
+        let deep = |n: usize| (0..n).fold(json!([]), |v, _| json!([v]));
+        rt().block_on(async {
+            for (k, name) in [(CONFIGMAP, "c"), (LEASE, "l")] {
+                let v = if k == LEASE {
+                    held_lease(name, "a")
+                } else {
+                    json!({"metadata": {"name": name}})
+                };
+                s.create_as(k, "default", v, None).await.unwrap();
+                let patch = |ops: Value| {
+                    let ops = serde_json::to_vec(&ops).unwrap();
+                    let s = &s;
+                    async move { s.patch(k, "default", name, json, &ops, false).await }
+                };
+                // One that fails after a move that can't be undone in place.
+                let ops = json!([
+                    {"op": "move", "from": "/metadata/name", "path": "/metadata"},
+                    {"op": "remove", "path": "/nope"}
+                ]);
+                assert_eq!(patch(ops).await.expect_err("fails").code, 400);
+                // Twice as deep each time.
+                let mut ops = vec![json!({"op": "add", "path": "/junk", "value": []})];
+                for i in 0..8 {
+                    let path = format!("/junk{}/-", "/0".repeat((1 << i) - 1));
+                    ops.push(json!({"op": "copy", "from": "/junk", "path": path}));
+                }
+                assert_eq!(patch(json!(ops)).await.expect_err("depth").code, 400);
+                // Twice as big each time.
+                let mut ops =
+                    vec![json!({"op": "add", "path": "/junk", "value": {"a": "x".repeat(99)}})];
+                for i in 0..16 {
+                    ops.push(json!({"op": "copy", "from": "/junk", "path": format!("/junk/{i}")}));
+                }
+                assert_eq!(patch(json!(ops)).await.expect_err("size").code, 400);
+                // Deeper with every patch, as far as it goes.
+                for n in 0..10 {
+                    let path = match n {
+                        0 => String::from("/junk"),
+                        n => format!("/junk{}/-", "/0".repeat(40 * n - 1)),
+                    };
+                    let op = json!([{"op": "add", "path": path, "value": deep(39)}]);
+                    if let Err(e) = patch(op).await {
+                        assert_eq!(e.code, 400);
+                        break;
+                    }
+                    let op =
+                        json!([{"op": "add", "path": "/metadata/labels", "value": {"a": "b"}}]);
+                    patch(op).await.unwrap();
+                }
+                // Other kinds drop a field that isn't theirs as they are stored.
+                let o = s.get(k, "default", name).unwrap();
+                serde_json::from_slice::<Value>(&o.json()).unwrap();
+            }
+            let o = s.lease_get("default", "l").unwrap();
+            let o = put_lease(&s, "l", &taken_over(&o, "b"), "b").await.unwrap();
+            // The managed fields have JSON of their own inside, which is read
+            // from its own start as the apiserver sends it.
+            let mut v: Value = serde_json::from_slice(&o.json()).unwrap();
+            v["metadata"]["managedFields"] = json!([{"manager": "m", "fieldsV1": deep(125)}]);
+            let bytes = proto::encode("coordination.k8s.io/v1", "Lease", &v).unwrap();
+            let r = s
+                .raw_put(LEASE, "default", "l", bytes.into(), Some(o.rv))
+                .await;
+            assert!(r.is_err());
+            let o = s.lease_get("default", "l").unwrap();
+            put_lease(&s, "l", &taken_over(&o, "c"), "c").await.unwrap();
         });
     }
 
