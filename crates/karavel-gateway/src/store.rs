@@ -32,7 +32,10 @@ use prost::Message;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Relaxed, SeqCst},
+};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{broadcast, oneshot, watch};
@@ -210,6 +213,15 @@ pub struct Obj {
     /// Leases only: the principal that last renewed, so renewals are
     /// delivered to their holder alone.
     pub writer: Writer,
+    /// Leases only: a transition of this version is on its way through
+    /// the log, and no other write of it is taken until that is done.
+    /// Set and read under the Lease's shard lock.
+    logging: AtomicBool,
+    /// Leases only: the version it was created at, 0 if before this map.
+    made_rv: AtomicU64,
+    /// Leases only: where `json` has the version, if it is the text of a
+    /// renewal as its client sent it. 0 if it is not.
+    version_at: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -234,10 +246,20 @@ impl Obj {
             json: cell,
             created: Instant::now(),
             writer: None,
+            logging: AtomicBool::new(false),
+            made_rv: AtomicU64::new(0),
+            version_at: 0,
         })
     }
 
-    fn new_json(kind: usize, rv: u64, meta: Meta, json: Bytes, writer: Writer) -> Arc<Obj> {
+    fn new_json(
+        kind: usize,
+        rv: u64,
+        meta: Meta,
+        json: Bytes,
+        writer: Writer,
+        version_at: usize,
+    ) -> Arc<Obj> {
         let cell = OnceLock::new();
         let _ = cell.set(json);
         Arc::new(Obj {
@@ -248,6 +270,9 @@ impl Obj {
             json: cell,
             created: Instant::now(),
             writer,
+            logging: AtomicBool::new(false),
+            made_rv: AtomicU64::new(0),
+            version_at,
         })
     }
 
@@ -270,6 +295,9 @@ impl Obj {
             json: cell,
             created: self.created,
             writer,
+            logging: AtomicBool::new(false),
+            made_rv: AtomicU64::new(0),
+            version_at: 0,
         })
     }
 
@@ -299,6 +327,15 @@ impl Obj {
                 Bytes::from(serde_json::to_vec(&v).expect("json encode"))
             })
             .clone()
+    }
+
+    /// That JSON, decoded. An error, not a panic, if it can't be: writes
+    /// ask for it under a lock that others need.
+    fn value(&self) -> Result<Value, ApiError> {
+        serde_json::from_slice(&self.json()).map_err(|e| {
+            let (kind, name) = (self.kind().plural, &self.meta.name);
+            ApiError::internal(format!("{kind} \"{name}\" can't be read: {e}"))
+        })
     }
 
     /// The stored message with `resourceVersion` merged in, ready for the
@@ -414,6 +451,14 @@ impl ApiError {
 /// exhausted half the time).
 const UNCONDITIONAL_RETRY: Duration = Duration::from_secs(10);
 
+/// The biggest Lease, in bytes, that is decoded with its shard locked. A
+/// kubelet's is under 1 KiB. A bigger one goes the general path each time.
+const LEASE_IN_PLACE: usize = 64 << 10;
+
+/// Why a write is unavailable that reached a leader and was not answered,
+/// as etcd says it: it may be in the log, or get there yet.
+const OUTCOME_UNKNOWN: &str = "leader changed";
+
 /// One binding for `Store::bind_pods`.
 #[derive(Debug, Clone)]
 pub struct Bind {
@@ -494,11 +539,16 @@ pub fn kind_index(code: u8) -> Option<usize> {
     }
 }
 
-/// Lease events kept for the anonymous stream's watch resumption; older
-/// versions get `410 Gone`. Kept only once an anonymous watch has been
-/// opened: identified watchers resume from their own keys and never see
-/// 410. At 100k renewals/s this is 2.6 s of events.
+/// Lease events kept for the anonymous stream's watch resumption; from
+/// an older version it gets each Lease that changed as it is now, or `410
+/// Gone`. Kept only once an anonymous watch has been opened: identified
+/// watchers resume from their own keys and never see 410. At 100k
+/// renewals/s this is 2.6 s of events.
 const HISTORY: usize = 1 << 18;
+/// What the store gives a Lease as it is created, and keeps.
+const LEASE_IDENTITY: [&str; 2] = ["uid", "creationTimestamp"];
+/// A replica's Lease versions have its term above this bit.
+const LEASE_TERM_SHIFT: u32 = 44;
 /// Shards of the lease map. The long walks (a list, the lifecycle sweep,
 /// a resume) hold one shard at a time while renewals on the others go on.
 const LEASE_SHARDS: usize = 64;
@@ -509,12 +559,12 @@ const LEASE_QUEUE: usize = 1 << 14;
 /// receives ~145k pods' events over the run).
 const POD_QUEUE: usize = 1 << 16;
 
-/// The protobuf field number the Lease's creator is written under in the
+/// The protobuf field number the Lease's writer is written under in the
 /// logged bytes: an unknown field to every decoder, so the object a
 /// client sees is unchanged, and recovery can restore who holds the Lease
-/// (a watch with an identity is routed by it). Renewals are not logged,
-/// so a Lease that changed hands reverts to its creator's view after a
-/// restart until the next renewal claims it.
+/// (a watch with an identity is routed by it). It is the writer of the
+/// last transition; renewals are not logged, so an identity that only
+/// renewed a Lease has its watch again once it renews after a restart.
 const LEASE_WRITER_FIELD: u64 = 65000;
 
 fn lease_bytes_with_writer(bytes: Bytes, writer: &Writer) -> Bytes {
@@ -529,7 +579,7 @@ fn lease_bytes_with_writer(bytes: Bytes, writer: &Writer) -> Bytes {
     Bytes::from(out)
 }
 
-/// The creator written by [`lease_bytes_with_writer`], if any: a walk
+/// The writer written by [`lease_bytes_with_writer`], if any: a walk
 /// over the top-level fields.
 fn lease_writer(mut b: &[u8]) -> Writer {
     fn varint(b: &mut &[u8]) -> Option<u64> {
@@ -565,6 +615,143 @@ fn lease_writer(mut b: &[u8]) -> Writer {
         }
     }
     None
+}
+
+/// Whether a write that makes `next` of `current` is a renewal: it
+/// changes `spec.renewTime` and nothing else. Every other write of a
+/// Lease is a transition. The managed fields do not count: the apiserver
+/// puts the time of every update into them.
+fn is_renewal(current: &Value, next: &Value) -> bool {
+    let same_but = |a: &Value, b: &Value, skip: &[&str]| match (a.as_object(), b.as_object()) {
+        (Some(a), Some(b)) => a
+            .iter()
+            .filter(|(k, _)| !skip.contains(&k.as_str()))
+            .eq(b.iter().filter(|(k, _)| !skip.contains(&k.as_str()))),
+        _ => a == b,
+    };
+    same_but(&current["spec"], &next["spec"], &["renewTime"])
+        && same_but(
+            &current["metadata"],
+            &next["metadata"],
+            &["resourceVersion", "managedFields"],
+        )
+        && same_but(current, next, &["spec", "metadata"])
+}
+
+/// How deep an object may be nested: as deep as `serde_json` reads.
+const MAX_DEPTH: usize = 127;
+
+/// How much one JSON patch may copy and move, in bytes of JSON.
+const MAX_COPIED: usize = 3 << 20;
+
+/// How deep `v` is nested, and about how long it is as JSON.
+fn extent(v: &Value) -> (usize, usize) {
+    let (mut depth, mut len) = (0, 2);
+    let mut add = |key: usize, v: &Value| {
+        let (d, l) = extent(v);
+        depth = depth.max(d);
+        len += key + l + 1;
+    };
+    match v {
+        Value::Array(a) => a.iter().for_each(|v| add(0, v)),
+        Value::Object(o) => o.iter().for_each(|(k, v)| add(k.len() + 3, v)),
+        Value::String(s) => return (0, s.len() + 2),
+        _ => return (0, 4),
+    }
+    (depth + 1, len)
+}
+
+/// Apply a JSON patch. It can copy a part of `doc` into that part, which
+/// makes it twice as deep and twice as big each time: a few dozen such
+/// operations are more than the stack or the memory hold, so each one is
+/// looked at before it is done. They are applied one by one, because
+/// `json_patch` panics if it can't undo those before one that fails.
+fn json_patch_in_bounds(doc: &mut Value, patch: &json_patch::Patch) -> Result<(), ApiError> {
+    use json_patch::PatchOperation as Op;
+    let failed = |why: String| ApiError::bad_request(format!("json patch failed: {why}"));
+    let mut copied = 0;
+    for (i, op) in patch.iter().enumerate() {
+        let (value, from) = match op {
+            Op::Add(o) => (Some(&o.value), None),
+            Op::Replace(o) => (Some(&o.value), None),
+            Op::Copy(o) => (None, doc.pointer(o.from.as_str())),
+            Op::Move(o) => (None, doc.pointer(o.from.as_str())),
+            Op::Remove(_) | Op::Test(_) => (None, None),
+        };
+        let (depth, len) = value.or(from).map(extent).unwrap_or_default();
+        copied += from.map_or(0, |_| len);
+        if op.path().count() + depth > MAX_DEPTH {
+            return Err(failed(format!("operation '/{i}' nests too deep")));
+        }
+        if copied > MAX_COPIED {
+            return Err(failed(format!("operation '/{i}' copies too much")));
+        }
+        json_patch::patch(doc, std::slice::from_ref(op)).map_err(|mut e| {
+            e.operation = i;
+            failed(e.to_string())
+        })?;
+    }
+    Ok(())
+}
+
+/// Make a field of the metadata what it was before a write, if it was.
+fn put_back(v: &mut Value, field: &str, was: Value) {
+    let md = &mut v["metadata"];
+    if !was.is_null() {
+        md[field] = was;
+    } else if let Some(md) = md.as_object_mut() {
+        md.remove(field);
+    }
+}
+
+/// Where `what` ends in `b`.
+fn find(b: &[u8], what: &[u8]) -> Option<usize> {
+    let at = b
+        .windows(what.len())
+        .position(|w| w[0] == what[0] && w == what)?;
+    Some(at + what.len())
+}
+
+/// Whether the version at `body[rv]` is the Lease's own: it is what
+/// `metadata.resourceVersion` says in `sent`, which is `body` decoded, and
+/// with another one there nothing else would be different.
+fn is_version_at(body: &[u8], rv: std::ops::Range<usize>, sent: &Value) -> bool {
+    let (mut other, mut want) = (body.to_vec(), sent.clone());
+    let Some(own) = want.pointer_mut("/metadata/resourceVersion") else {
+        return false;
+    };
+    let is = std::str::from_utf8(&body[rv.clone()]).is_ok_and(|rv| *own == rv);
+    // No version starts with a 0.
+    other.splice(rv, *b"0");
+    *own = Value::from("0");
+    is && serde_json::from_slice::<Value>(&other).is_ok_and(|other| other == want)
+}
+
+/// [`is_renewal`] without decoding anything, for a client that writes the
+/// Lease back as it wrote it last time, which is every renewal but its
+/// first: `body` is `stored` but for the version, whose value is at
+/// `body[rv]`, and the `renewTime` in the spec after it. False decides
+/// nothing.
+fn is_renewal_text(stored: &[u8], body: &[u8], rv: std::ops::Range<usize>) -> bool {
+    let quote = |b: &[u8]| b.iter().position(|&c| c == b'"');
+    let same = || {
+        let was = stored.strip_prefix(&body[..rv.start])?;
+        let (was, now) = (&was[quote(was)?..], &body[rv.end..]);
+        // No field of the metadata has an object under this key, and a
+        // quote inside a string is escaped: this is the Lease's spec.
+        let spec = find(now, b"\"spec\":{")?;
+        let at = spec + find(&now[spec..], b"\"renewTime\":\"")?;
+        let (was, now) = (was.strip_prefix(&now[..at])?, &now[at..]);
+        let ((old, was), (new, now)) = (was.split_at(quote(was)?), now.split_at(quote(now)?));
+        // As the log would give it back: that is what Go clients read.
+        let time = |t: &[u8]| {
+            let t = std::str::from_utf8(t).ok()?;
+            (t.len() == 27 && t.contains('T') && t.ends_with('Z')).then_some(())?;
+            proto::parse_rfc3339(t)
+        };
+        Some(time(old).is_some() && time(new).is_some() && was == now)
+    };
+    same().unwrap_or(false)
 }
 
 fn lease_shard_index(skey: &str) -> usize {
@@ -605,16 +792,24 @@ struct LeasePub {
     /// from then on.
     anon: bool,
     history: VecDeque<Arc<Event>>,
+    /// `history` has every event after this version. What changed before
+    /// it, the map shows,
+    kept_rv: u64,
+    /// but not a delete: no watch starts from before this version.
     compacted_rv: u64,
 }
 
-/// Leases: gateway soft state. Renewals never reach the log; creation
-/// and deletion do (§4). Lock order: a shard, then `publish`; never a
-/// shard under `publish`.
+/// Leases: gateway soft state. Renewals never reach the log; creation,
+/// deletion and every other change do (§4). Lock order: a shard, or all of
+/// them in order, then `publish`; never a shard under `publish`.
 struct Leases {
     shards: Vec<Mutex<HashMap<String, Arc<Obj>>>>,
     publish: Mutex<LeasePub>,
     rv: AtomicU64,
+    /// The lowest version of the map as it was last rebuilt.
+    first: AtomicU64,
+    /// The applier has changes checked against the map and not logged.
+    proposing: AtomicBool,
     /// On a replica that is not leading: the highest Lease version it
     /// has seen come back from the leader, which is what it knows of
     /// the Lease version space.
@@ -638,9 +833,12 @@ impl Leases {
                 firehose: broadcast::channel(1 << 16).0,
                 anon: false,
                 history: VecDeque::new(),
+                kept_rv: 0,
                 compacted_rv: 0,
             }),
             rv: AtomicU64::new(rv),
+            first: AtomicU64::new(0),
+            proposing: AtomicBool::new(false),
             seen: AtomicU64::new(0),
         }
     }
@@ -652,7 +850,19 @@ impl Leases {
     /// comes to lead (2^44 versions a term: years of renewals from a
     /// million nodes).
     fn enter_term(&self, term: u64) {
-        self.rv.fetch_max(term << 44, Relaxed);
+        self.rv.fetch_max(term << LEASE_TERM_SHIFT, Relaxed);
+    }
+
+    /// Before a leader rebuilds its map: nothing checked against the one
+    /// it has is proposed from here on. False while the applier still has
+    /// some on their way to the log.
+    fn retire_map(&self, term: u64) -> bool {
+        self.enter_term(term);
+        let first = self.rv.fetch_add(1, Relaxed) + 1;
+        // The applier sets `proposing` and then reads `first`: one of the
+        // two sees what the other wrote.
+        self.first.store(first, SeqCst);
+        !self.proposing.load(SeqCst)
     }
 
     /// Let go of every Lease watcher: their streams end and they come
@@ -765,8 +975,17 @@ impl Default for StoreOpts {
     }
 }
 
+/// The applier's answer to an op.
+type Logged = oneshot::Receiver<Result<u64, ApplyError>>;
+
 struct Pending {
     op: Op,
+    /// For a Lease's op: a version from the Lease map it was checked
+    /// against. A replica proposes it as the leader, in the term of that
+    /// map and while that is its map, or not at all: any other map, a
+    /// later leader's or one this leader has rebuilt, would not learn of
+    /// it.
+    map: Option<u64>,
     reply: oneshot::Sender<Result<u64, ApplyError>>,
 }
 
@@ -970,39 +1189,72 @@ fn applier(
 /// proposed to the cluster (`karavel_repl::Node::propose`) and it is the
 /// replicated state machine that logs and applies it, here and on every
 /// other replica. A batch that found no leader, or whose leader changed
-/// under it, answers every waiter `Unavailable`.
-fn applier_repl(node: Arc<karavel_repl::Node>, rx: mpsc::Receiver<Pending>, batch: usize) {
+/// under it, answers every waiter `Unavailable`. So does a Lease's op if
+/// this replica does not lead, or its Lease map is no longer the one it
+/// was checked against (`Pending::map`); the rest of its batch goes on.
+fn applier_repl(
+    node: Arc<karavel_repl::Node>,
+    leases: Arc<Leases>,
+    rx: mpsc::Receiver<Pending>,
+    batch: usize,
+) {
     use karavel_repl::ProposeError;
+    type Reply = (oneshot::Sender<Result<u64, ApplyError>>, Option<u64>);
     let mut ops = Vec::with_capacity(batch);
     let mut replies = Vec::with_capacity(batch);
     while let Ok(p) = rx.recv() {
         ops.push(p.op);
-        replies.push(p.reply);
+        replies.push((p.reply, p.map));
         while ops.len() < batch {
             match rx.try_recv() {
                 Ok(p) => {
                     ops.push(p.op);
-                    replies.push(p.reply);
+                    replies.push((p.reply, p.map));
                 }
                 Err(_) => break,
             }
         }
-        match node.propose(&ops) {
+        let refuse = |ops: &mut Vec<Op>, replies: &mut Vec<Reply>, stays: &dyn Fn(u64) -> bool| {
+            for i in (0..ops.len()).rev() {
+                if replies[i].1.is_some_and(|rv| !stays(rv)) {
+                    ops.remove(i);
+                    // Not proposed, and will not be.
+                    let why = ApplyError::Unavailable("no leader");
+                    let _ = replies.remove(i).0.send(Err(why));
+                }
+            }
+        };
+        let mut r = Err(ProposeError::NotLeading);
+        if replies.iter().any(|(_, map)| map.is_some()) {
+            leases.proposing.store(true, SeqCst);
+            let first = leases.first.load(SeqCst);
+            let term = node.status().term;
+            refuse(&mut ops, &mut replies, &|rv| {
+                rv >= first && rv >> LEASE_TERM_SHIFT == term
+            });
+            r = node.propose_here(&ops);
+            leases.proposing.store(false, SeqCst);
+        }
+        if matches!(r, Err(ProposeError::NotLeading)) {
+            refuse(&mut ops, &mut replies, &|_| false);
+            r = node.propose(&ops);
+        }
+        match r {
             Ok(results) => {
-                for (r, reply) in results.into_iter().zip(replies.drain(..)) {
+                for (r, (reply, _)) in results.into_iter().zip(replies.drain(..)) {
                     let _ = reply.send(r);
                 }
             }
             Err(e) => {
                 let why = match e {
-                    ProposeError::NoLeader => "no leader",
-                    ProposeError::Unknown(_) => "leader changed",
+                    ProposeError::NoLeader | ProposeError::NotLeading => "no leader",
+                    ProposeError::Unknown(_) => OUTCOME_UNKNOWN,
                     ProposeError::Fatal(m) => {
                         eprintln!("replication stopped: {m}");
-                        "replication stopped"
+                        OUTCOME_UNKNOWN
                     }
                 };
-                for reply in replies.drain(..) {
+                for (reply, _) in replies.drain(..) {
                     let _ = reply.send(Err(ApplyError::Unavailable(why)));
                 }
             }
@@ -1024,6 +1276,7 @@ fn leadership(
     stopping: Arc<AtomicBool>,
 ) {
     let mut confirmed = Instant::now();
+    let mut led = 0;
     while !stopping.load(Relaxed) {
         // A replica whose state is not the leader's has stopped applying
         // and voting (`karavel_repl::Divergence`), but its machine is
@@ -1039,6 +1292,12 @@ fn leadership(
             std::process::exit(70);
         }
         let is = node.is_leader();
+        if is && leading.load(Relaxed) && node.status().term != led {
+            // It lost the lead and has it again, and another replica may
+            // have led between: its map is from before that.
+            leading.store(false, Relaxed);
+            leases.disconnect();
+        }
         if is && leading.load(Relaxed) {
             // A leader that was paused, or cut off from the others, goes
             // on believing it leads until it hears otherwise. What it
@@ -1058,8 +1317,11 @@ fn leadership(
             }
         } else if is && !leading.load(Relaxed) {
             let term = node.status().term;
-            if node.propose(&[]).is_ok() && node.is_leader() {
-                leases.enter_term(term);
+            // What the applier is proposing from the map there was has to
+            // be in the log before the next one is built from it.
+            let settled = leases.retire_map(term);
+            if settled && node.propose(&[]).is_ok() && node.is_leader() {
+                led = term;
                 Store::reload_leases(&reader, &leases);
                 confirmed = Instant::now();
                 leading.store(true, Relaxed);
@@ -1208,17 +1470,18 @@ impl Store {
     ) -> Store {
         let (tx, rx) = mpsc::channel();
         let batch = o.batch.max(1);
-        let n = node.clone();
+        let leases = Arc::new(Leases::empty(epoch_ms));
+        let (n, l) = (node.clone(), leases.clone());
         let applier = std::thread::Builder::new()
             .name("applier".into())
-            .spawn(move || applier_repl(n, rx, batch))
+            .spawn(move || applier_repl(n, l, rx, batch))
             .expect("applier thread");
         Self::assemble(Parts {
             reader,
             tx,
             applier,
             applied: node.applied(),
-            leases: Arc::new(Leases::empty(epoch_ms)),
+            leases,
             node: Some(node),
             unsafe_local_reads: o.unsafe_local_reads,
             stats,
@@ -1271,7 +1534,7 @@ impl Store {
     /// Rebuild the Lease map from the Leases in the machine, each with a
     /// fresh soft version and counted as renewed now: what a restart
     /// does, and what a replica does on becoming leader (§4). Holders
-    /// come from the writer recorded with each Lease's creation.
+    /// come from the writer recorded with each Lease's last transition.
     fn reload_leases(r: &Reader, leases: &Leases) {
         let lease_kind = &KINDS[LEASE];
         let mut found: Vec<Bytes> = Vec::new();
@@ -1311,6 +1574,8 @@ impl Store {
             pp.keys.clear();
         }
         p.holders.clear();
+        // Nobody here knows what was deleted before this map.
+        p.compacted_rv = leases.rv.load(Relaxed);
         for (w, skey) in held {
             if let Some(node) = skey.strip_prefix("kube-node-lease/") {
                 p.holders.insert(node.to_string(), w.clone());
@@ -1363,7 +1628,7 @@ impl Store {
         let meta = serde_json::from_slice::<Value>(&json)
             .map(|v| Self::extract_meta(&KINDS[LEASE], &v))
             .unwrap_or_default();
-        Obj::new_json(LEASE, rv, meta, json, writer)
+        Obj::new_json(LEASE, rv, meta, json, writer, 0)
     }
 
     /// The last resort behind the forwarding at the doors: a Lease call
@@ -1524,7 +1789,7 @@ impl Store {
         let json = Bytes::from(serde_json::to_vec(&v).expect("json encode"));
         match bytes {
             Some(b) => Obj::new_proto(k, rv, meta, b, Some(json)),
-            None => Obj::new_json(k, rv, meta, json, writer),
+            None => Obj::new_json(k, rv, meta, json, writer, 0),
         }
     }
 
@@ -1565,6 +1830,10 @@ impl Store {
     }
 
     fn to_bytes(kind: &KindInfo, v: &Value) -> Result<Bytes, ApiError> {
+        if extent(v).0 > MAX_DEPTH {
+            let why = format!("{} nests too deep", kind.kind);
+            return Err(ApiError::bad_request(why));
+        }
         proto::encode(kind.api_version, kind.kind, v)
             .map(Bytes::from)
             .map_err(|e| ApiError::bad_request(format!("encode {}: {e}", kind.kind)))
@@ -1591,22 +1860,26 @@ impl Store {
         }
     }
 
-    async fn submit(&self, op: Op) -> Result<u64, ApplyError> {
+    /// Put `op` in the applier's queue, which keeps the order of the
+    /// calls. The answer comes once it is logged and applied, or not.
+    fn enqueue(&self, op: Op, map: Option<u64>) -> Result<Logged, ApplyError> {
         let (reply, rx) = oneshot::channel();
-        if self.queue().send(Pending { op, reply }).is_err() {
-            return Err(ApplyError::Decode("applier stopped"));
+        match self.queue().send(Pending { op, map, reply }) {
+            Ok(()) => Ok(rx),
+            Err(_) => Err(ApplyError::Decode("applier stopped")),
         }
-        rx.await
+    }
+
+    async fn submit(&self, op: Op) -> Result<u64, ApplyError> {
+        self.enqueue(op, None)?
+            .await
             .unwrap_or(Err(ApplyError::Decode("applier stopped")))
     }
 
     /// For callers outside the runtime (harnesses writing directly).
     fn submit_blocking(&self, op: Op) -> Result<u64, ApplyError> {
-        let (reply, rx) = oneshot::channel();
-        if self.queue().send(Pending { op, reply }).is_err() {
-            return Err(ApplyError::Decode("applier stopped"));
-        }
-        rx.blocking_recv()
+        self.enqueue(op, None)?
+            .blocking_recv()
             .unwrap_or(Err(ApplyError::Decode("applier stopped")))
     }
 
@@ -1777,6 +2050,13 @@ impl Store {
                 )))
             }
         };
+        // JSON inside may nest too deep, but only if there is enough of it.
+        let opens = |b: &&u8| matches!(**b, b'[' | b'{');
+        if bytes.iter().filter(opens).count() > MAX_DEPTH / 2 {
+            let v = proto::decode_object(kind.api_version, kind.kind, &bytes)
+                .map_err(|e| ApiError::bad_request(format!("decode {}: {e}", kind.kind)))?;
+            Self::to_bytes(kind, &v)?;
+        }
         let meta = Self::meta_from_proto(k, &bytes)?;
         let key = Self::key(k, &meta.namespace, &meta.name);
         let op = Op::Put {
@@ -1876,7 +2156,15 @@ impl Store {
                         expected_rv: Some(0),
                         bytes: bytes.clone(),
                     };
-                    if self.queue().send(Pending { op, reply }).is_err() {
+                    if self
+                        .queue()
+                        .send(Pending {
+                            op,
+                            map: None,
+                            reply,
+                        })
+                        .is_err()
+                    {
                         Q::Failed(ApiError::internal("applier stopped".into()))
                     } else {
                         Q::Sent(key, v, bytes, rx)
@@ -1939,7 +2227,15 @@ impl Store {
                 expected_rv: Some(rv),
                 bytes: pod.encode_to_vec().into(),
             };
-            if self.queue().send(Pending { op, reply }).is_err() {
+            if self
+                .queue()
+                .send(Pending {
+                    op,
+                    map: None,
+                    reply,
+                })
+                .is_err()
+            {
                 queued.push(Err(ApplyError::Decode("applier stopped")));
             } else {
                 queued.push(Ok(rx));
@@ -2002,7 +2298,15 @@ impl Store {
                 expected_rv: Some(rv),
                 bytes: pod.encode_to_vec().into(),
             };
-            if self.queue().send(Pending { op, reply }).is_err() {
+            if self
+                .queue()
+                .send(Pending {
+                    op,
+                    map: None,
+                    reply,
+                })
+                .is_err()
+            {
                 queued.push(Err(ApplyError::Decode("applier stopped")));
             } else {
                 queued.push(Ok(rx));
@@ -2120,8 +2424,7 @@ impl Store {
                     ));
                 }
             }
-            let current: Value = serde_json::from_slice(&old.json()).expect("stored json");
-            let next = f(current)?;
+            let next = f(old.value()?)?;
             if deletion_due(&next) {
                 // The last finalizer of a terminating object was cleared:
                 // the update removes it, as upstream's registry does.
@@ -2220,9 +2523,7 @@ impl Store {
         next["metadata"]["uid"] = uid;
         next["metadata"]["creationTimestamp"] = ts;
         next["metadata"]["name"] = name;
-        if !namespace.is_null() {
-            next["metadata"]["namespace"] = namespace;
-        }
+        put_back(&mut next, "namespace", namespace);
         Ok(next)
     }
 
@@ -2237,7 +2538,7 @@ impl Store {
         writer: Writer,
     ) -> Result<Arc<Obj>, ApiError> {
         if k == LEASE {
-            return self.lease_update(ns, name, body, status_only, writer);
+            return self.lease_update(ns, name, body, status_only, writer).await;
         }
         let kind = &KINDS[k];
         let sent = Self::sent_rv(&body)?;
@@ -2247,8 +2548,9 @@ impl Store {
         .await
     }
 
-    /// Blocking replace for harnesses outside the runtime. Leases only:
-    /// the one kind a harness writes directly (`karavel-bench leaseflood`).
+    /// Blocking replace for harnesses outside the runtime. Lease renewals
+    /// only: the one write a harness makes directly (`karavel-bench
+    /// leaseflood`), and the one that waits for nothing.
     pub fn update(
         &self,
         k: usize,
@@ -2258,7 +2560,8 @@ impl Store {
         status_only: bool,
     ) -> Result<Arc<Obj>, ApiError> {
         assert_eq!(k, LEASE, "blocking update is for leases");
-        self.lease_update(ns, name, body, status_only, None)
+        futures_util::FutureExt::now_or_never(self.lease_update(ns, name, body, status_only, None))
+            .expect("blocking update is for renewals")
     }
 
     /// Patch. `content_type` selects JSON merge patch (RFC 7386), JSON
@@ -2283,7 +2586,11 @@ impl Store {
             Self::sent_rv(&patch)?
         };
         if k == LEASE {
-            return self.lease_patch(ns, name, content_type, &patch, status_only, sent);
+            return self
+                .lease_modify(ns, name, sent, None, |cur| {
+                    Self::apply_patch(kind, cur, content_type, &patch, status_only)
+                })
+                .await;
         }
         self.modify(k, ns, name, sent, |cur| {
             Self::apply_patch(kind, cur, content_type, &patch, status_only)
@@ -2292,8 +2599,9 @@ impl Store {
     }
 
     /// The object a patch makes of `original`. What a client cannot
-    /// change is kept: uid and creation time, and the status unless this
-    /// is the status subresource, which changes nothing else.
+    /// change is kept: name and namespace, uid and creation time, and the
+    /// status unless this is the status subresource, which changes nothing
+    /// else.
     ///
     /// The object is patched in place rather than on a copy. That needs
     /// the patch to say nothing about one part of the object by way of
@@ -2312,8 +2620,7 @@ impl Store {
             if content_type == "application/json-patch+json" {
                 let p: json_patch::Patch = serde_json::from_value(patch.clone())
                     .map_err(|e| ApiError::bad_request(format!("invalid json patch: {e}")))?;
-                json_patch::patch(current, &p)
-                    .map_err(|e| ApiError::bad_request(format!("json patch failed: {e}")))?;
+                json_patch_in_bounds(current, &p)?;
                 // A patch may replace the root itself.
                 if !current.is_object() {
                     return Err(ApiError::bad_request(
@@ -2340,10 +2647,8 @@ impl Store {
             && patch
                 .as_object()
                 .is_some_and(|p| !p.keys().any(|k| k.starts_with('$')));
-        let saved_meta = (
-            original["metadata"]["uid"].clone(),
-            original["metadata"]["creationTimestamp"].clone(),
-        );
+        let saved_meta = ["name", "namespace", "uid", "creationTimestamp"]
+            .map(|f| (f, original["metadata"][f].clone()));
         let mut current = if by_member && status_only {
             // Only the patch's `status` can reach the object's.
             let mut part = serde_json::Map::new();
@@ -2383,8 +2688,15 @@ impl Store {
             }
             current
         };
-        current["metadata"]["uid"] = saved_meta.0;
-        current["metadata"]["creationTimestamp"] = saved_meta.1;
+        let md = current.get("metadata");
+        if md.is_some_and(|md| !md.is_object() && !md.is_null()) {
+            return Err(ApiError::bad_request(
+                "invalid patch: metadata is not an object".into(),
+            ));
+        }
+        for (f, is) in saved_meta {
+            put_back(&mut current, f, is);
+        }
         current["kind"] = Value::String(kind.kind.to_string());
         current["apiVersion"] = Value::String(kind.api_version.to_string());
         Ok(current)
@@ -2404,7 +2716,7 @@ impl Store {
         grace: Option<i64>,
     ) -> Result<Arc<Obj>, ApiError> {
         if k == LEASE {
-            return self.lease_delete(ns, name).await;
+            return self.lease_delete(ns, name, None).await;
         }
         let kind = &KINDS[k];
         if k == POD && grace != Some(0) {
@@ -2416,7 +2728,7 @@ impl Store {
                 // this one: nothing to write (upstream's BeforeDelete),
                 // or a client that deletes on every event it sees of a
                 // terminating pod writes it in a loop.
-                let cur: Value = serde_json::from_slice(&old.json()).expect("stored json");
+                let cur = old.value()?;
                 let period = grace
                     .or_else(|| cur["spec"]["terminationGracePeriodSeconds"].as_i64())
                     .unwrap_or(30);
@@ -2453,8 +2765,8 @@ impl Store {
         let old = self
             .get(k, ns, name)
             .ok_or_else(|| ApiError::not_found(&format!("{} \"{}\"", kind.plural, name)))?;
-        if has_finalizers(&old) {
-            let cur: Value = serde_json::from_slice(&old.json()).expect("stored json");
+        if has_finalizers(&old)? {
+            let cur = old.value()?;
             if !cur["metadata"]["deletionTimestamp"].is_null()
                 && cur["metadata"]["deletionGracePeriodSeconds"].as_i64() == Some(0)
             {
@@ -2814,17 +3126,21 @@ impl Store {
     /// what keeps each queue in version order; the shard lock is what
     /// serializes writers of one key.
     fn lease_publish(
-        &self,
+        leases: &Leases,
+        stats: &Stats,
         shard: &mut HashMap<String, Arc<Obj>>,
         skey: &str,
         ty: EventType,
         build: impl FnOnce(u64) -> Arc<Obj>,
     ) -> Arc<Obj> {
         use tokio::sync::mpsc::error::TrySendError;
-        let mut p = self.leases.publish.lock().unwrap();
-        let rv = self.leases.rv.fetch_add(1, Relaxed) + 1;
+        let mut p = leases.publish.lock().unwrap();
+        let rv = leases.rv.fetch_add(1, Relaxed) + 1;
         let obj = build(rv);
-        let before = shard.get(skey).and_then(|o| o.writer.clone());
+        let old = shard.get(skey);
+        let made_rv = old.map_or(rv, |o| o.made_rv.load(Relaxed));
+        obj.made_rv.store(made_rv, Relaxed);
+        let before = old.and_then(|o| o.writer.clone());
         let after = match ty {
             EventType::Deleted => {
                 shard.remove(skey);
@@ -2875,7 +3191,7 @@ impl Store {
         });
         if let Some(w) = &obj.writer {
             if let Some(pp) = p.principals.get_mut(w) {
-                let dropped = &self.stats.lease_watch_dropped;
+                let dropped = &stats.lease_watch_dropped;
                 pp.subs.retain(|s| match s.try_send(ev.clone()) {
                     Ok(()) => true,
                     Err(TrySendError::Full(_)) => {
@@ -2889,17 +3205,23 @@ impl Store {
         if p.anon {
             if p.history.len() >= HISTORY {
                 if let Some(old) = p.history.pop_front() {
-                    p.compacted_rv = old.rv;
+                    p.kept_rv = old.rv;
+                    if old.ty == EventType::Deleted {
+                        p.compacted_rv = old.rv;
+                    }
                 }
             }
             p.history.push_back(ev.clone());
             let _ = p.firehose.send(ev);
+        } else if ty == EventType::Deleted {
+            p.compacted_rv = rv;
         }
         obj
     }
 
-    /// A Lease's creation and deletion are transitions and go through the
-    /// log; renewals never do (§4). Recovery rebuilds the soft map from the
+    /// A Lease's creation, its deletion, and every write that changes more
+    /// of it than `renewTime` are transitions and go through the log;
+    /// renewals never do (§4). Recovery rebuilds the soft map from the
     /// logged objects, so a node whose Lease existed keeps renewing it
     /// across a gateway restart. Before this, every Lease vanished with the
     /// process and kwok, which never re-creates one, got 404 on every
@@ -2920,8 +3242,19 @@ impl Store {
                 kind.plural, key.name
             )));
         }
-        let bytes = lease_bytes_with_writer(Self::to_bytes(kind, &v)?, writer);
-        Ok((key, v, bytes))
+        let (v, bytes) = Self::lease_as_logged(&v)?;
+        Ok((key, v, lease_bytes_with_writer(bytes, writer)))
+    }
+
+    /// A Lease as it goes into the log, and as it comes out again: with
+    /// every field a Lease has in the form it has there, and no other. The
+    /// map has it like that from the start, not only after a failover.
+    fn lease_as_logged(v: &Value) -> Result<(Value, Bytes), ApiError> {
+        let kind = &KINDS[LEASE];
+        let bytes = Self::to_bytes(kind, v)?;
+        let v = proto::decode_object(kind.api_version, kind.kind, &bytes)
+            .map_err(|e| ApiError::bad_request(format!("decode Lease: {e}")))?;
+        Ok((v, bytes))
     }
 
     /// Versions stay in the soft space (`leases.rv`), not the log's, so a
@@ -2929,9 +3262,14 @@ impl Store {
     fn lease_commit(&self, key: &Key, v: Value, writer: Writer) -> Arc<Obj> {
         let skey = Self::lease_key(&key.ns, &key.name);
         let mut shard = self.leases.shard(&skey).lock().unwrap();
-        self.lease_publish(&mut shard, &skey, EventType::Added, |rv| {
-            Self::encode_obj(LEASE, v, rv, writer, None)
-        })
+        Self::lease_publish(
+            &self.leases,
+            &self.stats,
+            &mut shard,
+            &skey,
+            EventType::Added,
+            |rv| Self::encode_obj(LEASE, v, rv, writer, None),
+        )
     }
 
     fn lease_create(&self, ns: &str, v: Value, writer: Writer) -> Result<Arc<Obj>, ApiError> {
@@ -2954,15 +3292,120 @@ impl Store {
         writer: Writer,
     ) -> Result<Arc<Obj>, ApiError> {
         let (key, v, bytes) = self.lease_prepare(ns, v, &writer)?;
-        let op = Op::Put {
-            key: key.clone(),
-            expected_rv: Some(0),
-            bytes,
+        let skey = Self::lease_key(&key.ns, &key.name);
+        let logged = {
+            // Looked at again as it is queued: behind another create and
+            // that one's delete, its answer would find the Lease still
+            // there. The version first, so that it is not a later map's.
+            let shard = self.leases.shard(&skey).lock().unwrap();
+            let map = self.leases.rv.load(Relaxed);
+            self.lease_gate()?;
+            if shard.contains_key(&skey) {
+                Err(ApplyError::AlreadyExists { current: 0 })
+            } else {
+                let op = Op::Put {
+                    key: key.clone(),
+                    expected_rv: Some(0),
+                    bytes,
+                };
+                self.enqueue(op, Some(map)).map(|logged| (logged, map))
+            }
         };
-        match self.submit(op).await {
-            Ok(_) => Ok(self.lease_commit(&key, v, writer)),
-            Err(e) => Err(Self::api_err(&KINDS[LEASE], &key.name, e)),
+        let (logged, map) = logged.map_err(|e| Self::api_err(&KINDS[LEASE], &key.name, e))?;
+        self.lease_finish(&key, logged, map, None, EventType::Added, |rv| {
+            Self::encode_obj(LEASE, v, rv, writer, None)
+        })
+        .await
+    }
+
+    /// Wait for a transition of a Lease to be logged, then put it in the
+    /// map. `map`: a version from the map it was checked against. `old`: the
+    /// Lease it changes, marked as being logged.
+    ///
+    /// On a task of its own: a client that goes away drops its request,
+    /// and what is in the log by then has to be in the map too.
+    async fn lease_finish(
+        &self,
+        key: &Key,
+        logged: Logged,
+        map: u64,
+        old: Option<Arc<Obj>>,
+        ty: EventType,
+        build: impl FnOnce(u64) -> Arc<Obj> + Send + 'static,
+    ) -> Result<Arc<Obj>, ApiError> {
+        let (leases, stats, key) = (self.leases.clone(), self.stats.clone(), key.clone());
+        tokio::spawn(async move {
+            let logged = logged
+                .await
+                .unwrap_or(Err(ApplyError::Decode("applier stopped")));
+            let skey = Self::lease_key(&key.ns, &key.name);
+            let mut shard = leases.shard(&skey).lock().unwrap();
+            let first = leases.first.load(SeqCst);
+            // In a map that was given up, a Lease that has changed since is
+            // nobody's to renew: it stays marked, and its writers wait for
+            // the next map. So it does if nobody can say whether it has:
+            // then another replica leads, and this one is about to hear.
+            let stays = match &logged {
+                Ok(_) => map >= first,
+                Err(e) => *e != ApplyError::Unavailable(OUTCOME_UNKNOWN),
+            };
+            if let Some(old) = old.filter(|_| stays) {
+                old.logging.store(false, Relaxed);
+            }
+            logged.map_err(|e| Self::api_err(&KINDS[LEASE], &key.name, e))?;
+            // Otherwise this replica stopped leading and leads again, with a
+            // map it rebuilt from a log that has this transition, and may
+            // have later ones of the same Lease. This one was made all the
+            // same; its version is one from before all that are in the map.
+            if map < first {
+                return Ok(build(first));
+            }
+            Ok(Self::lease_publish(
+                &leases, &stats, &mut shard, &skey, ty, build,
+            ))
+        })
+        .await
+        .unwrap_or_else(|e| Err(ApiError::internal(format!("lease write: {e}"))))
+    }
+
+    /// Do `f` to a Lease under its shard's lock, once no transition of it
+    /// is being logged.
+    async fn lease_settled<T>(
+        &self,
+        ns: &str,
+        name: &str,
+        mut f: impl FnMut(&mut HashMap<String, Arc<Obj>>, Arc<Obj>) -> Result<T, ApiError>,
+    ) -> Result<T, ApiError> {
+        let skey = Self::lease_key(ns, name);
+        loop {
+            {
+                let mut shard = self.leases.shard(&skey).lock().unwrap();
+                self.lease_gate()?;
+                let old = shard
+                    .get(&skey)
+                    .cloned()
+                    .ok_or_else(|| ApiError::not_found(&format!("leases \"{name}\"")))?;
+                if !old.logging.load(Relaxed) {
+                    return f(&mut shard, old);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
+    }
+
+    /// Send a transition of `old` to the log, as the leader whose map `old`
+    /// is in, and at the version the log has of it. Under its shard's lock.
+    fn lease_log(&self, old: &Obj, op: impl FnOnce(Option<u64>) -> Op) -> Result<Logged, ApiError> {
+        let (ns, name) = (&old.meta.namespace, &old.meta.name);
+        let rv = {
+            let _g = self.reader.pin();
+            self.reader.entry(&Self::key(LEASE, ns, name)).map(|e| e.rv)
+        };
+        let logged = self
+            .enqueue(op(rv.or(Some(0))), Some(old.rv))
+            .map_err(|e| Self::api_err(&KINDS[LEASE], name, e))?;
+        old.logging.store(true, Relaxed);
+        Ok(logged)
     }
 
     /// Node Leases (`kube-node-lease`) with the time since each was last
@@ -3003,7 +3446,7 @@ impl Store {
         (rv, items)
     }
 
-    fn lease_update(
+    async fn lease_update(
         &self,
         ns: &str,
         name: &str,
@@ -3011,101 +3454,155 @@ impl Store {
         status_only: bool,
         writer: Writer,
     ) -> Result<Arc<Obj>, ApiError> {
-        self.lease_gate()?;
-        let kind = &KINDS[LEASE];
-        let sent = Self::sent_rv(&body)?;
-        let skey = Self::lease_key(ns, name);
-        let mut shard = self.leases.shard(&skey).lock().unwrap();
-        let old = shard
-            .get(&skey)
-            .cloned()
-            .ok_or_else(|| ApiError::not_found(&format!("{} \"{}\"", kind.plural, name)))?;
-        if sent.is_some_and(|rv| rv != old.rv) {
-            self.stats.conflicts.fetch_add(1, Relaxed);
-            self.lease_resync(&old, &writer);
-            return Err(Self::api_err(
-                kind,
-                name,
-                ApplyError::Conflict { current: old.rv },
-            ));
+        if !body.is_object() {
+            return Err(ApiError::bad_request("a Lease is an object".into()));
         }
-        let current: Value = serde_json::from_slice(&old.json()).expect("stored json");
-        let next = Self::merge_update(kind, current, &body, status_only)?;
-        Ok(
-            self.lease_publish(&mut shard, &skey, EventType::Modified, |rv| {
-                Self::encode_obj(LEASE, next, rv, writer, None)
-            }),
-        )
+        let sent = Self::sent_rv(&body)?;
+        self.lease_modify(ns, name, sent, Some(writer), |cur| {
+            Self::merge_update(&KINDS[LEASE], cur, &body, status_only)
+        })
+        .await
     }
 
-    fn lease_patch(
+    /// Any write of an existing Lease. `writer`: who holds it from here on
+    /// (`None`: whoever did).
+    ///
+    /// A renewal is taken in memory, without waiting for anything. A
+    /// transition is logged first and seen after, like a write of any
+    /// other kind: were it only in memory, the Lease would go back to its
+    /// previous holder when this process dies, with both believing they
+    /// have it. Between the two the Lease stays as it was and its other
+    /// writers wait, since a renewal acknowledged meanwhile would be
+    /// undone by the transition.
+    async fn lease_modify(
         &self,
         ns: &str,
         name: &str,
-        content_type: &str,
-        patch: &Value,
-        status_only: bool,
         sent: Option<u64>,
+        writer: Option<Writer>,
+        f: impl Fn(Value) -> Result<Value, ApiError>,
     ) -> Result<Arc<Obj>, ApiError> {
-        self.lease_gate()?;
         let kind = &KINDS[LEASE];
         let skey = Self::lease_key(ns, name);
-        let mut shard = self.leases.shard(&skey).lock().unwrap();
-        let old = shard
-            .get(&skey)
-            .cloned()
-            .ok_or_else(|| ApiError::not_found(&format!("{} \"{}\"", kind.plural, name)))?;
-        if sent.is_some_and(|rv| rv != old.rv) {
-            self.stats.conflicts.fetch_add(1, Relaxed);
-            return Err(Self::api_err(
-                kind,
-                name,
-                ApplyError::Conflict { current: old.rv },
-            ));
-        }
-        let current: Value = serde_json::from_slice(&old.json()).expect("stored json");
-        let next = Self::apply_patch(kind, current, content_type, patch, status_only)?;
-        let writer = old.writer.clone();
-        Ok(
-            self.lease_publish(&mut shard, &skey, EventType::Modified, |rv| {
-                Self::encode_obj(LEASE, next, rv, writer, None)
-            }),
-        )
+        let key = Self::key(LEASE, ns, name);
+        let give_up = Instant::now() + UNCONDITIONAL_RETRY;
+        let (logged, old, next, writer) = loop {
+            // What the write makes of the Lease is worked out with its
+            // shard free, which other Leases are in too.
+            let found = self.lease_settled(ns, name, |_, old| {
+                let writer = writer.clone().unwrap_or_else(|| old.writer.clone());
+                if sent.is_some_and(|rv| rv != old.rv) {
+                    self.stats.conflicts.fetch_add(1, Relaxed);
+                    self.lease_resync(&old, &writer);
+                    let e = ApplyError::Conflict { current: old.rv };
+                    return Err(Self::api_err(kind, name, e));
+                }
+                Ok((old, writer))
+            });
+            let (old, writer) = found.await?;
+            let mut current = old.value()?;
+            self.lease_identity(ns, name, &mut current);
+            let (next, bytes) = Self::lease_as_logged(&f(current.clone())?)?;
+            let renewal = is_renewal(&current, &next);
+            let bytes = lease_bytes_with_writer(bytes, &writer);
+            let took = self.lease_settled(ns, name, |shard, now| {
+                if !Arc::ptr_eq(&now, &old) {
+                    return Ok(None);
+                }
+                if renewal {
+                    let (next, writer) = (next.clone(), writer.clone());
+                    let build = |rv| Self::encode_obj(LEASE, next, rv, writer, None);
+                    let (leases, ty) = (&self.leases, EventType::Modified);
+                    let o = Self::lease_publish(leases, &self.stats, shard, &skey, ty, build);
+                    return Ok(Some(Err(o)));
+                }
+                let logged = self.lease_log(&old, |expected_rv| Op::Put {
+                    key: key.clone(),
+                    expected_rv,
+                    bytes: bytes.clone(),
+                })?;
+                Ok(Some(Ok(logged)))
+            });
+            match took.await? {
+                Some(Ok(logged)) => break (logged, old, next, writer),
+                Some(Err(renewed)) => return Ok(renewed),
+                // Another write was first: a conflict, or once more.
+                None if sent.is_some() || Instant::now() < give_up => {}
+                None => {
+                    let e = ApplyError::Conflict { current: old.rv };
+                    return Err(Self::api_err(kind, name, e));
+                }
+            }
+        };
+        self.lease_finish(&key, logged, old.rv, Some(old), EventType::Modified, |rv| {
+            Self::encode_obj(LEASE, next, rv, writer, None)
+        })
+        .await
     }
 
-    async fn lease_delete(&self, ns: &str, name: &str) -> Result<Arc<Obj>, ApiError> {
-        self.lease_gate()?;
-        let kind = &KINDS[LEASE];
-        let skey = Self::lease_key(ns, name);
-        // Out of the map first, so renewals in flight get 404 rather than
-        // resurrecting it while the delete is being logged.
-        let old = self
-            .leases
-            .shard(&skey)
-            .lock()
-            .unwrap()
-            .remove(&skey)
-            .ok_or_else(|| ApiError::not_found(&format!("{} \"{}\"", kind.plural, name)))?;
-        let op = Op::Delete {
-            key: Self::key(LEASE, ns, name),
-            expected_rv: None,
-        };
-        if let Err(e) = self.submit(op).await {
-            return Err(Self::api_err(kind, name, e));
+    /// Put back what makes a Lease the one it is, if its last renewal left
+    /// it out (its body is kept as it came): a transition must not log the
+    /// Lease without its namespace, or under another uid than it has.
+    fn lease_identity(&self, ns: &str, name: &str, v: &mut Value) {
+        const FIELDS: [&str; 2] = LEASE_IDENTITY;
+        let md = &v["metadata"];
+        if md["name"] == name && md["namespace"] == ns && FIELDS.iter().all(|f| !md[f].is_null()) {
+            return;
         }
-        let mut shard = self.leases.shard(&skey).lock().unwrap();
-        let writer = old.writer.clone();
-        Ok(
-            self.lease_publish(&mut shard, &skey, EventType::Deleted, |rv| {
-                old.with_rv(rv, writer)
-            }),
+        v["metadata"]["name"] = Value::from(name);
+        v["metadata"]["namespace"] = Value::from(ns);
+        let kind = &KINDS[LEASE];
+        let logged = {
+            let _g = self.reader.pin();
+            let entry = self.reader.entry(&Self::key(LEASE, ns, name));
+            entry.and_then(|e| self.reader.copy(&e))
+        };
+        let logged =
+            logged.and_then(|b| proto::decode_object(kind.api_version, kind.kind, &b).ok());
+        if let Some(logged) = logged {
+            for field in FIELDS {
+                v["metadata"][field] = logged["metadata"][field].clone();
+            }
+        }
+    }
+
+    /// The Lease stays, and its writers wait, until the delete is logged.
+    /// `expected`: the version to delete, looked at as the Lease is taken.
+    async fn lease_delete(
+        &self,
+        ns: &str,
+        name: &str,
+        expected: Option<u64>,
+    ) -> Result<Arc<Obj>, ApiError> {
+        let key = Self::key(LEASE, ns, name);
+        let taken = self.lease_settled(ns, name, |_, old| {
+            if expected.is_some_and(|rv| rv != old.rv) {
+                let e = ApplyError::Conflict { current: old.rv };
+                return Err(Self::api_err(&KINDS[LEASE], name, e));
+            }
+            let key = key.clone();
+            let logged = self.lease_log(&old, |expected_rv| Op::Delete { key, expected_rv })?;
+            Ok((logged, old))
+        });
+        let (logged, old) = taken.await?;
+        let gone = old.clone();
+        let map = old.rv;
+        self.lease_finish(
+            &key,
+            logged,
+            map,
+            Some(old),
+            EventType::Deleted,
+            move |rv| gone.with_rv(rv, gone.writer.clone()),
         )
+        .await
     }
 
     /// A renewal that conflicted: the client's copy is stale, so hand the
     /// current version to that client's own watch queues (a GET it did not
     /// have to make; nobody else sees anything). client-go retries from
-    /// its cache on the next tick.
+    /// its cache on the next tick. Called with the Lease's shard locked, or
+    /// a later event of it could be in the queue before this one.
     fn lease_resync(&self, current: &Arc<Obj>, writer: &Writer) {
         let Some(w) = writer else {
             return;
@@ -3121,12 +3618,15 @@ impl Store {
         }
     }
 
-    /// Lease renewal short-circuit (§6b "Upward path"): a Lease PUT is a
-    /// heartbeat, so the body is taken as-is with the new `resourceVersion`
-    /// spliced into the bytes; nothing is decoded. The conflict check still
-    /// applies, since kwok and kubelet both send the version they last saw.
-    /// Returns `None` if the body has no resourceVersion to splice, in which
-    /// case the caller falls back to the general path.
+    /// Lease renewal short-circuit (§6b "Upward path"): a Lease PUT that
+    /// changes only `renewTime` is a heartbeat, so the body is taken as-is
+    /// with the new `resourceVersion` spliced into the bytes; nothing is
+    /// decoded once the stored bytes are this client's own. The conflict
+    /// check still applies, since kwok and kubelet both send the version
+    /// they last saw. Returns `None` if the body has no resourceVersion to
+    /// splice or is not a renewal (or not yet known to be one: a transition
+    /// is being logged), or is too big to look at with its shard locked; the
+    /// caller then falls back to the general path.
     pub fn renew_lease(
         &self,
         ns: &str,
@@ -3147,7 +3647,7 @@ impl Store {
             return Some(Err(e));
         }
         const KEY: &[u8] = b"\"resourceVersion\":\"";
-        let p = body.windows(KEY.len()).position(|w| w == KEY)? + KEY.len();
+        let p = find(body, KEY)?;
         let end = body[p..].iter().position(|&c| c == b'"')? + p;
         let sent: u64 = std::str::from_utf8(&body[p..end]).ok()?.parse().ok()?;
         let skey = Self::lease_key(ns, name);
@@ -3155,21 +3655,67 @@ impl Store {
         let Some(old) = shard.get(&skey).cloned() else {
             return Some(Err(ApiError::not_found(&format!("leases \"{name}\""))));
         };
-        if sent != old.rv {
-            self.stats.conflicts.fetch_add(1, Relaxed);
-            self.lease_resync(&old, &writer);
-            return Some(Err(ApiError::conflict(format!(
+        let stored = old.json();
+        let same = sent == old.rv && p == old.version_at;
+        if !(same && !old.logging.load(Relaxed) && is_renewal_text(&stored, body, p..end)) {
+            if body.len().max(stored.len()) > LEASE_IN_PLACE {
+                return None;
+            }
+            let decoded: Value = serde_json::from_slice(body).ok()?;
+            if !is_version_at(body, p..end, &decoded) {
+                return None;
+            }
+            if sent != old.rv {
+                self.stats.conflicts.fetch_add(1, Relaxed);
+                self.lease_resync(&old, &writer);
+                return Some(Err(ApiError::conflict(format!(
                 "Operation cannot be fulfilled on leases \"{name}\": the object has been modified; please apply your changes to the latest version and try again"
-            ))));
+                ))));
+            }
+            if old.logging.load(Relaxed) {
+                return None;
+            }
+            let (sent, mut current) = (decoded, old.value().ok()?);
+            self.lease_identity(ns, name, &mut current);
+            let next = Self::merge_update(&KINDS[LEASE], current.clone(), &sent, false).ok()?;
+            let (logged, _) = Self::lease_as_logged(&next).ok()?;
+            // The body is kept as it came, so it has to say what the log
+            // would. It may leave out what a client cannot change, but not
+            // say otherwise.
+            let same = |of: &str, fields: &[&str]| {
+                fields.iter().all(|f| {
+                    let at = format!("{of}/{f}");
+                    sent.pointer(&at).is_none() || sent.pointer(&at) == next.pointer(&at)
+                })
+            };
+            let (mut said, mut is) = (next.clone(), logged.clone());
+            for v in [&mut said, &mut is] {
+                v["metadata"]["resourceVersion"].take();
+            }
+            if !(same("", &["apiVersion", "kind", "status"])
+                && same("/metadata", &["name", "namespace"])
+                && same("/metadata", &LEASE_IDENTITY)
+                && said == is
+                && is_renewal(&current, &logged))
+            {
+                return None;
+            }
         }
-        let obj = self.lease_publish(&mut shard, &skey, EventType::Modified, |rv| {
-            let rv_s = rv.to_string();
-            let mut out = Vec::with_capacity(body.len() + 8);
-            out.extend_from_slice(&body[..p]);
-            out.extend_from_slice(rv_s.as_bytes());
-            out.extend_from_slice(&body[end..]);
-            Obj::new_json(LEASE, rv, old.meta.clone(), Bytes::from(out), writer)
-        });
+        let obj = Self::lease_publish(
+            &self.leases,
+            &self.stats,
+            &mut shard,
+            &skey,
+            EventType::Modified,
+            |rv| {
+                let rv_s = rv.to_string();
+                let mut out = Vec::with_capacity(body.len() + 8);
+                out.extend_from_slice(&body[..p]);
+                out.extend_from_slice(rv_s.as_bytes());
+                out.extend_from_slice(&body[end..]);
+                Obj::new_json(LEASE, rv, old.meta.clone(), Bytes::from(out), writer, p)
+            },
+        );
         Some(Ok(obj))
     }
 
@@ -3178,8 +3724,10 @@ impl Store {
     /// `from_rv` (all of them at 0) read from the shards after the queue
     /// is registered, so nothing in between is lost; the same version may
     /// then arrive twice, which is harmless, and it never gets `410`.
-    /// Without: the firehose, with the history for resumption, as the
-    /// API's full view.
+    /// Without: the firehose, as the API's full view. What changed since
+    /// `from_rv` is replayed from the history, or if that doesn't go so
+    /// far back, each Lease once as it is now; but it is `410` if a Lease
+    /// may have been deleted that neither shows.
     fn lease_watch(
         &self,
         ns: Option<&str>,
@@ -3218,13 +3766,12 @@ impl Store {
                 })),
             ));
         }
-        self.lease_gate()?;
-        let from_rv = from_rv.unwrap_or_else(|| self.lease_rv());
         let matches = |o: &Obj| ns.is_none_or(|n| o.meta.namespace == n) && f.matches_obj(o);
         let event = |o: &Arc<Obj>| {
+            let made_rv = o.made_rv.load(Relaxed);
             Arc::new(Event {
                 rv: o.rv,
-                ty: if from_rv == 0 {
+                ty: if from_rv.is_some_and(|from| from == 0 || made_rv > from) {
                     EventType::Added
                 } else {
                     EventType::Modified
@@ -3232,10 +3779,19 @@ impl Store {
                 obj: o.clone(),
             })
         };
+        // Under `publish`, so that a replica that stops leading either is
+        // seen here or lets go of this watch (`disconnect`), and so that no
+        // Lease changes between "now" and the first event.
+        let begin = || {
+            self.lease_gate()?;
+            Ok(from_rv.unwrap_or_else(|| self.leases.rv.load(Relaxed)))
+        };
         if let Some(who) = principal {
             let (tx, rx) = tokio::sync::mpsc::channel(LEASE_QUEUE);
+            let from;
             let keys: Vec<String> = {
                 let mut p = self.leases.publish.lock().unwrap();
+                from = begin()?;
                 let pp = p.principals.entry(who).or_default();
                 pp.subs.push(tx);
                 pp.keys.iter().cloned().collect()
@@ -3244,7 +3800,7 @@ impl Store {
             for k in &keys {
                 let shard = self.leases.shard(k).lock().unwrap();
                 if let Some(o) = shard.get(k) {
-                    if o.rv > from_rv && matches(o) {
+                    if o.rv > from && matches(o) {
                         replay.push(event(o));
                     }
                 }
@@ -3252,30 +3808,43 @@ impl Store {
             replay.sort_by_key(|e| e.rv);
             return Ok((replay, WatchRx::Queue(rx)));
         }
-        let rx = {
-            let mut p = self.leases.publish.lock().unwrap();
+        // The map as it is at the version the watch goes on from.
+        let shards = self.leases.shards.iter().map(|s| s.lock().unwrap());
+        let shards: Vec<_> = shards.collect();
+        let mut p = self.leases.publish.lock().unwrap();
+        let from = begin()?;
+        // Also if it is refused: then its client lists again, and what is
+        // deleted meanwhile has to be kept for it.
+        if !p.anon {
             p.anon = true;
-            if from_rv != 0 {
-                if from_rv < p.compacted_rv {
-                    return Err(ApiError::gone(format!(
-                        "too old resource version: {} ({})",
-                        from_rv, p.compacted_rv
-                    )));
-                }
-                let replay = p
-                    .history
-                    .iter()
-                    .filter(|e| e.rv > from_rv && matches(&e.obj))
-                    .cloned()
-                    .collect();
-                return Ok((replay, WatchRx::Lease(p.firehose.subscribe())));
-            }
-            p.firehose.subscribe()
+            p.kept_rv = self.leases.rv.load(Relaxed);
+        }
+        if from != 0 && from < p.compacted_rv {
+            return Err(ApiError::gone(format!(
+                "too old resource version: {} ({})",
+                from, p.compacted_rv
+            )));
+        }
+        let rx = WatchRx::Lease(p.firehose.subscribe());
+        let mut replay: Vec<Arc<Event>> = if from != 0 && from >= p.kept_rv {
+            let seen = p.history.partition_point(|e| e.rv <= from);
+            let events = p.history.range(seen..);
+            events.filter(|e| matches(&e.obj)).cloned().collect()
+        } else {
+            let leases = shards.iter().flat_map(|s| s.values());
+            // The map doesn't show a delete, but one that is kept.
+            let gone = p.history.iter().filter(|e| {
+                from != 0 && e.ty == EventType::Deleted && e.rv > from && matches(&e.obj)
+            });
+            leases
+                .filter(|o| o.rv > from && matches(o))
+                .map(event)
+                .chain(gone.cloned())
+                .collect()
         };
-        let (_, items) = self.lease_list(ns, f);
-        let mut replay: Vec<Arc<Event>> = items.iter().map(event).collect();
+        drop((p, shards));
         replay.sort_by_key(|e| e.rv);
-        Ok((replay, WatchRx::Lease(rx)))
+        Ok((replay, rx))
     }
 }
 
@@ -3654,6 +4223,10 @@ impl Store {
             "AlreadyExists" => ApplyError::AlreadyExists { current },
             "Conflict" => ApplyError::Conflict { current },
             "NotFound" => ApplyError::NotFound,
+            "ServiceUnavailable" if e.message == OUTCOME_UNKNOWN => {
+                ApplyError::Unavailable(OUTCOME_UNKNOWN)
+            }
+            "ServiceUnavailable" => ApplyError::Unavailable("no leader"),
             _ => ApplyError::Decode("lease"),
         }
     }
@@ -3676,7 +4249,7 @@ impl Store {
                     Some(rv) => Value::String(rv.to_string()),
                     None => Value::Null,
                 };
-                self.lease_update(ns, name, v, false, None)
+                self.lease_update(ns, name, v, false, None).await
             }
         };
         r.map(|o| o.rv)
@@ -3692,14 +4265,8 @@ impl Store {
         expected: Option<u64>,
     ) -> Result<u64, ApplyError> {
         if k == LEASE {
-            if let Some(e) = expected {
-                let cur = self.lease_get(ns, name).ok_or(ApplyError::NotFound)?.rv;
-                if cur != e {
-                    return Err(ApplyError::Conflict { current: cur });
-                }
-            }
             return self
-                .lease_delete(ns, name)
+                .lease_delete(ns, name, expected)
                 .await
                 .map(|o| o.rv)
                 .map_err(|e| self.lease_apply_err(ns, name, e));
@@ -3753,7 +4320,14 @@ impl Store {
                 }
             };
             let (reply, rx) = oneshot::channel();
-            let sent = self.queue().send(Pending { op, reply }).is_ok();
+            let sent = self
+                .queue()
+                .send(Pending {
+                    op,
+                    map: None,
+                    reply,
+                })
+                .is_ok();
             waits.push((skey, sent.then_some(rx)));
         }
         waits
@@ -3845,15 +4419,9 @@ pub(crate) fn set_pod_scheduled(pod: &mut core::Pod, scheduled: bool, reason: &s
 }
 
 /// Whether the stored object carries finalizers.
-fn has_finalizers(obj: &Obj) -> bool {
-    serde_json::from_slice::<Value>(&obj.json())
-        .ok()
-        .and_then(|v| {
-            v["metadata"]["finalizers"]
-                .as_array()
-                .map(|a| !a.is_empty())
-        })
-        .unwrap_or(false)
+fn has_finalizers(obj: &Obj) -> Result<bool, ApiError> {
+    let finalizers = obj.value()?["metadata"]["finalizers"].take();
+    Ok(finalizers.as_array().is_some_and(|a| !a.is_empty()))
 }
 
 /// Upstream's rule for removing an object on update: it is terminating,
@@ -4129,10 +4697,8 @@ mod tests {
     ) -> Result<Value, ApiError> {
         let mut current = original.clone();
         let saved_status = current["status"].clone();
-        let saved_meta = (
-            current["metadata"]["uid"].clone(),
-            current["metadata"]["creationTimestamp"].clone(),
-        );
+        let saved_meta = ["name", "namespace", "uid", "creationTimestamp"]
+            .map(|f| (f, current["metadata"][f].clone()));
         match content_type {
             "application/json-patch+json" => {
                 let p: json_patch::Patch = serde_json::from_value(patch.clone())
@@ -4153,8 +4719,9 @@ mod tests {
         } else if !saved_status.is_null() {
             current["status"] = saved_status;
         }
-        current["metadata"]["uid"] = saved_meta.0;
-        current["metadata"]["creationTimestamp"] = saved_meta.1;
+        for (f, is) in saved_meta {
+            put_back(&mut current, f, is);
+        }
         current["kind"] = Value::String(kind.kind.to_string());
         current["apiVersion"] = Value::String(kind.api_version.to_string());
         Ok(current)
@@ -4828,7 +5395,7 @@ mod tests {
             .unwrap();
         let body = String::from_utf8(l.json().to_vec())
             .unwrap()
-            .replace("00:00:00Z", "00:00:10Z");
+            .replace("00:00:00.000000Z", "00:00:10.000000Z");
         let l2 = s
             .renew_lease("kube-node-lease", "n1", body.as_bytes())
             .unwrap()
@@ -4836,7 +5403,7 @@ mod tests {
         assert!(l2.rv > l.rv);
         let v: Value = serde_json::from_slice(&l2.json()).unwrap();
         assert_eq!(v["metadata"]["resourceVersion"], l2.rv.to_string());
-        assert_eq!(v["spec"]["renewTime"], "2026-10-24T00:00:10Z");
+        assert_eq!(v["spec"]["renewTime"], "2026-10-24T00:00:10.000000Z");
         assert_eq!(
             s.renew_lease("kube-node-lease", "n1", body.as_bytes())
                 .unwrap()
@@ -4848,6 +5415,1289 @@ mod tests {
             .renew_lease("kube-node-lease", "n1", br#"{"spec":{}}"#)
             .is_none());
         assert_eq!(s.count(LEASE), 1);
+    }
+
+    /// A Lease PUT as the API takes it: the renewal path, and the general
+    /// one for what that leaves.
+    async fn put_lease(s: &Store, name: &str, v: &Value, who: &str) -> Result<Arc<Obj>, ApiError> {
+        let who: Writer = Some(Arc::from(who));
+        let body = serde_json::to_vec(v).unwrap();
+        match s.renew_lease_as("default", name, &body, who.clone()) {
+            Some(r) => r,
+            None => {
+                s.update_as(LEASE, "default", name, v.clone(), false, who)
+                    .await
+            }
+        }
+    }
+
+    fn held_lease(name: &str, holder: &str) -> Value {
+        json!({"metadata": {"name": name}, "spec": {"holderIdentity": holder, "leaseDurationSeconds": 15,
+            "leaseTransitions": 0, "acquireTime": "2026-10-25T00:00:00.000000Z", "renewTime": "2026-10-25T00:00:00.000000Z"}})
+    }
+
+    /// `v` with `holder` in it, as leader election writes a takeover.
+    fn taken_over(o: &Obj, holder: &str) -> Value {
+        let mut v: Value = serde_json::from_slice(&o.json()).unwrap();
+        v["spec"]["holderIdentity"] = json!(holder);
+        v["spec"]["leaseTransitions"] =
+            json!(v["spec"]["leaseTransitions"].as_i64().unwrap_or(0) + 1);
+        v["spec"]["acquireTime"] = json!("2026-10-25T00:01:00.000000Z");
+        v["spec"]["renewTime"] = json!("2026-10-25T00:01:00.000000Z");
+        v
+    }
+
+    /// Only a renewal is soft. Whatever else a write changes in a Lease
+    /// (who holds it above all: leader election is a Lease changing
+    /// hands) is there after a restart, and after a failover, which
+    /// rebuilds the map the same way.
+    #[test]
+    fn a_lease_that_changed_hands_stays_so() {
+        let dir = std::env::temp_dir().join(format!("karavel-lease-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = || StoreOpts {
+            capacity: 4096,
+            arena_chunk_bytes: 1 << 22,
+            arena_chunks: 16,
+            ring_capacity: 1 << 10,
+            data_dir: Some(dir.clone()),
+            fsync: false,
+            ..StoreOpts::default()
+        };
+        let rt = rt();
+        let s = Store::with_opts(opts());
+        let who = |n: &str| -> Writer { Some(Arc::from(n)) };
+        for n in ["put", "patch", "released", "label", "no-uid"] {
+            rt.block_on(s.create_as(LEASE, "default", held_lease(n, "a"), who("a")))
+                .unwrap();
+        }
+        let get = |s: &Store, n: &str| s.get(LEASE, "default", n).unwrap();
+        let json = |o: &Obj| -> Value { serde_json::from_slice(&o.json()).unwrap() };
+
+        let took = rt
+            .block_on(put_lease(&s, "put", &taken_over(&get(&s, "put"), "b"), "b"))
+            .unwrap();
+        // A renewal of b's, lost like any other.
+        let mut renewed = json(&took);
+        renewed["spec"]["renewTime"] = json!("2026-10-25T00:02:00.000000Z");
+        rt.block_on(put_lease(&s, "put", &renewed, "b")).unwrap();
+        rt.block_on(s.patch(
+            LEASE,
+            "default",
+            "patch",
+            "application/merge-patch+json",
+            br#"{"spec":{"holderIdentity":"b","leaseTransitions":1}}"#,
+            false,
+        ))
+        .unwrap();
+        // What client-go writes on ReleaseOnCancel.
+        let mut v = json(&get(&s, "released"));
+        v["spec"]["holderIdentity"] = json!("");
+        v["spec"]["leaseDurationSeconds"] = json!(1);
+        rt.block_on(put_lease(&s, "released", &v, "a")).unwrap();
+        let mut v = json(&get(&s, "label"));
+        v["metadata"]["labels"] = json!({"k": "v"});
+        let o = rt.block_on(put_lease(&s, "label", &v, "a")).unwrap();
+        assert_eq!(
+            o.meta.labels.get("k").map(String::as_str),
+            Some("v"),
+            "a selector sees the label"
+        );
+        // A client that leaves the uid out does not take it away.
+        let uid = json(&get(&s, "no-uid"))["metadata"]["uid"].clone();
+        for holder in ["a", "b"] {
+            let rv = get(&s, "no-uid").rv.to_string();
+            let mut v = held_lease("no-uid", holder);
+            v["metadata"]["resourceVersion"] = json!(rv);
+            rt.block_on(put_lease(&s, "no-uid", &v, holder)).unwrap();
+        }
+        drop(s);
+
+        let s = Store::with_opts(opts());
+        let o = get(&s, "put");
+        let v = json(&o);
+        assert_eq!(v["spec"]["holderIdentity"], "b");
+        assert_eq!(v["spec"]["leaseTransitions"], 1);
+        assert_eq!(v["spec"]["acquireTime"], "2026-10-25T00:01:00.000000Z");
+        assert_eq!(v["spec"]["renewTime"], "2026-10-25T00:01:00.000000Z");
+        assert_eq!(o.writer.as_deref(), Some("b"), "and its watch goes to b");
+        assert_eq!(json(&get(&s, "patch"))["spec"]["holderIdentity"], "b");
+        let v = json(&get(&s, "released"));
+        assert_eq!(v["spec"]["holderIdentity"].as_str().unwrap_or(""), "");
+        assert_eq!(v["spec"]["leaseDurationSeconds"], 1);
+        assert_eq!(json(&get(&s, "label"))["metadata"]["labels"]["k"], "v");
+        let v = json(&get(&s, "no-uid"));
+        assert_eq!(v["spec"]["holderIdentity"], "b");
+        assert_eq!(v["metadata"]["uid"], uid);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Renewals are what the log is spared (§4), however the client
+    /// writes its JSON and whichever path takes them.
+    #[test]
+    fn a_lease_renewal_is_not_logged() {
+        let s = Store::new();
+        let rt = rt();
+        let mut o = rt
+            .block_on(s.create_as(LEASE, "default", held_lease("l", "a"), None))
+            .unwrap();
+        let logged = s.current_rv();
+        let uid = serde_json::from_slice::<Value>(&o.json()).unwrap()["metadata"]["uid"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for i in 0..50 {
+            // client-go's field order, which is not the store's.
+            let body = format!(
+                r#"{{"kind":"Lease","apiVersion":"coordination.k8s.io/v1","metadata":{{"name":"l","namespace":"default","uid":"{uid}","resourceVersion":"{}"}},"spec":{{"holderIdentity":"a","leaseDurationSeconds":15,"acquireTime":"2026-10-25T00:00:00.000000Z","renewTime":"2026-10-25T00:00:{i:02}.000000Z","leaseTransitions":0}}}}"#,
+                o.rv
+            );
+            o = s
+                .renew_lease("default", "l", body.as_bytes())
+                .expect("a renewal takes the short path")
+                .unwrap();
+            let v: Value = serde_json::from_slice(&o.json()).unwrap();
+            assert_eq!(v["metadata"]["resourceVersion"], o.rv.to_string());
+            assert_eq!(
+                v["spec"]["renewTime"],
+                format!("2026-10-25T00:00:{i:02}.000000Z")
+            );
+        }
+        for i in 0..50 {
+            let mut v: Value = serde_json::from_slice(&o.json()).unwrap();
+            v["spec"]["renewTime"] = json!(format!("2026-10-25T00:01:{i:02}.000000Z"));
+            // What a renewal through the apiserver looks like.
+            v["metadata"]["managedFields"] = json!([{"manager": "a", "operation": "Update",
+                "apiVersion": "coordination.k8s.io/v1", "fieldsType": "FieldsV1",
+                "time": format!("2026-10-25T00:01:{i:02}Z"), "fieldsV1": {"f:spec": {"f:renewTime": {}}}}]);
+            o = rt
+                .block_on(s.update_as(LEASE, "default", "l", v, false, None))
+                .unwrap();
+        }
+        assert_eq!(s.current_rv(), logged, "a hundred renewals, no log entry");
+        rt.block_on(put_lease(&s, "l", &taken_over(&o, "b"), "b"))
+            .unwrap();
+        assert_eq!(s.current_rv(), logged + 1, "a takeover, one");
+    }
+
+    /// Of the writers that saw a Lease at one version, one gets it: the
+    /// holder's renewal is in memory while a rival's takeover is on its
+    /// way through the log, and both being told they have it is two
+    /// leaders.
+    #[test]
+    fn a_lease_has_one_taker_at_a_version() {
+        let s = Arc::new(Store::new());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut o = s
+                .create_as(LEASE, "default", held_lease("l", "w0"), None)
+                .await
+                .unwrap();
+            for round in 0..200 {
+                let holder = serde_json::from_slice::<Value>(&o.json()).unwrap()["spec"]
+                    ["holderIdentity"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                let mut tasks = Vec::new();
+                for w in 0..6 {
+                    let (s, me) = (s.clone(), format!("w{w}"));
+                    let v = if me == holder {
+                        let mut v: Value = serde_json::from_slice(&o.json()).unwrap();
+                        v["spec"]["renewTime"] = json!(format!(
+                            "2026-10-25T01:{:02}:{:02}.000000Z",
+                            round / 60,
+                            round % 60
+                        ));
+                        v
+                    } else {
+                        taken_over(&o, &me)
+                    };
+                    tasks.push(tokio::spawn(async move {
+                        put_lease(&s, "l", &v, &me).await.map(|o| (me, o))
+                    }));
+                }
+                let mut won = Vec::new();
+                for t in tasks {
+                    match t.await.unwrap() {
+                        Ok(w) => won.push(w),
+                        Err(e) => assert_eq!(e.code, 409),
+                    }
+                }
+                assert_eq!(won.len(), 1, "round {round}");
+                o = s.get(LEASE, "default", "l").unwrap();
+                assert_eq!(o.rv, won[0].1.rv);
+                let v: Value = serde_json::from_slice(&o.json()).unwrap();
+                assert_eq!(v["spec"]["holderIdentity"], won[0].0);
+            }
+        });
+    }
+
+    /// A client that goes away while its takeover is being logged leaves
+    /// the Lease as the log has it, and writable.
+    #[test]
+    fn a_lease_takeover_outlives_its_request() {
+        let s = Store::new();
+        let rt = rt();
+        rt.block_on(async {
+            let mut o = s
+                .create_as(LEASE, "default", held_lease("l", "a"), None)
+                .await
+                .unwrap();
+            for i in 0..100 {
+                let holder = format!("h{i}");
+                let v = taken_over(&o, &holder);
+                let mut put = Box::pin(put_lease(&s, "l", &v, &holder));
+                // One poll hands it to the log; then the connection drops.
+                let _ = futures_util::poll!(put.as_mut());
+                drop(put);
+                // An unconditional write waits for it rather than failing.
+                o = s
+                    .patch(
+                        LEASE,
+                        "default",
+                        "l",
+                        "application/merge-patch+json",
+                        br#"{"spec":{"leaseDurationSeconds":15}}"#,
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                let v: Value = serde_json::from_slice(&o.json()).unwrap();
+                assert_eq!(v["spec"]["holderIdentity"], holder);
+                let e = s.reader.entry(&Store::key(LEASE, "default", "l")).unwrap();
+                let b = s.reader.copy(&e).unwrap();
+                let v = proto::decode_object("coordination.k8s.io/v1", "Lease", &b).unwrap();
+                assert_eq!(v["spec"]["holderIdentity"], holder);
+            }
+        });
+    }
+
+    /// What the log holds of a Lease, decoded.
+    fn logged_lease(s: &Store, name: &str) -> Option<Value> {
+        let b = {
+            let _g = s.reader.pin();
+            let e = s.reader.entry(&Store::key(LEASE, "default", name))?;
+            s.reader.copy(&e)?
+        };
+        Some(proto::decode_object("coordination.k8s.io/v1", "Lease", &b).unwrap())
+    }
+
+    /// A delete or a create whose client goes away is finished all the
+    /// same, and a Lease deleted and created again at once is there.
+    #[test]
+    fn a_lease_in_the_log_is_in_the_map() {
+        let s = Store::new();
+        let rt = rt();
+        rt.block_on(async {
+            let create = || s.create_as(LEASE, "default", held_lease("l", "a"), None);
+            {
+                let mut f = Box::pin(create());
+                let _ = futures_util::poll!(f.as_mut());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(s.lease_get("default", "l").is_some(), "created");
+            {
+                let mut f = Box::pin(s.delete(LEASE, "default", "l", None));
+                let _ = futures_util::poll!(f.as_mut());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(logged_lease(&s, "l").is_none());
+            create().await.unwrap();
+            for _ in 0..200 {
+                // The create is asked for before the delete is answered,
+                // and answered first.
+                let del = s.delete(LEASE, "default", "l", None);
+                let again = async {
+                    tokio::task::yield_now().await;
+                    while let Err(e) = create().await {
+                        assert_eq!(e.code, 409);
+                        tokio::task::yield_now().await;
+                    }
+                };
+                let (_, d) = futures_util::future::join(again, del).await;
+                d.unwrap();
+                assert!(logged_lease(&s, "l").is_some());
+                assert!(s.lease_get("default", "l").is_some(), "created again");
+            }
+        });
+    }
+
+    /// A patch does not take a Lease's name from it, or give it another:
+    /// it is logged under the name it is asked for by, and comes back
+    /// under the one it has.
+    #[test]
+    fn a_patched_lease_keeps_its_name() {
+        let s = Store::new();
+        rt().block_on(async {
+            for (name, patch) in [
+                ("gone", json!({"metadata": null})),
+                (
+                    "other",
+                    json!({"metadata": {"name": "x", "namespace": "y", "labels": {"a": "b"}}}),
+                ),
+            ] {
+                s.create_as(LEASE, "default", held_lease(name, "a"), None)
+                    .await
+                    .unwrap();
+                let merge = "application/merge-patch+json";
+                let take = json!({"spec": {"holderIdentity": "b"}});
+                for p in [patch, take] {
+                    s.patch(
+                        LEASE,
+                        "default",
+                        name,
+                        merge,
+                        p.to_string().as_bytes(),
+                        false,
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: {p}: {}", e.message));
+                }
+                Store::reload_leases(&s.reader, &s.leases);
+                let o = s.lease_get("default", name).expect(name);
+                let v: Value = serde_json::from_slice(&o.json()).unwrap();
+                assert_eq!(v["metadata"]["name"], name);
+                assert_eq!(v["metadata"]["namespace"], "default");
+                assert_eq!(v["spec"]["holderIdentity"], "b");
+            }
+        });
+    }
+
+    /// Nor does one patched to another's name take that one's place.
+    #[test]
+    fn a_lease_patched_to_a_taken_name_is_not_that_lease() {
+        let s = Store::new();
+        rt().block_on(async {
+            for (name, holder) in [("one", "a"), ("two", "b")] {
+                s.create_as(LEASE, "default", held_lease(name, holder), None)
+                    .await
+                    .unwrap();
+            }
+            let p = json!({"metadata": {"name": "two"}, "spec": {"holderIdentity": "c"}});
+            let merge = "application/merge-patch+json";
+            s.patch(
+                LEASE,
+                "default",
+                "one",
+                merge,
+                p.to_string().as_bytes(),
+                false,
+            )
+            .await
+            .unwrap();
+            Store::reload_leases(&s.reader, &s.leases);
+            for (name, holder) in [("one", "c"), ("two", "b")] {
+                let o = s.lease_get("default", name).expect(name);
+                let v: Value = serde_json::from_slice(&o.json()).unwrap();
+                assert_eq!(v["spec"]["holderIdentity"], holder, "{name}");
+            }
+        });
+    }
+
+    /// A renewal is kept as its client sent it, so what is taken as one
+    /// must be JSON, and must not bring another uid into the next change
+    /// that is logged.
+    #[test]
+    fn a_renewal_leaves_a_lease_whole() {
+        let s = Store::new();
+        rt().block_on(async {
+            let o = s
+                .create_as(LEASE, "default", held_lease("l", "a"), None)
+                .await
+                .unwrap();
+            let uid = |o: &Obj| -> Value {
+                serde_json::from_slice::<Value>(&o.json()).unwrap()["metadata"]["uid"].clone()
+            };
+            let own = uid(&o);
+
+            let mut v: Value = serde_json::from_slice(&o.json()).unwrap();
+            v["spec"]["renewTime"] = json!("2026-10-25T00:00:01.000000Z");
+            let o = s
+                .renew_lease("default", "l", v.to_string().as_bytes())
+                .unwrap()
+                .unwrap();
+            let body = String::from_utf8(o.json().to_vec()).unwrap();
+            let body = body.replacen("2026-10-25T00:00:01", "2027\"y", 1);
+            assert!(serde_json::from_str::<Value>(&body).is_err(), "{body}");
+            assert!(s.renew_lease("default", "l", body.as_bytes()).is_none());
+
+            let o = s.lease_get("default", "l").unwrap();
+            let mut v: Value = serde_json::from_slice(&o.json()).unwrap();
+            v["spec"]["renewTime"] = json!("2027-01-01T00:00:00.000000Z");
+            v["metadata"]["uid"] = json!("another");
+            let o = match s.renew_lease("default", "l", v.to_string().as_bytes()) {
+                Some(r) => r.unwrap(),
+                None => put_lease(&s, "l", &v, "a").await.unwrap(),
+            };
+            let taken = taken_over(&o, "b");
+            put_lease(&s, "l", &taken, "b").await.unwrap();
+            assert_eq!(logged_lease(&s, "l").unwrap()["metadata"]["uid"], own);
+        });
+    }
+
+    /// A patch whose result has no metadata to speak of is refused, and
+    /// does not take the Lease's shard down with it.
+    #[test]
+    fn a_patch_leaves_an_object_its_metadata() {
+        let s = Store::new();
+        rt().block_on(async {
+            s.create_as(LEASE, "default", held_lease("l", "a"), None)
+                .await
+                .unwrap();
+            let merge = "application/merge-patch+json";
+            let json = "application/json-patch+json";
+            for (kind, patch) in [
+                (merge, r#"{"metadata":5}"#),
+                (merge, r#"{"metadata":[1]}"#),
+                (json, r#"[{"op":"replace","path":"/metadata","value":"s"}]"#),
+            ] {
+                let r = s.patch(LEASE, "default", "l", kind, patch.as_bytes(), false);
+                assert_eq!(r.await.expect_err(patch).code, 400);
+            }
+            let o = s.lease_get("default", "l").unwrap();
+            put_lease(&s, "l", &taken_over(&o, "b"), "b").await.unwrap();
+        });
+    }
+
+    /// The text of a renewal is kept with the new version written over
+    /// the one it was sent with, so that has to be the Lease's own: not
+    /// one in an annotation, or in metadata that a second one replaces.
+    #[test]
+    fn a_renewal_has_its_version_where_a_lease_has_it() {
+        let s = Store::new();
+        rt().block_on(async {
+            let text = |o: &Obj| String::from_utf8(o.json().to_vec()).unwrap();
+            type Edit = fn(&str, &Value) -> String;
+            let cases: [(&str, Edit); 7] = [
+                ("5", |t, _| t.into()),
+                ("5", |t, v| {
+                    let rv = &v["metadata"]["resourceVersion"];
+                    t.replacen(
+                        r#""resourceVersion":"5""#,
+                        &format!(r#""resourceVersion":{rv}"#),
+                        1,
+                    )
+                }),
+                ("1\"q", |t, v| {
+                    let rv = v["metadata"]["resourceVersion"].as_str().unwrap();
+                    t.replacen(r#":"1\"q""#, &format!(r#":"{rv}"q""#), 1)
+                }),
+                ("", |_, v| {
+                    let (rv, spec) = (&v["metadata"]["resourceVersion"], &v["spec"]);
+                    format!(r#"{{"metadata":[{{"resourceVersion":{rv}}}],"spec":{spec}}}"#)
+                }),
+                ("", |_, v| {
+                    let (rv, spec) = (&v["metadata"]["resourceVersion"], &v["spec"]);
+                    format!(
+                        r#"{{"metadata":{{"resourceVersion":{rv}}},"metadata":5,"spec":{spec}}}"#
+                    )
+                }),
+                ("", |_, v| {
+                    let (md, spec) = (&v["metadata"], &v["spec"]);
+                    format!(r#"{{"metadata":{md},"metadata":{md},"spec":{spec}}}"#)
+                }),
+                ("", |_, v| {
+                    let (rv, spec) = (&v["metadata"]["resourceVersion"], &v["spec"]);
+                    format!(
+                        r#"{{"metadata":{{"resourceVersion":{rv},"resourceVersion":"0"}},"spec":{spec}}}"#
+                    )
+                }),
+            ];
+            for (i, (annotation, body)) in cases.into_iter().enumerate() {
+                let name = format!("l{i}");
+                let mut v = held_lease(&name, "a");
+                if !annotation.is_empty() {
+                    v["metadata"]["annotations"] = json!({"resourceVersion": annotation});
+                }
+                let o = s.create_as(LEASE, "default", v, None).await.unwrap();
+                let v = serde_json::from_slice(&o.json()).unwrap();
+                let body = body(&text(&o), &v);
+                // As the server takes a PUT: the short path, then the other.
+                let r = match s.renew_lease("default", &name, body.as_bytes()) {
+                    Some(r) => r,
+                    None => match serde_json::from_str(&body) {
+                        Ok(v) => put_lease(&s, &name, &v, "a").await,
+                        Err(e) => Err(ApiError::bad_request(e.to_string())),
+                    },
+                };
+                if i == 0 {
+                    r.expect("a renewal as the Lease was read");
+                }
+                let now = s.lease_get("default", &name).unwrap();
+                let v: Value = serde_json::from_slice(&now.json()).expect(&body);
+                assert_eq!(now.meta.name, name, "{body}");
+                assert_eq!(
+                    v["metadata"]["resourceVersion"],
+                    now.rv.to_string(),
+                    "{body}"
+                );
+                let taken = taken_over(&now, "b");
+                put_lease(&s, &name, &taken, "b").await.unwrap();
+            }
+        });
+    }
+
+    /// A renewal is kept as its client sent it, so it has to say of the
+    /// Lease only what is so, and nothing that could not be logged with
+    /// the next change or read by the apiserver.
+    #[test]
+    fn a_renewal_is_of_a_lease_that_can_be_logged() {
+        let s = Store::new();
+        rt().block_on(async {
+            let bad = [
+                ("/spec/renewTime", json!("banana")),
+                ("/spec/renewTime", json!(5)),
+                ("/spec/renewTime", json!("0")),
+                ("/spec/renewTime", json!("2026-99-25T00:00:00Z")),
+                ("/spec/renewTime", json!("9999-12-31T23:59:59-01:00")),
+                ("/metadata/managedFields", json!(5)),
+                ("/metadata/managedFields", json!([{"time": "x"}])),
+            ];
+            let wrong = [
+                ("/metadata/name", json!(5)),
+                ("/metadata/namespace", json!([])),
+                ("/metadata/uid", Value::Null),
+                ("/kind", json!("Pod")),
+                ("/apiVersion", json!("v1")),
+                ("/status", json!({"a": 1})),
+                ("/spec/leaseTransitions", json!("0")),
+                ("/spec/x", json!({"a": 1})),
+                ("/spec/renewTime", json!("2026-10-25T00:00:07Z")),
+                (
+                    "/metadata/labels",
+                    json!({"spec": {"renewTime": "2026-10-25T00:00:07.000000Z"}}),
+                ),
+            ];
+            let cases = bad
+                .iter()
+                .map(|c| (c, 400))
+                .chain(wrong.iter().map(|c| (c, 200)));
+            // As the first renewal of the Lease, and as a later one.
+            let cases = cases.flat_map(|c| [(c, false), (c, true)]);
+            for (i, (((at, value), code), renewed)) in cases.enumerate() {
+                let name = format!("l{i}");
+                let v = held_lease(&name, "a");
+                let mut o = s.create_as(LEASE, "default", v, None).await.unwrap();
+                if renewed {
+                    let body = String::from_utf8(o.json().to_vec()).unwrap();
+                    let at = body.find("renewTime").unwrap();
+                    let body = body[..at].to_string() + &body[at..].replace("00:00:00", "00:00:09");
+                    let r = s.renew_lease("default", &name, body.as_bytes());
+                    o = r.unwrap().unwrap();
+                }
+                let is: Value = serde_json::from_slice(&o.json()).unwrap();
+                let mut v = is.clone();
+                let (of, field) = at.rsplit_once('/').unwrap();
+                v.pointer_mut(of).unwrap()[field] = value.clone();
+                let merge = "application/merge-patch+json";
+                let patch = json!({field: value});
+                let patch = match of.strip_prefix('/') {
+                    Some(of) => json!({of: patch}),
+                    None => patch,
+                };
+                let put = put_lease(&s, &name, &v, "a").await;
+                assert_eq!(put.map_or_else(|e| e.code, |_| 200), code, "{at} {value}");
+                if code == 400 {
+                    let patch = serde_json::to_vec(&patch).unwrap();
+                    let r = s.patch(LEASE, "default", &name, merge, &patch, false).await;
+                    assert_eq!(r.expect_err("by patch").code, 400, "{at} {value}");
+                }
+                let now = s.lease_get("default", &name).unwrap();
+                let v: Value = serde_json::from_slice(&now.json()).unwrap();
+                for at in ["/kind", "/apiVersion", "/metadata/name", "/metadata/uid"] {
+                    assert_eq!(v.pointer(at), is.pointer(at), "{at}");
+                }
+                let raw = s.raw_get(LEASE, "default", &name).unwrap().bytes;
+                let raw = proto::decode_object("coordination.k8s.io/v1", "Lease", &raw).unwrap();
+                for at in ["/metadata/labels", "/spec"] {
+                    assert_eq!(v.pointer(at), raw.pointer(at), "{at} {value}");
+                }
+                let logged = logged_lease(&s, &name).unwrap();
+                assert_eq!(v["metadata"]["labels"], logged["metadata"]["labels"]);
+                let takeover = br#"{"spec":{"holderIdentity":"b"}}"#;
+                s.patch(LEASE, "default", &name, merge, takeover, false)
+                    .await
+                    .unwrap();
+            }
+        });
+    }
+
+    /// A change whose fate is not known may be in the log: the Lease is
+    /// not its old holder's to renew. One that surely isn't there leaves
+    /// the Lease as it was.
+    #[test]
+    fn a_change_that_may_be_logged_keeps_the_lease() {
+        let s = Store::new();
+        rt().block_on(async {
+            let key = Store::key(LEASE, "default", "l");
+            let v = held_lease("l", "a");
+            let old = s.create_as(LEASE, "default", v, None).await.unwrap();
+            for (why, stays) in [("no leader", true), (OUTCOME_UNKNOWN, false)] {
+                let (reply, logged) = oneshot::channel();
+                old.logging.store(true, Relaxed);
+                reply.send(Err(ApplyError::Unavailable(why))).unwrap();
+                let (gone, map) = (Some(old.clone()), old.rv);
+                let r = s.lease_finish(&key, logged, map, gone, EventType::Modified, |_| {
+                    unreachable!("not made")
+                });
+                assert_eq!(r.await.expect_err(why).code, 503);
+                assert_eq!(!old.logging.load(Relaxed), stays, "{why}");
+            }
+            // The etcd door says which of the two it was.
+            old.logging.store(false, Relaxed);
+            s.leading.store(false, SeqCst);
+            let r = s.raw_delete(LEASE, "default", "l", None).await;
+            assert_eq!(r, Err(ApplyError::Unavailable("no leader")));
+        });
+    }
+
+    /// What a write makes of a Lease is worked out with its shard free:
+    /// a big patch takes its time, and others are in that shard.
+    #[test]
+    fn a_lease_write_holds_no_lock_as_it_works() {
+        let s = Store::new();
+        rt().block_on(async {
+            let v = held_lease("l", "a");
+            s.create_as(LEASE, "default", v, None).await.unwrap();
+            let tries = AtomicU64::new(0);
+            let write = s.lease_modify("default", "l", None, None, |mut v| {
+                // Another write gets in between, once.
+                if tries.fetch_add(1, Relaxed) == 0 {
+                    let shard = s.leases.shard("default/l").try_lock();
+                    drop(shard.expect("the shard is locked"));
+                    let o = s.lease_get("default", "l").unwrap();
+                    s.renew_lease("default", "l", &o.json()).unwrap().unwrap();
+                }
+                v["spec"]["holderIdentity"] = json!("b");
+                Ok(v)
+            });
+            let o = write.await.unwrap();
+            assert_eq!(tries.load(Relaxed), 2);
+            let v: Value = serde_json::from_slice(&o.json()).unwrap();
+            assert_eq!(v["spec"]["holderIdentity"], "b");
+        });
+    }
+    /// A writer whose copy is stale is sent the Lease as it is, never as
+    /// it was before an event that it has.
+    #[test]
+    fn a_conflict_sends_no_older_lease() {
+        let s = Store::new();
+        let who: Writer = Some(Arc::from("w"));
+        let v = held_lease("l", "a");
+        rt().block_on(s.create_as(LEASE, "default", v.clone(), who.clone()))
+            .unwrap();
+        let watch = || s.lease_watch_from(None, &Filter::default(), None, who.clone());
+        let mut stale = v;
+        stale["metadata"]["resourceVersion"] = json!("1");
+        let done = AtomicBool::new(false);
+        std::thread::scope(|t| {
+            t.spawn(|| {
+                while !done.load(Relaxed) {
+                    let (v, who) = (stale.clone(), who.clone());
+                    let r = rt().block_on(s.update_as(LEASE, "default", "l", v, false, who));
+                    assert_eq!(r.unwrap_err().code, 409);
+                }
+            });
+            let mut rx = watch().unwrap().1;
+            let mut last = 0;
+            for _ in 0..40_000 {
+                let o = s.lease_get("default", "l").unwrap();
+                let r = s.renew_lease_as("default", "l", &o.json(), who.clone());
+                r.unwrap().unwrap();
+                let WatchRx::Queue(q) = &mut rx else {
+                    panic!("not a queue")
+                };
+                while let Ok(e) = q.try_recv() {
+                    if e.rv < last {
+                        done.store(true, Relaxed);
+                        panic!("{} after {last}", e.rv);
+                    }
+                    last = e.rv;
+                }
+                if q.is_closed() {
+                    rx = watch().unwrap().1;
+                }
+            }
+            done.store(true, Relaxed);
+        });
+    }
+
+    /// A big Lease is decoded with its shard free.
+    #[test]
+    fn a_big_lease_is_not_decoded_under_the_lock() {
+        let s = Store::new();
+        let mut v = held_lease("l", "a");
+        v["metadata"]["annotations"] = json!({"a": "a".repeat(LEASE_IN_PLACE)});
+        rt().block_on(async {
+            let o = s.create_as(LEASE, "default", v, None).await.unwrap();
+            let mut v: Value = serde_json::from_slice(&o.json()).unwrap();
+            v["spec"]["renewTime"] = json!("2026-10-25T00:00:10.000000Z");
+            let body = format!(" {v}");
+            assert!(s.renew_lease("default", "l", body.as_bytes()).is_none());
+            s.update(LEASE, "default", "l", v, false).unwrap();
+        });
+    }
+
+    /// Whatever a patch does to the metadata, the object is the one that
+    /// was patched: its key says so, and a list goes by its own word.
+    #[test]
+    fn a_patched_object_keeps_its_name() {
+        let s = Store::new();
+        let (merge, json) = (
+            "application/merge-patch+json",
+            "application/json-patch+json",
+        );
+        rt().block_on(async {
+            for (k, ns) in [(CONFIGMAP, "default"), (NODE, ""), (LEASE, "default")] {
+                let v = json!({"metadata": {"name": "o", "labels": {"a": "b"}}});
+                let o = s.create_as(k, ns, v, None).await.unwrap();
+                let is: Value = serde_json::from_slice(&o.json()).unwrap();
+                let mut v = is.clone();
+                v["metadata"]["namespace"] = json!(5);
+                let o = s.update_as(k, ns, "o", v, false, None).await.unwrap();
+                assert_eq!(o.meta.namespace, ns);
+                for (kind, patch) in [
+                    (merge, r#"{"metadata":null}"#),
+                    (merge, r#"{"metadata":{"name":"p","namespace":"q"}}"#),
+                    (json, r#"[{"op":"remove","path":"/metadata"}]"#),
+                    (json, r#"[{"op":"replace","path":"/metadata","value":{}}]"#),
+                    (json, r#"[{"op":"replace","path":"","value":{}}]"#),
+                ] {
+                    s.patch(k, ns, "o", kind, patch.as_bytes(), false)
+                        .await
+                        .expect(patch);
+                    let of = (!ns.is_empty()).then_some(ns);
+                    let (_, all) = s.list(k, of, &Filter::default());
+                    let v: Value = serde_json::from_slice(&all[0].json()).unwrap();
+                    for f in ["name", "namespace", "uid", "creationTimestamp"] {
+                        assert_eq!(v["metadata"][f], is["metadata"][f], "{f}: {patch}");
+                    }
+                }
+            }
+        });
+    }
+
+    /// JSON inside a protobuf message is read from its own start, so an
+    /// object can nest deeper than it may. It is refused as it comes, and
+    /// one that is there all the same is not taken for what it isn't.
+    #[test]
+    fn a_protobuf_object_nests_no_deeper_than_json() {
+        let s = Store::new();
+        let deep = (0..125).fold(json!([]), |v, _| json!([v]));
+        let object = |kind: &str| {
+            let meta = json!({"name": "o", "finalizers": ["a/b"],
+                "managedFields": [{"manager": "m", "fieldsV1": deep}]});
+            let v =
+                json!({"metadata": meta, "spec": {"containers": [{"name": "c", "image": "i"}]}});
+            proto::encode("v1", kind, &v).unwrap()
+        };
+        rt().block_on(async {
+            let pod = object("Pod");
+            let r = s.create_proto(POD, "default", &pod).await;
+            assert_eq!(r.expect_err("a Pod").code, 400);
+            let map = object("ConfigMap");
+            let v = proto::decode_object("v1", "ConfigMap", &map).unwrap();
+            let r = s.create_as(CONFIGMAP, "default", v, None).await;
+            assert_eq!(r.expect_err("a ConfigMap").code, 400);
+            // The apiserver's own, which it has looked at.
+            let put = s.raw_put(CONFIGMAP, "default", "o", map.into(), Some(0));
+            put.await.unwrap();
+            let r = s.delete(CONFIGMAP, "default", "o", None).await;
+            assert_eq!(r.expect_err("it has a finalizer").code, 500);
+            assert!(s.get(CONFIGMAP, "default", "o").is_some());
+        });
+    }
+
+    /// A JSON patch can copy a part of an object into itself, over and
+    /// over. What it makes has to be an object that can be read again.
+    #[test]
+    fn a_json_patch_makes_nothing_too_deep_or_too_big() {
+        let s = Store::new();
+        let json = "application/json-patch+json";
+        let deep = |n: usize| (0..n).fold(json!([]), |v, _| json!([v]));
+        rt().block_on(async {
+            for (k, name) in [(CONFIGMAP, "c"), (LEASE, "l")] {
+                let v = if k == LEASE {
+                    held_lease(name, "a")
+                } else {
+                    json!({"metadata": {"name": name}})
+                };
+                s.create_as(k, "default", v, None).await.unwrap();
+                let patch = |ops: Value| {
+                    let ops = serde_json::to_vec(&ops).unwrap();
+                    let s = &s;
+                    async move { s.patch(k, "default", name, json, &ops, false).await }
+                };
+                // One that fails after a move that can't be undone in place.
+                let ops = json!([
+                    {"op": "move", "from": "/metadata/name", "path": "/metadata"},
+                    {"op": "remove", "path": "/nope"}
+                ]);
+                assert_eq!(patch(ops).await.expect_err("fails").code, 400);
+                // Twice as deep each time.
+                let mut ops = vec![json!({"op": "add", "path": "/junk", "value": []})];
+                for i in 0..8 {
+                    let path = format!("/junk{}/-", "/0".repeat((1 << i) - 1));
+                    ops.push(json!({"op": "copy", "from": "/junk", "path": path}));
+                }
+                assert_eq!(patch(json!(ops)).await.expect_err("depth").code, 400);
+                // Twice as big each time.
+                let mut ops =
+                    vec![json!({"op": "add", "path": "/junk", "value": {"a": "x".repeat(99)}})];
+                for i in 0..16 {
+                    ops.push(json!({"op": "copy", "from": "/junk", "path": format!("/junk/{i}")}));
+                }
+                assert_eq!(patch(json!(ops)).await.expect_err("size").code, 400);
+                // Deeper with every patch, as far as it goes.
+                for n in 0..10 {
+                    let path = match n {
+                        0 => String::from("/junk"),
+                        n => format!("/junk{}/-", "/0".repeat(40 * n - 1)),
+                    };
+                    let op = json!([{"op": "add", "path": path, "value": deep(39)}]);
+                    if let Err(e) = patch(op).await {
+                        assert_eq!(e.code, 400);
+                        break;
+                    }
+                    let op =
+                        json!([{"op": "add", "path": "/metadata/labels", "value": {"a": "b"}}]);
+                    patch(op).await.unwrap();
+                }
+                // Other kinds drop a field that isn't theirs as they are stored.
+                let o = s.get(k, "default", name).unwrap();
+                serde_json::from_slice::<Value>(&o.json()).unwrap();
+            }
+            let o = s.lease_get("default", "l").unwrap();
+            let o = put_lease(&s, "l", &taken_over(&o, "b"), "b").await.unwrap();
+            // The managed fields have JSON of their own inside, which is read
+            // from its own start as the apiserver sends it.
+            let mut v: Value = serde_json::from_slice(&o.json()).unwrap();
+            v["metadata"]["managedFields"] = json!([{"manager": "m", "fieldsV1": deep(125)}]);
+            let bytes = proto::encode("coordination.k8s.io/v1", "Lease", &v).unwrap();
+            let r = s
+                .raw_put(LEASE, "default", "l", bytes.into(), Some(o.rv))
+                .await;
+            assert!(r.is_err());
+            let o = s.lease_get("default", "l").unwrap();
+            put_lease(&s, "l", &taken_over(&o, "c"), "c").await.unwrap();
+        });
+    }
+
+    /// The seam's delete names the version it deletes: a Lease taken over
+    /// while the delete was on its way is another version, and stays.
+    #[test]
+    fn a_conditional_delete_spares_a_lease_taken_over() {
+        let s = Store::new();
+        rt().block_on(async {
+            let o = s
+                .create_as(LEASE, "default", held_lease("l", "a"), None)
+                .await
+                .unwrap();
+            let v = taken_over(&o, "b");
+            let mut take = Box::pin(put_lease(&s, "l", &v, "b"));
+            // b's takeover is at the log when the delete comes.
+            assert!(futures_util::poll!(take.as_mut()).is_pending());
+            let (took, gone) =
+                futures_util::future::join(take, s.raw_delete(LEASE, "default", "l", Some(o.rv)))
+                    .await;
+            took.unwrap();
+            assert!(
+                matches!(gone, Err(ApplyError::Conflict { .. })),
+                "deleted at a version that was gone: {gone:?}"
+            );
+            assert_eq!(
+                logged_lease(&s, "l").unwrap()["spec"]["holderIdentity"],
+                "b"
+            );
+        });
+    }
+
+    /// A leader that could not reach the others for a second rebuilds its
+    /// map, in the same term if nobody else was elected. A change checked
+    /// against the map before that, and still queued, must not be logged:
+    /// the new map would not learn of it.
+    #[test]
+    fn a_rebuilt_map_gets_no_changes_from_the_old_one() {
+        let dir = std::env::temp_dir().join(format!("karavel-rebuilt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listen.local_addr().unwrap().to_string();
+        drop(listen);
+        let s = Store::with_opts(StoreOpts {
+            capacity: 4096,
+            arena_chunk_bytes: 1 << 22,
+            arena_chunks: 16,
+            ring_capacity: 1 << 10,
+            data_dir: Some(dir.clone()),
+            fsync: false,
+            repl: Some(Replica {
+                id: 1,
+                listen: addr.clone(),
+                peers: BTreeMap::from([(1, addr)]),
+                keep_entries: None,
+                check_ms: None,
+                join: false,
+                tls: None,
+            }),
+            ..StoreOpts::default()
+        });
+        let t0 = Instant::now();
+        while !s.leading() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "no leader");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        rt().block_on(async {
+            for n in ["take", "delete"] {
+                s.create_as(LEASE, "default", held_lease(n, "a"), None)
+                    .await
+                    .unwrap();
+            }
+            let v = taken_over(&s.lease_get("default", "take").unwrap(), "b");
+            // What the leadership thread does first. From here on the map
+            // is the old one.
+            let old = s.leases.rv.load(Relaxed);
+            s.leases.retire_map(old >> LEASE_TERM_SHIFT);
+            let take = put_lease(&s, "take", &v, "b").await;
+            let delete = s.delete(LEASE, "default", "delete", None).await;
+            for r in [take, delete] {
+                assert_eq!(r.expect_err("from the old map").code, 503);
+            }
+            let create = Op::Put {
+                key: Store::key(LEASE, "default", "create"),
+                expected_rv: Some(0),
+                bytes: Store::to_bytes(&KINDS[LEASE], &held_lease("create", "b")).unwrap(),
+            };
+            let create = s.enqueue(create, Some(old)).unwrap().await.unwrap();
+            assert!(matches!(create, Err(ApplyError::Unavailable(_))));
+            Store::reload_leases(&s.reader, &s.leases);
+            let holder = |v: Option<Value>| v.map(|v| v["spec"]["holderIdentity"].clone());
+            for n in ["take", "delete", "create"] {
+                let seen = s
+                    .lease_get("default", n)
+                    .map(|o| serde_json::from_slice(&o.json()).unwrap());
+                assert_eq!(holder(seen), holder(logged_lease(&s, n)), "{n}");
+            }
+            let v = taken_over(&s.lease_get("default", "take").unwrap(), "b");
+            put_lease(&s, "take", &v, "b").await.unwrap();
+
+            // A create and a takeover are logged, and their requests hear of
+            // it only after the map was rebuilt with both, and the created
+            // Lease deleted. Both happened, and say so, at a version that
+            // no Lease has now.
+            let late = s.create_as(LEASE, "default", held_lease("late", "a"), None);
+            let v = taken_over(&s.lease_get("default", "take").unwrap(), "c");
+            let take = put_lease(&s, "take", &v, "c");
+            let (mut late, mut take) = (std::pin::pin!(late), std::pin::pin!(take));
+            assert!(futures_util::poll!(late.as_mut()).is_pending());
+            assert!(futures_util::poll!(take.as_mut()).is_pending());
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while logged_lease(&s, "late").is_none()
+                        || logged_lease(&s, "take").unwrap()["spec"]["holderIdentity"] != "c"
+                    {
+                        std::thread::yield_now();
+                    }
+                    s.leases
+                        .retire_map(s.leases.rv.load(Relaxed) >> LEASE_TERM_SHIFT);
+                    Store::reload_leases(&s.reader, &s.leases);
+                    rt().block_on(s.delete(LEASE, "default", "late", None))
+                        .unwrap();
+                });
+            });
+            let (late, take) = (late.await.unwrap(), take.await.unwrap());
+            assert!(s.lease_get("default", "late").is_none());
+            let now = s.lease_get("default", "take").unwrap();
+            assert!(late.rv < now.rv && take.rv < now.rv);
+            let stale = put_lease(&s, "take", &taken_over(&take, "d"), "d").await;
+            assert_eq!(stale.expect_err("at a version that is gone").code, 409);
+            put_lease(&s, "take", &taken_over(&now, "d"), "d")
+                .await
+                .unwrap();
+
+            // Nor is the Lease its old holder's again on the map that was
+            // given up, for as long as that is the one there is.
+            let old = s.lease_get("default", "take").unwrap();
+            let v = taken_over(&old, "e");
+            let take = put_lease(&s, "take", &v, "e");
+            let mut take = std::pin::pin!(take);
+            assert!(futures_util::poll!(take.as_mut()).is_pending());
+            // Not letting its request hear of it yet.
+            while logged_lease(&s, "take").unwrap()["spec"]["holderIdentity"] != "e" {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            s.leases
+                .retire_map(s.leases.rv.load(Relaxed) >> LEASE_TERM_SHIFT);
+            take.await.unwrap();
+            let renewed = s.renew_lease("default", "take", &old.json());
+            assert!(renewed.is_none(), "{:?}", renewed.unwrap().map(|o| o.rv));
+
+            // The next map waits for what the applier took from this one.
+            s.leases.proposing.store(true, SeqCst);
+            s.leading.store(false, Relaxed);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!s.leading(), "rebuilt with a change on its way to the log");
+            s.leases.proposing.store(false, SeqCst);
+            let t0 = Instant::now();
+            while !s.leading() {
+                assert!(t0.elapsed() < Duration::from_secs(20), "no leader");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// For up to a second a leader that was replaced goes on answering
+    /// for Leases. What it sends to the log must not arrive there: the
+    /// new leader would log it and not know, and its Lease would have one
+    /// holder in the log and another in its answers.
+    #[test]
+    fn a_deposed_leader_changes_no_lease() {
+        let dir = std::env::temp_dir().join(format!("karavel-deposed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let addrs: Vec<String> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect::<Vec<_>>()
+            .iter()
+            .map(|l| l.local_addr().unwrap().to_string())
+            .collect();
+        let peers: BTreeMap<u64, String> = (1..=3).zip(addrs.iter().cloned()).collect();
+        let stores: Vec<Store> = peers
+            .iter()
+            .map(|(id, listen)| {
+                Store::with_opts(StoreOpts {
+                    capacity: 4096,
+                    arena_chunk_bytes: 1 << 22,
+                    arena_chunks: 16,
+                    ring_capacity: 1 << 10,
+                    data_dir: Some(dir.join(id.to_string())),
+                    fsync: false,
+                    repl: Some(Replica {
+                        id: *id,
+                        listen: listen.clone(),
+                        peers: peers.clone(),
+                        keep_entries: None,
+                        check_ms: None,
+                        join: false,
+                        tls: None,
+                    }),
+                    ..StoreOpts::default()
+                })
+            })
+            .collect();
+        // One that has led for a second: the first elections, while the
+        // replicas are still starting, can go to one and then another.
+        let (t0, mut leader, mut since) = (Instant::now(), None, Instant::now());
+        while leader.is_none() || since.elapsed() < Duration::from_secs(1) {
+            let now = stores.iter().position(|s| s.leading());
+            if now != leader {
+                (leader, since) = (now, Instant::now());
+            }
+            assert!(t0.elapsed() < Duration::from_secs(20), "no leader");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let leader = leader.unwrap();
+        let (lead, old) = (&stores[leader], &stores[(leader + 1) % 3]);
+        let rt = rt();
+        rt.block_on(async {
+            for n in ["take", "delete"] {
+                lead.create_as(LEASE, "default", held_lease(n, "a"), None)
+                    .await
+                    .unwrap();
+            }
+            while logged_lease(old, "delete").is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // `old` as it is in that second: a map from when it led, and
+            // the belief that it does.
+            let term = old.node.as_ref().unwrap().status().term;
+            // From an earlier term, and then from this one, which a
+            // replica can be in and not lead.
+            for (term, what) in [term - 1, term]
+                .into_iter()
+                .flat_map(|t| (0..3).map(move |w| (t, w)))
+            {
+                let first = term << LEASE_TERM_SHIFT;
+                old.leases.rv.store(first, Relaxed);
+                Store::reload_leases(&old.reader, &old.leases);
+                let v = taken_over(&old.lease_get("default", "take").unwrap(), "b");
+                old.leading.store(true, Relaxed);
+                let r = match what {
+                    0 => put_lease(old, "take", &v, "b").await,
+                    1 => old.delete(LEASE, "default", "delete", None).await,
+                    _ => {
+                        old.create_as(LEASE, "default", held_lease("create", "b"), None)
+                            .await
+                    }
+                };
+                assert_eq!(r.expect_err("not this replica's to do").code, 503);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let holder = |v: Option<Value>| v.map(|v| v["spec"]["holderIdentity"].clone());
+            for n in ["take", "delete", "create"] {
+                let seen = lead
+                    .lease_get("default", n)
+                    .map(|o| serde_json::from_slice(&o.json()).unwrap());
+                assert_eq!(holder(seen), holder(logged_lease(lead, n)), "{n}");
+            }
+        });
+        drop(stores);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a watch of all Leases starts with is the map at one moment: an
+    /// event that comes later is newer than all of it.
+    #[test]
+    fn a_lease_watch_starts_from_one_moment() {
+        let s = Store::new();
+        let names: Vec<String> = (0..64).map(|n| format!("l{n}")).collect();
+        for n in &names {
+            s.create(LEASE, "default", held_lease(n, "a")).unwrap();
+        }
+        let done = AtomicBool::new(false);
+        std::thread::scope(|t| {
+            t.spawn(|| {
+                while !done.load(Relaxed) {
+                    for n in &names {
+                        let o = s.lease_get("default", n).unwrap();
+                        s.renew_lease("default", n, &o.json()).unwrap().unwrap();
+                    }
+                }
+            });
+            let late = (0..300).find_map(|_| {
+                let watch = s.lease_watch_from(None, &Filter::default(), Some(0), None);
+                let (replay, mut rx) = watch.unwrap();
+                let newest = replay.iter().map(|e| e.rv).max().unwrap();
+                let WatchRx::Lease(rx) = &mut rx else {
+                    panic!("not the firehose")
+                };
+                let first = loop {
+                    if let Ok(e) = rx.try_recv() {
+                        break e.rv;
+                    }
+                };
+                (first <= newest).then_some((first, newest))
+            });
+            done.store(true, Relaxed);
+            assert_eq!(late, None, "an event is older than what came before");
+        });
+    }
+
+    /// A watch begins while this replica leads, and at the version there is
+    /// as it begins: what changes before it has the lock is not missed.
+    #[test]
+    fn a_lease_watch_begins_under_the_lock() {
+        let s = Arc::new(Store::new());
+        let during = |from, who: Writer, f: &dyn Fn()| {
+            let p = s.leases.publish.lock().unwrap();
+            let s2 = s.clone();
+            let t = std::thread::spawn(move || {
+                let all = Filter::default();
+                s2.lease_watch_from(None, &all, from, who).map(|_| ())
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            f();
+            drop(p);
+            t.join().unwrap()
+        };
+        during(None, None, &|| {
+            s.leases.rv.fetch_add(5, Relaxed);
+        })
+        .expect("from now");
+        for who in [None, Some(Arc::from("w"))] {
+            let r = during(Some(1), who, &|| s.leading.store(false, Relaxed));
+            assert_eq!(r.expect_err("not leading").code, 503);
+            s.leading.store(true, Relaxed);
+        }
+    }
+
+    /// A watch of all Leases that starts where nothing was kept of what
+    /// has changed since is told so, and its client lists again.
+    #[test]
+    fn a_lease_watch_misses_nothing_unsaid() {
+        let s = Arc::new(Store::new());
+        let renew = |t: u32| {
+            let o = s.get(LEASE, "default", "l").unwrap();
+            let body = String::from_utf8(o.json().to_vec()).unwrap();
+            let at = body.find("renewTime\":\"").unwrap() + 12;
+            let body = format!(
+                "{}2026-10-26T00:00:{t:02}.000000Z{}",
+                &body[..at],
+                &body[at + 27..]
+            );
+            s.renew_lease("default", "l", body.as_bytes())
+                .unwrap()
+                .unwrap()
+                .rv
+        };
+        let watch = |rv| {
+            s.watch(LEASE, None, &Filter::default(), rv)
+                .map(|(r, rx)| (r.len(), rx))
+        };
+        s.create(LEASE, "default", held_lease("k", "a")).unwrap();
+        let listed = s.list(LEASE, None, &Filter::default()).0;
+        s.create(LEASE, "default", held_lease("l", "a")).unwrap();
+        renew(0);
+        let (made, _) = s
+            .watch(LEASE, None, &Filter::default(), listed)
+            .expect("nothing was deleted");
+        assert_eq!(made.len(), 1);
+        assert_eq!(made[0].ty, EventType::Added, "l is new to this watch");
+        s.leases.disconnect();
+        let listed = s.list(LEASE, None, &Filter::default()).0;
+        renew(1);
+        // Nobody watched, so that event was not kept; the Lease is there.
+        assert_eq!(watch(listed).unwrap().0, 1);
+        let listed = s.list(LEASE, None, &Filter::default()).0;
+        renew(2);
+        renew(3);
+        assert_eq!(watch(listed).unwrap().0, 2);
+        s.leases.disconnect();
+        assert_eq!(watch(listed).unwrap().0, 1);
+        // A delete that nobody watched can't be told from the map.
+        s.leases.disconnect();
+        s.create(LEASE, "default", held_lease("m", "a")).unwrap();
+        rt().block_on(s.delete(LEASE, "default", "m", None))
+            .unwrap();
+        assert_eq!(watch(listed).err().expect("a delete").code, 410);
+        let listed = s.list(LEASE, None, &Filter::default()).0;
+        assert_eq!(watch(listed).unwrap().0, 0);
+        // One that somebody watched is in the history.
+        s.leases.disconnect();
+        s.create(LEASE, "default", held_lease("m", "a")).unwrap();
+        let listed = s.list(LEASE, None, &Filter::default()).0;
+        renew(4);
+        let now = s.list(LEASE, None, &Filter::default()).0;
+        let _watching = watch(now).unwrap();
+        rt().block_on(s.delete(LEASE, "default", "m", None))
+            .unwrap();
+        let (missed, _) = s.watch(LEASE, None, &Filter::default(), listed).unwrap();
+        let types: Vec<EventType> = missed.iter().map(|e| e.ty).collect();
+        assert_eq!(types, [EventType::Modified, EventType::Deleted]);
+        // Who lists again gets there, whatever is deleted meanwhile.
+        s.leases.disconnect();
+        let refused = [(); 2].map(|()| {
+            s.create(LEASE, "default", held_lease("m", "a")).unwrap();
+            let listed = s.list(LEASE, None, &Filter::default()).0;
+            rt().block_on(s.delete(LEASE, "default", "m", None))
+                .unwrap();
+            watch(listed).is_err()
+        });
+        assert_eq!(refused, [true, false]);
+        // What a replica does when it stops leading and leads again.
+        s.leases.disconnect();
+        s.leases
+            .retire_map(s.leases.rv.load(Relaxed) >> LEASE_TERM_SHIFT);
+        Store::reload_leases(&s.reader, &s.leases);
+        assert_eq!(watch(listed).err().expect("from another map").code, 410);
+        let listed = s.list(LEASE, None, &Filter::default()).0;
+        assert_eq!(watch(listed).unwrap().0, 0);
     }
 
     /// A Lease watch with an identity receives the Leases that identity
@@ -4880,7 +6730,7 @@ mod tests {
         let renew = |o: &Arc<Obj>, w: &str| {
             let body = String::from_utf8(o.json().to_vec())
                 .unwrap()
-                .replace("00:00:00Z", "00:00:10Z");
+                .replace("00:00:00.000000Z", "00:00:10.000000Z");
             s.renew_lease_as("kube-node-lease", &o.meta.name, body.as_bytes(), who(w))
                 .unwrap()
                 .unwrap()

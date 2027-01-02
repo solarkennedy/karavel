@@ -498,9 +498,11 @@ fn parse_payload(headers: &HeaderMap, body: &Bytes) -> Result<Payload, ApiError>
             raw,
         });
     }
-    serde_json::from_slice(body)
-        .map(Payload::Json)
-        .map_err(|e| ApiError::bad_request(format!("invalid body: {e}")))
+    match serde_json::from_slice::<Value>(body) {
+        Ok(v) if v.is_object() => Ok(Payload::Json(v)),
+        Ok(_) => Err(ApiError::bad_request("invalid body: not an object".into())),
+        Err(e) => Err(ApiError::bad_request(format!("invalid body: {e}"))),
+    }
 }
 
 fn parse_body(headers: &HeaderMap, body: &Bytes) -> Result<Value, ApiError> {
@@ -1714,6 +1716,17 @@ mod tests {
                 .unwrap();
             (code, serde_json::from_slice(&body).unwrap_or_default())
         })
+    }
+
+    /// Everything a client writes is an object.
+    #[test]
+    fn a_body_that_is_not_an_object_is_refused() {
+        let json = HeaderMap::new();
+        for body in ["[]", "5", "\"a\"", "null"] {
+            let r = parse_body(&json, &Bytes::from(body));
+            assert_eq!(r.expect_err(body).code, 400);
+        }
+        assert!(parse_body(&json, &Bytes::from("{}")).is_ok());
     }
 
     /// A list at exactly a version is that version's state or nothing:

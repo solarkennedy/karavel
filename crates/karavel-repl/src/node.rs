@@ -105,12 +105,15 @@ pub enum ProposeError {
     Unknown(String),
     /// This node's Raft has stopped.
     Fatal(String),
+    /// This node does not lead ([`Node::propose_here`]).
+    NotLeading,
 }
 
 impl std::fmt::Display for ProposeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ProposeError::NoLeader => write!(f, "no leader"),
+            ProposeError::NotLeading => write!(f, "not leading"),
             ProposeError::Unknown(e) => write!(f, "outcome unknown: {e}"),
             ProposeError::Fatal(e) => write!(f, "replication stopped: {e}"),
         }
@@ -802,6 +805,21 @@ impl Node {
         self.rt
             .block_on(self.propose_async(batch))
             .map(Applied::into_results)
+    }
+
+    /// As [`propose`](Self::propose), but on this node or nowhere: for
+    /// what was checked against state that only the leader keeps, which
+    /// another leader would log without knowing of it.
+    pub fn propose_here(&self, ops: &[Op]) -> Result<Vec<Result<u64, ApplyError>>, ProposeError> {
+        let batch = Cmd::Batch(Batch::encode(ops));
+        match self.rt.block_on(self.raft.client_write(batch)) {
+            Ok(r) => Ok(r.data.into_results()),
+            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => {
+                Err(ProposeError::NotLeading)
+            }
+            Err(RaftError::Fatal(e)) => Err(ProposeError::Fatal(e.to_string())),
+            Err(e) => Err(ProposeError::Unknown(e.to_string())),
+        }
     }
 
     async fn propose_async(&self, batch: Batch) -> Result<Applied, ProposeError> {

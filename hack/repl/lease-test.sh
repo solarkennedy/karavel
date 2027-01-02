@@ -12,9 +12,11 @@
 #   - a watch through a follower sees renewals made through the other
 #     follower and through the leader, in order;
 #   - a node identity's watch sees its own Leases only;
+#   - renewals leave the log alone; a Lease that changes hands does not;
 #   - the leader is killed: the Leases are there on the new one (rebuilt
-#     from the log), a renewal with the version from before is refused
-#     and one with the new version is taken, through either survivor.
+#     from the log) with the holders they had, a renewal with the version
+#     from before is refused and one with the new version is taken,
+#     through either survivor.
 #
 # Usage: hack/repl/lease-test.sh
 # Env: RUN (target/repl-lease), GATEWAY_ARGS, KEEP=1.
@@ -92,6 +94,25 @@ r=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -X PATCH -H 'content-typ
 expect "patch n1 through follower $F" 200 "$r"
 r=$(req "$G" GET "$NS/n1"); expect "the patch, read through follower $G" v "$(body "$r" | jq -r '.metadata.labels.k // empty' 2> /dev/null)"
 
+echo "two Leases change hands"
+logged() { curl -s --max-time 5 "$(api "$L")/karavel/replica" | jq -r .resourceVersion; }
+holder() { body "$1" | jq -r '"\(.spec.holderIdentity) \(.spec.leaseTransitions)"' 2> /dev/null; }
+for n in e1 e2; do
+  r=$(req "$F" POST "$NS" "$(lease "$n" "" 01)" kwok-3); expect "create $n" 201 "$(code "$r")"
+done
+g0=$(logged)
+for _ in $(seq 1 20); do
+  r=$(req "$F" GET "$NS/e1"); r=$(req "$F" PUT "$NS/e1" "$(lease e1 "$(rv "$r")" 02)" kwok-3)
+done
+expect "twenty renewals of e1 are not in the log" "200 $g0" "$(code "$r") $(logged)"
+b=$(body "$r" | jq -c '.spec.holderIdentity = "other" | .spec.leaseTransitions = 1')
+r=$(req "$G" PUT "$NS/e1" "$b" kwok-4); expect "e1 is taken over, by PUT" "200 other 1" "$(code "$r") $(holder "$r")"
+r=$(req "$F" PUT "$NS/e1" "$b" kwok-3); expect "and again at the version it was taken over from" 409 "$(code "$r")"
+r=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' -X PATCH -H 'content-type: application/merge-patch+json' \
+  "$(api "$F")$NS/e2" -d '{"spec":{"holderIdentity":"other","leaseTransitions":1}}' || true)
+expect "e2 is taken over, by PATCH" 200 "$r"
+expect "both are in the log" $((g0 + 2)) "$(logged)"
+
 sleep 0.7
 echo "watches through followers"
 seen=$(jq -r 'select(.object.metadata.name == "n1") | .object.spec.renewTime[17:19]' "$RUN/watch-all" 2> /dev/null | tr '\n' ' ')
@@ -120,6 +141,9 @@ r=$(req "$S" GET "$NS/n1"); expect "n1 is there after the failover, through the 
 v5=$(rv "$r")
 r=$(req "$N" GET "$NS/n1"); expect "and the new leader has it at the same version" "$v5" "$(rv "$r")"
 [ -n "$v5" ] && [ "$v5" -gt "$v4" ] && ok "Lease versions went forward over the failover ($v4 -> $v5)" || bad "Lease versions went backwards over the failover: $v4 -> '$v5'"
+for n in e1 e2; do
+  r=$(req "$S" GET "$NS/$n"); expect "$n is still with who took it over" "other 1" "$(holder "$r")"
+done
 r=$(req "$S" PUT "$NS/n1" "$(lease n1 "$v4" 05)" kwok-1); expect "a renewal with the version from before the failover" 409 "$(code "$r")"
 r=$(req "$S" PUT "$NS/n1" "$(lease n1 "$v5" 05)" kwok-1); expect "a renewal with the current one, through the follower" 200 "$(code "$r")"
 r=$(req "$S" DELETE "$NS/n2"); expect "delete n2 through the follower" 200 "$(code "$r")"
