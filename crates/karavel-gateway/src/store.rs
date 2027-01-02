@@ -633,17 +633,19 @@ fn find(b: &[u8], what: &[u8]) -> Option<usize> {
     Some(at + what.len())
 }
 
-/// Whether the version at `body[rv]` is the Lease's own: with another one
-/// there, `body` would say what it says now, which is `sent`, but for
-/// `metadata.resourceVersion`.
+/// Whether the version at `body[rv]` is the Lease's own: it is what
+/// `metadata.resourceVersion` says in `sent`, which is `body` decoded, and
+/// with another one there nothing else would be different.
 fn is_version_at(body: &[u8], rv: std::ops::Range<usize>, sent: &Value) -> bool {
     let (mut other, mut want) = (body.to_vec(), sent.clone());
-    other.splice(rv, *b"0");
     let Some(own) = want.pointer_mut("/metadata/resourceVersion") else {
         return false;
     };
+    let is = std::str::from_utf8(&body[rv.clone()]).is_ok_and(|rv| *own == rv);
+    // No version starts with a 0.
+    other.splice(rv, *b"0");
     *own = Value::from("0");
-    serde_json::from_slice::<Value>(&other).is_ok_and(|other| other == want)
+    is && serde_json::from_slice::<Value>(&other).is_ok_and(|other| other == want)
 }
 
 /// [`is_renewal`] without decoding anything, for a client that writes the
@@ -662,8 +664,13 @@ fn is_renewal_text(stored: &[u8], body: &[u8], rv: std::ops::Range<usize>) -> bo
         let at = spec + find(&now[spec..], b"\"renewTime\":\"")?;
         let (was, now) = (was.strip_prefix(&now[..at])?, &now[at..]);
         let ((old, was), (new, now)) = (was.split_at(quote(was)?), now.split_at(quote(now)?));
-        let plain = |t: &[u8]| t.iter().all(|c| b"0123456789-T:.Z+".contains(c));
-        Some(plain(old) && plain(new) && was == now)
+        // As the log would give it back: that is what Go clients read.
+        let time = |t: &[u8]| {
+            let t = std::str::from_utf8(t).ok()?;
+            (t.len() == 27 && t.contains('T') && t.ends_with('Z')).then_some(())?;
+            proto::parse_rfc3339(t)
+        };
+        Some(time(old).is_some() && time(new).is_some() && was == now)
     };
     same().unwrap_or(false)
 }
@@ -3131,8 +3138,19 @@ impl Store {
                 kind.plural, key.name
             )));
         }
-        let bytes = lease_bytes_with_writer(Self::to_bytes(kind, &v)?, writer);
-        Ok((key, v, bytes))
+        let (v, bytes) = Self::lease_as_logged(&v)?;
+        Ok((key, v, lease_bytes_with_writer(bytes, writer)))
+    }
+
+    /// A Lease as it goes into the log, and as it comes out again: with
+    /// every field a Lease has in the form it has there, and no other. The
+    /// map has it like that from the start, not only after a failover.
+    fn lease_as_logged(v: &Value) -> Result<(Value, Bytes), ApiError> {
+        let kind = &KINDS[LEASE];
+        let bytes = Self::to_bytes(kind, v)?;
+        let v = proto::decode_object(kind.api_version, kind.kind, &bytes)
+            .map_err(|e| ApiError::bad_request(format!("decode Lease: {e}")))?;
+        Ok((v, bytes))
     }
 
     /// Versions stay in the soft space (`leases.rv`), not the log's, so a
@@ -3368,9 +3386,7 @@ impl Store {
             }
             let mut current: Value = serde_json::from_slice(&old.json()).expect("stored json");
             self.lease_identity(ns, name, &mut current);
-            let mut next = f(current.clone())?;
-            // A patch may have taken its name, or given it another.
-            self.lease_identity(ns, name, &mut next);
+            let (next, bytes) = Self::lease_as_logged(&f(current.clone())?)?;
             if is_renewal(&current, &next) {
                 return Ok(Err(Self::lease_publish(
                     &self.leases,
@@ -3381,7 +3397,7 @@ impl Store {
                     |rv| Self::encode_obj(LEASE, next, rv, writer, None),
                 )));
             }
-            let bytes = lease_bytes_with_writer(Self::to_bytes(kind, &next)?, &writer);
+            let bytes = lease_bytes_with_writer(bytes, &writer);
             let key = key.clone();
             let logged = self.lease_log(&old, |expected_rv| Op::Put {
                 key,
@@ -3535,18 +3551,28 @@ impl Store {
                 decoded,
                 serde_json::from_slice(&stored).expect("stored json"),
             );
-            // The body is kept as it came, and what it says of the Lease's
-            // identity would be logged with the next transition.
             self.lease_identity(ns, name, &mut current);
-            let other = |f: &&str| {
-                let sent = &sent["metadata"][*f];
-                !sent.is_null() && *sent != current["metadata"][*f]
-            };
-            if LEASE_IDENTITY.iter().any(other) {
-                return None;
-            }
             let next = Self::merge_update(&KINDS[LEASE], current.clone(), &sent, false).ok()?;
-            if !is_renewal(&current, &next) {
+            let (logged, _) = Self::lease_as_logged(&next).ok()?;
+            // The body is kept as it came, so it has to say what the log
+            // would. It may leave out what a client cannot change, but not
+            // say otherwise.
+            let same = |of: &str, fields: &[&str]| {
+                fields.iter().all(|f| {
+                    let at = format!("{of}/{f}");
+                    sent.pointer(&at).is_none() || sent.pointer(&at) == next.pointer(&at)
+                })
+            };
+            let (mut said, mut is) = (next.clone(), logged.clone());
+            for v in [&mut said, &mut is] {
+                v["metadata"]["resourceVersion"].take();
+            }
+            if !(same("", &["apiVersion", "kind", "status"])
+                && same("/metadata", &["name", "namespace"])
+                && same("/metadata", &LEASE_IDENTITY)
+                && said == is
+                && is_renewal(&current, &logged))
+            {
                 return None;
             }
         }
@@ -5224,7 +5250,7 @@ mod tests {
             .unwrap();
         let body = String::from_utf8(l.json().to_vec())
             .unwrap()
-            .replace("00:00:00Z", "00:00:10Z");
+            .replace("00:00:00.000000Z", "00:00:10.000000Z");
         let l2 = s
             .renew_lease("kube-node-lease", "n1", body.as_bytes())
             .unwrap()
@@ -5232,7 +5258,7 @@ mod tests {
         assert!(l2.rv > l.rv);
         let v: Value = serde_json::from_slice(&l2.json()).unwrap();
         assert_eq!(v["metadata"]["resourceVersion"], l2.rv.to_string());
-        assert_eq!(v["spec"]["renewTime"], "2026-10-24T00:00:10Z");
+        assert_eq!(v["spec"]["renewTime"], "2026-10-24T00:00:10.000000Z");
         assert_eq!(
             s.renew_lease("kube-node-lease", "n1", body.as_bytes())
                 .unwrap()
@@ -5630,8 +5656,8 @@ mod tests {
     }
 
     /// A renewal is kept as its client sent it, so what is taken as one
-    /// must be JSON, whatever `renewTime` the Lease had before, and must
-    /// not bring another uid into the next change that is logged.
+    /// must be JSON, and must not bring another uid into the next change
+    /// that is logged.
     #[test]
     fn a_renewal_leaves_a_lease_whole() {
         let s = Store::new();
@@ -5646,13 +5672,13 @@ mod tests {
             let own = uid(&o);
 
             let mut v: Value = serde_json::from_slice(&o.json()).unwrap();
-            v["spec"]["renewTime"] = json!("x\"y");
+            v["spec"]["renewTime"] = json!("2026-10-25T00:00:01.000000Z");
             let o = s
                 .renew_lease("default", "l", v.to_string().as_bytes())
                 .unwrap()
                 .unwrap();
             let body = String::from_utf8(o.json().to_vec()).unwrap();
-            let body = body.replacen("x\\\"y", "2027\"y", 1);
+            let body = body.replacen("2026-10-25T00:00:01", "2027\"y", 1);
             assert!(serde_json::from_str::<Value>(&body).is_err(), "{body}");
             assert!(s.renew_lease("default", "l", body.as_bytes()).is_none());
 
@@ -5703,7 +5729,7 @@ mod tests {
         rt().block_on(async {
             let text = |o: &Obj| String::from_utf8(o.json().to_vec()).unwrap();
             type Edit = fn(&str, &Value) -> String;
-            let cases: [(&str, Edit); 6] = [
+            let cases: [(&str, Edit); 7] = [
                 ("5", |t, _| t.into()),
                 ("5", |t, v| {
                     let rv = &v["metadata"]["resourceVersion"];
@@ -5731,6 +5757,12 @@ mod tests {
                     let (md, spec) = (&v["metadata"], &v["spec"]);
                     format!(r#"{{"metadata":{md},"metadata":{md},"spec":{spec}}}"#)
                 }),
+                ("", |_, v| {
+                    let (rv, spec) = (&v["metadata"]["resourceVersion"], &v["spec"]);
+                    format!(
+                        r#"{{"metadata":{{"resourceVersion":{rv},"resourceVersion":"0"}},"spec":{spec}}}"#
+                    )
+                }),
             ];
             for (i, (annotation, body)) in cases.into_iter().enumerate() {
                 let name = format!("l{i}");
@@ -5754,7 +5786,7 @@ mod tests {
                 }
                 let now = s.lease_get("default", &name).unwrap();
                 let v: Value = serde_json::from_slice(&now.json()).expect(&body);
-                assert_eq!(v["metadata"]["name"], *name, "{body}");
+                assert_eq!(now.meta.name, name, "{body}");
                 assert_eq!(
                     v["metadata"]["resourceVersion"],
                     now.rv.to_string(),
@@ -5762,6 +5794,91 @@ mod tests {
                 );
                 let taken = taken_over(&now, "b");
                 put_lease(&s, &name, &taken, "b").await.unwrap();
+            }
+        });
+    }
+
+    /// A renewal is kept as its client sent it, so it has to say of the
+    /// Lease only what is so, and nothing that could not be logged with
+    /// the next change or read by the apiserver.
+    #[test]
+    fn a_renewal_is_of_a_lease_that_can_be_logged() {
+        let s = Store::new();
+        rt().block_on(async {
+            let bad = [
+                ("/spec/renewTime", json!("banana")),
+                ("/spec/renewTime", json!(5)),
+                ("/spec/renewTime", json!("0")),
+                ("/spec/renewTime", json!("2026-99-25T00:00:00Z")),
+                ("/spec/renewTime", json!("9999-12-31T23:59:59-01:00")),
+                ("/metadata/managedFields", json!(5)),
+                ("/metadata/managedFields", json!([{"time": "x"}])),
+            ];
+            let wrong = [
+                ("/metadata/name", json!(5)),
+                ("/metadata/namespace", json!([])),
+                ("/metadata/uid", Value::Null),
+                ("/kind", json!("Pod")),
+                ("/apiVersion", json!("v1")),
+                ("/status", json!({"a": 1})),
+                ("/spec/leaseTransitions", json!("0")),
+                ("/spec/x", json!({"a": 1})),
+                ("/spec/renewTime", json!("2026-10-25T00:00:07Z")),
+                (
+                    "/metadata/labels",
+                    json!({"spec": {"renewTime": "2026-10-25T00:00:07.000000Z"}}),
+                ),
+            ];
+            let cases = bad
+                .iter()
+                .map(|c| (c, 400))
+                .chain(wrong.iter().map(|c| (c, 200)));
+            // As the first renewal of the Lease, and as a later one.
+            let cases = cases.flat_map(|c| [(c, false), (c, true)]);
+            for (i, (((at, value), code), renewed)) in cases.enumerate() {
+                let name = format!("l{i}");
+                let v = held_lease(&name, "a");
+                let mut o = s.create_as(LEASE, "default", v, None).await.unwrap();
+                if renewed {
+                    let body = String::from_utf8(o.json().to_vec()).unwrap();
+                    let at = body.find("renewTime").unwrap();
+                    let body = body[..at].to_string() + &body[at..].replace("00:00:00", "00:00:09");
+                    let r = s.renew_lease("default", &name, body.as_bytes());
+                    o = r.unwrap().unwrap();
+                }
+                let is: Value = serde_json::from_slice(&o.json()).unwrap();
+                let mut v = is.clone();
+                let (of, field) = at.rsplit_once('/').unwrap();
+                v.pointer_mut(of).unwrap()[field] = value.clone();
+                let merge = "application/merge-patch+json";
+                let patch = json!({field: value});
+                let patch = match of.strip_prefix('/') {
+                    Some(of) => json!({of: patch}),
+                    None => patch,
+                };
+                let put = put_lease(&s, &name, &v, "a").await;
+                assert_eq!(put.map_or_else(|e| e.code, |_| 200), code, "{at} {value}");
+                if code == 400 {
+                    let patch = serde_json::to_vec(&patch).unwrap();
+                    let r = s.patch(LEASE, "default", &name, merge, &patch, false).await;
+                    assert_eq!(r.expect_err("by patch").code, 400, "{at} {value}");
+                }
+                let now = s.lease_get("default", &name).unwrap();
+                let v: Value = serde_json::from_slice(&now.json()).unwrap();
+                for at in ["/kind", "/apiVersion", "/metadata/name", "/metadata/uid"] {
+                    assert_eq!(v.pointer(at), is.pointer(at), "{at}");
+                }
+                let raw = s.raw_get(LEASE, "default", &name).unwrap().bytes;
+                let raw = proto::decode_object("coordination.k8s.io/v1", "Lease", &raw).unwrap();
+                for at in ["/metadata/labels", "/spec"] {
+                    assert_eq!(v.pointer(at), raw.pointer(at), "{at} {value}");
+                }
+                let logged = logged_lease(&s, &name).unwrap();
+                assert_eq!(v["metadata"]["labels"], logged["metadata"]["labels"]);
+                let takeover = br#"{"spec":{"holderIdentity":"b"}}"#;
+                s.patch(LEASE, "default", &name, merge, takeover, false)
+                    .await
+                    .unwrap();
             }
         });
     }
@@ -6080,7 +6197,7 @@ mod tests {
         let renew = |o: &Arc<Obj>, w: &str| {
             let body = String::from_utf8(o.json().to_vec())
                 .unwrap()
-                .replace("00:00:00Z", "00:00:10Z");
+                .replace("00:00:00.000000Z", "00:00:10.000000Z");
             s.renew_lease_as("kube-node-lease", &o.meta.name, body.as_bytes(), who(w))
                 .unwrap()
                 .unwrap()

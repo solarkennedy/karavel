@@ -619,35 +619,47 @@ fn special_from_json(
 /// and nanoseconds. Offsets other than `Z` are accepted as `±HH:MM`.
 pub fn parse_rfc3339(s: &str) -> Option<(i64, i32)> {
     let b = s.as_bytes();
-    if b.len() < 20 {
+    let digits = |a: usize, n: usize| -> Option<i64> {
+        let d = b.get(a..a + n)?;
+        d.iter().all(u8::is_ascii_digit).then_some(())?;
+        s[a..a + n].parse().ok()
+    };
+    let mark = |i: usize, c: &[u8]| b.get(i).is_some_and(|b| c.contains(b));
+    let num = |a: usize, n: usize, max: i64| digits(a, n).filter(|v| *v <= max);
+    let (y, m, d) = (num(0, 4, 9999)?, num(5, 2, 12)?, digits(8, 2)?);
+    let (hh, mm, ss) = (num(11, 2, 23)?, num(14, 2, 59)?, num(17, 2, 59)?);
+    let marks = mark(4, b"-") && mark(7, b"-") && mark(10, b"Tt") && mark(13, b":");
+    let month = match m {
+        0 => 0,
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if !marks || !mark(16, b":") || !(1..=month).contains(&d) {
         return None;
     }
-    let num = |a: usize, n: usize| -> Option<i64> { s.get(a..a + n)?.parse().ok() };
-    let (y, m, d) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
-    let (hh, mm, ss) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
     let mut i = 19;
     let mut nanos: i32 = 0;
-    if b.get(i) == Some(&b'.') {
+    if mark(i, b".") {
         i += 1;
         let start = i;
-        while i < b.len() && b[i].is_ascii_digit() {
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
             i += 1;
         }
-        let frac = &s[start..i];
-        let mut n: i64 = frac.parse().ok()?;
-        for _ in frac.len()..9 {
-            n *= 10;
-        }
-        for _ in 9..frac.len() {
-            n /= 10;
-        }
-        nanos = n as i32;
+        // Nine digits are nanoseconds; more say nothing we keep.
+        let frac = &s[start..i.min(start + 9)];
+        nanos = frac.parse::<i32>().ok()? * 10i32.pow(9 - frac.len() as u32);
     }
     let offset = match b.get(i) {
-        Some(b'Z') | Some(b'z') => 0,
+        Some(b'Z' | b'z') => {
+            i += 1;
+            0
+        }
         Some(sign @ (b'+' | b'-')) => {
-            let oh = num(i + 1, 2)?;
-            let om = num(i + 4, 2)?;
+            let (oh, om) = (num(i + 1, 2, 23)?, num(i + 4, 2, 59)?);
+            mark(i + 3, b":").then_some(())?;
+            i += 6;
             let o = oh * 3600 + om * 60;
             if *sign == b'+' {
                 o
@@ -657,6 +669,9 @@ pub fn parse_rfc3339(s: &str) -> Option<(i64, i32)> {
         }
         _ => return None,
     };
+    if i != b.len() {
+        return None;
+    }
     // Days from civil (Howard Hinnant).
     let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
     let era = y.div_euclid(400);
@@ -664,7 +679,11 @@ pub fn parse_rfc3339(s: &str) -> Option<(i64, i32)> {
     let doy = (153 * m + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
-    Some((days * 86400 + hh * 3600 + mm * 60 + ss - offset, nanos))
+    let secs = days * 86400 + hh * 3600 + mm * 60 + ss - offset;
+    // In UTC the year has four digits too, or it could not be written.
+    (-62_167_219_200..=253_402_300_799)
+        .contains(&secs)
+        .then_some((secs, nanos))
 }
 
 /// RFC 3339 UTC with `frac` fractional digits (0 or 6, as Kubernetes
@@ -788,6 +807,37 @@ mod tests {
         // A struct is never dropped by omitempty: the apiserver shows
         // `"spec": {}` for a node with no spec.
         assert_eq!(v["spec"], serde_json::json!({}));
+    }
+
+    /// Every time that is taken can be written, and read again.
+    #[test]
+    fn times_are_times() {
+        for s in [
+            "0",
+            "2026-10-25",
+            "2026-10-25T00:00:07",
+            "2026-10-25T00:00:07.Z",
+            "2026-10-25T00:00:07Z junk",
+            "2026-10-25x00x00x07Z",
+            "2026-13-25T00:00:07Z",
+            "2026-02-29T00:00:07Z",
+            "2026-10-25T24:00:07Z",
+            "2026-10-25T00:00:60Z",
+            "+026-10-25T00:00:07Z",
+            "2026-10-25T00:00:07+1:00",
+            "9999-12-31T23:59:59-01:00",
+            "0000-01-01T00:00:00+01:00",
+        ] {
+            assert_eq!(parse_rfc3339(s), None, "{s}");
+        }
+        for s in [
+            "0001-01-01T00:00:00.000000Z",
+            "2024-02-29T23:59:59.999999Z",
+            "9999-12-31T23:59:59.000000Z",
+        ] {
+            let (secs, nanos) = parse_rfc3339(s).expect(s);
+            assert_eq!(rfc3339(secs, nanos, 6), s);
+        }
     }
 
     #[test]
